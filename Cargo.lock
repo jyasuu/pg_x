@@ -4477,7 +4477,7 @@ dependencies = [
 [[package]]
 name = "rmcp"
 version = "1.7.0"
-source = "git+https://github.com/modelcontextprotocol/rust-sdk#266f870e6933053c9505f8c54ea6b614124bbf1f"
+source = "git+https://github.com/modelcontextprotocol/rust-sdk?rev=266f870e6933053c9505f8c54ea6b614124bbf1f#266f870e6933053c9505f8c54ea6b614124bbf1f"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4507,7 +4507,7 @@ dependencies = [
 [[package]]
 name = "rmcp-macros"
 version = "1.7.0"
-source = "git+https://github.com/modelcontextprotocol/rust-sdk#266f870e6933053c9505f8c54ea6b614124bbf1f"
+source = "git+https://github.com/modelcontextprotocol/rust-sdk?rev=266f870e6933053c9505f8c54ea6b614124bbf1f#266f870e6933053c9505f8c54ea6b614124bbf1f"
 dependencies = [
  "darling 0.23.0",
  "proc-macro2",

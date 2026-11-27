@@ -85,7 +85,7 @@ parquet = { version = "57", features = ["arrow", "snap", "zstd"], optional = tru
 iceberg = { version = "0.9", optional = true }
 
 # MCP (Model Context Protocol) server
-rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", features = ["server", "transport-io", "macros", "transport-streamable-http-server"], optional = true }
+rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "266f870e6933053c9505f8c54ea6b614124bbf1f", features = ["server", "transport-io", "macros", "transport-streamable-http-server"], optional = true }
 
 # Axum HTTP server (MCP SSE transport)
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "macros"], optional = true }

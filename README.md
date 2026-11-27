@@ -78,7 +78,7 @@ PostgreSQL replication wire protocol (no libpq, no external replication crate).
 | Source     | Explicit `pg_notify()` calls        | Any INSERT / UPDATE / DELETE automatically |
 | Payload    | Whatever the app puts in the NOTIFY | Full row images, before + after            |
 | Setup      | None                                | `wal_level=logical` + publication          |
-| Durability | At-most-once                        | Exactly-once via replication slot          |
+| Durability | At-most-once                        | At-least-once via replication slot         |
 | Resume     | No                                  | Yes — stores LSN checkpoint in slot        |
 
 > **Note:** `replicate` always emits full WAL event JSON. The contract
@@ -371,7 +371,7 @@ downstream sink. Unlike `replicate`, this requires the application to call
 
 > **Delivery:** at-most-once. If the process exits or crashes between receiving
 > a NOTIFY and forwarding it to the downstream, the event is lost. Use
-> `replicate` for exactly-once delivery via WAL slots.
+> `replicate` for at-least-once delivery via WAL slots.
 
 ### Two forwarding modes
 
@@ -990,7 +990,7 @@ Add to `claude_desktop_config.json`:
 
 | Tool             | Description                                    | Parameters                         |
 | ---------------- | ---------------------------------------------- | ---------------------------------- |
-| `query`          | Execute a SQL query and return formatted rows   | `sql` (required)                   |
+| `query`          | Run SQL (read-only by default, max 1000 rows)   | `sql` (required)                   |
 | `list_tables`    | List database tables, optionally by schema      | `schema` (optional)                |
 | `describe_table` | Show column info for a table                    | `table` (required), `schema` (opt) |
 | `db_info`        | Show PostgreSQL version and current database    | —                                  |
@@ -1006,16 +1006,30 @@ Add to `claude_desktop_config.json`:
 For the SSE transport, start the server on a TCP port:
 
 ```bash
-# Without auth
-pgx -U postgres://user:pass@localhost:5432/mydb mcp --transport sse --host 0.0.0.0 --port 3100
+# Local only, no auth (loopback is the default bind address)
+pgx -U postgres://user:pass@localhost:5432/mydb mcp --transport sse --port 3100
 
-# With static Bearer token auth
+# Reachable from other hosts: authentication is required
 pgx -U postgres://user:pass@localhost:5432/mydb mcp --transport sse --host 0.0.0.0 --port 3100 --token my-secret
 
-# With OIDC/JWKS validation (e.g. Keycloak)
+# With OIDC/JWKS validation (e.g. Keycloak); pin the audience
 pgx -U postgres://user:pass@localhost:5432/mydb mcp --transport sse --host 0.0.0.0 --port 3100 \
-  --oauth-issuer https://keycloak.example.com/realms/myrealm
+  --oauth-issuer https://keycloak.example.com/realms/myrealm \
+  --oauth-audience pgx-mcp
 ```
+
+**Safety defaults**
+
+- `query` runs inside a `READ ONLY` transaction with a 30s statement timeout
+  and returns at most 1000 rows. Pass `--allow-write` to permit statements
+  that modify data. This is defense in depth: also connect with a database
+  role that only has the privileges you intend the assistant to use.
+- Binding to a non-loopback address without `--token` or `--oauth-issuer` is
+  refused at startup.
+- With `--oauth-issuer`, only asymmetric JWT algorithms are accepted, a token
+  without a `kid` is accepted only if the JWKS holds a single key, and the JWKS
+  is re-fetched (at most every 30s) when an unknown `kid` appears, so key
+  rotation works without a restart.
 
 ---
 

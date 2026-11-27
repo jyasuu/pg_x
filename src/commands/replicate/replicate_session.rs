@@ -191,11 +191,18 @@ impl ReplicateSession {
                         log_event(&event, &final_lsn.to_string());
                         let env = event_env(&event, &final_lsn.to_string());
                         if let Err(e) = self.sink.send_wal(&event.to_json(), &env).await {
-                            error!(error = %e, "Downstream send failed (Begin); LSN not advanced");
-                            continue;
+                            // Stop here so the reconnect resumes from the last
+                            // acknowledged LSN. Continuing would let a later
+                            // event advance the monotonic LSN past this one,
+                            // silently dropping it.
+                            error!(error = %e, "Downstream send failed (Begin); ending session to redeliver");
+                            break;
                         }
                     }
-                    source.update_applied_lsn(final_lsn);
+                    // No acknowledgment here: `final_lsn` is the transaction's
+                    // commit LSN, and acknowledging it before the rows are
+                    // delivered would claim progress that has not happened.
+                    // Progress advances per row (no applier) or at Commit.
                 }
 
                 ReplicationEvent::Commit {
@@ -219,8 +226,12 @@ impl ReplicateSession {
                         log_event(&event, &end_lsn.to_string());
                         let env = event_env(&event, &end_lsn.to_string());
                         if let Err(e) = self.sink.send_wal(&event.to_json(), &env).await {
-                            error!(error = %e, "Downstream send failed (Commit); LSN not advanced");
-                            continue;
+                            // Stop here so the reconnect resumes from the last
+                            // acknowledged LSN. Continuing would let a later
+                            // event advance the monotonic LSN past this one,
+                            // silently dropping it.
+                            error!(error = %e, "Downstream send failed (Commit); ending session to redeliver");
+                            break;
                         }
                     }
                     source.update_applied_lsn(end_lsn);
@@ -251,8 +262,11 @@ impl ReplicateSession {
 
                                 let env = event_env(&event, &lsn_str);
                                 if let Err(e) = self.sink.send_wal(&event.to_json(), &env).await {
-                                    error!(sink = self.sink.name(), error = %e, "Downstream send failed; LSN not advanced");
-                                    continue;
+                                    // See the Begin arm: never `continue` past an
+                                    // undelivered event, or a later LSN advance
+                                    // acknowledges it and it is lost for good.
+                                    error!(sink = self.sink.name(), error = %e, "Downstream send failed; ending session to redeliver");
+                                    break;
                                 }
                             }
 
@@ -563,6 +577,9 @@ mod tests {
 
     struct FakeSink {
         sent: Arc<StdMutex<Vec<String>>>,
+        /// Fail the Nth `send_wal` call (0-based); the event is not recorded.
+        fail_on: Option<usize>,
+        calls: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
@@ -571,6 +588,10 @@ mod tests {
             "fake"
         }
         async fn send_wal(&self, event_json: &str, _env: &HashMap<String, String>) -> Result<()> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if Some(n) == self.fail_on {
+                anyhow::bail!("sink failed");
+            }
             self.sent.lock().unwrap().push(event_json.to_string());
             Ok(())
         }
@@ -624,6 +645,15 @@ mod tests {
 
     impl Harness {
         fn new(config: ReplicateSessionConfig, row_filter: RowFilter, mode: ApplierMode) -> Self {
+            Self::with_sink_failure(config, row_filter, mode, None)
+        }
+
+        fn with_sink_failure(
+            config: ReplicateSessionConfig,
+            row_filter: RowFilter,
+            mode: ApplierMode,
+            sink_fail_on: Option<usize>,
+        ) -> Self {
             let applier_log = Arc::new(StdMutex::new(ApplierLog::default()));
             let sink_log = Arc::new(StdMutex::new(Vec::new()));
             let resume = Arc::new(tokio::sync::Mutex::new(Lsn::ZERO));
@@ -642,6 +672,8 @@ mod tests {
 
             let sink: Arc<dyn WalSink> = Arc::new(FakeSink {
                 sent: sink_log.clone(),
+                fail_on: sink_fail_on,
+                calls: std::sync::atomic::AtomicUsize::new(0),
             });
 
             let session = ReplicateSession::new(
@@ -876,5 +908,77 @@ mod tests {
 
         assert!(matches!(exit, SessionExit::Shutdown));
         assert_eq!(h.applied().await, Lsn::from_u64(50));
+    }
+
+    /// Regression: a failed sink send must not be skipped. Previously the loop
+    /// `continue`d, so the next event advanced the monotonic LSN past the
+    /// undelivered one and it was never redelivered. Now the session ends and
+    /// the resume LSN stays at the last event that was actually delivered.
+    #[tokio::test]
+    async fn sink_failure_ends_session_without_skipping_the_event() {
+        let mut h = Harness::with_sink_failure(
+            ReplicateSessionConfig::default(),
+            RowFilter::new(),
+            ApplierMode::None,
+            Some(1),
+        );
+        let exit = h
+            .run(vec![
+                xlog(20, insert_msg(1, &["42"])),
+                xlog(30, insert_msg(1, &["43"])), // sink fails here
+                xlog(40, insert_msg(1, &["44"])), // must not be reached
+            ])
+            .await;
+
+        assert!(matches!(
+            exit,
+            SessionExit::Reconnect | SessionExit::ReconnectAfterHealthy
+        ));
+        assert_eq!(h.applied().await, Lsn::from_u64(20));
+        assert_eq!(h.sink_sent().len(), 1);
+    }
+
+    /// A sink failure on the very first event leaves progress untouched, so the
+    /// reconnect replays from the start position.
+    #[tokio::test]
+    async fn sink_failure_on_first_event_is_plain_reconnect() {
+        let mut h = Harness::with_sink_failure(
+            ReplicateSessionConfig::default(),
+            RowFilter::new(),
+            ApplierMode::None,
+            Some(0),
+        );
+        let exit = h.run(vec![xlog(20, insert_msg(1, &["42"]))]).await;
+
+        assert!(matches!(exit, SessionExit::Reconnect));
+        assert_eq!(h.applied().await, Lsn::ZERO);
+        assert!(h.sink_sent().is_empty());
+    }
+
+    /// Regression: BEGIN must not acknowledge the transaction's commit LSN
+    /// before its rows are delivered. A mid-transaction sink failure leaves
+    /// progress at the last delivered row, not at the commit LSN.
+    #[tokio::test]
+    async fn begin_does_not_acknowledge_commit_lsn_before_rows_are_delivered() {
+        let mut h = Harness::with_sink_failure(
+            ReplicateSessionConfig::default(),
+            RowFilter::new(),
+            ApplierMode::None,
+            Some(1),
+        );
+        let exit = h
+            .run(vec![
+                begin_event(100),
+                xlog(20, insert_msg(1, &["42"])),
+                xlog(30, insert_msg(1, &["43"])), // sink fails here
+                commit_event(110),
+            ])
+            .await;
+
+        assert!(matches!(
+            exit,
+            SessionExit::Reconnect | SessionExit::ReconnectAfterHealthy
+        ));
+        assert_eq!(h.applied().await, Lsn::from_u64(20));
     }
 }

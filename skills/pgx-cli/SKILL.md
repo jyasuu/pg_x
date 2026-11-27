@@ -17,7 +17,7 @@ reusable config profile.
 | Command     | Trigger                                           | Payload                                           | Delivery guarantee                      | Setup                             |
 | ----------- | ------------------------------------------------- | ------------------------------------------------- | --------------------------------------- | --------------------------------- |
 | `listen`    | App calls `pg_notify()`                           | Whatever the app put in the NOTIFY                | At-most-once                            | None                              |
-| `replicate` | Any INSERT/UPDATE/DELETE/TRUNCATE                 | Full before/after row images                      | Exactly-once (replication slot resumes) | `wal_level=logical` + publication |
+| `replicate` | Any INSERT/UPDATE/DELETE/TRUNCATE                 | Full before/after row images                      | At-least-once (slot resumes; dedupe downstream) | `wal_level=logical` + publication |
 | `consume`   | A broker message (from `listen`, or any producer) | Broker payload enriched via GraphQL/SQL resolvers | Depends on broker                       | Broker + resolver config          |
 
 Pick `replicate` when you want a database-level CDC feed with no app changes.
@@ -125,7 +125,7 @@ file (not available as a bare CLI flag) — e.g. apply to a Postgres replica
 ## `listen` — NOTIFY forwarding
 
 Requires the application to call `pg_notify(channel, payload)` explicitly.
-Delivery is at-most-once (use `replicate` if you need exactly-once).
+Delivery is at-most-once (use `replicate` if you need at-least-once; consumers should dedupe on the event LSN).
 
 ### Two modes
 
