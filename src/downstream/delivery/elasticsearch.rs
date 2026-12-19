@@ -41,16 +41,34 @@ impl Elasticsearch {
     /// (ES auto-generates the id).
     pub fn doc_id(id_field: Option<&str>, doc: &Value, msg_id: Option<&str>) -> Option<String> {
         let explicit = id_field.and_then(|idf| match doc {
-            Value::Object(m) => m.get(idf).and_then(|v| v.as_str().map(|s| s.to_string())),
+            Value::Object(m) => m.get(idf).and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            }),
             _ => None,
         });
         explicit.or_else(|| msg_id.map(|s| s.to_string()))
+    }
+
+    /// Whether a composed document signals "the source row is gone": the
+    /// GraphQL executor returns an empty array when the root resolver
+    /// matches no row (e.g. after a DELETE). Such a document must delete
+    /// the indexed document, not be indexed itself.
+    pub fn is_delete_signal(doc: &Value) -> bool {
+        matches!(doc, Value::Null) || matches!(doc, Value::Array(a) if a.is_empty())
     }
 
     /// Buffer `doc` for the bulk flush under `index`, optionally keyed by
     /// `doc_id`. Flushes eagerly when the buffer reaches its threshold.
     pub async fn push(&self, index: &str, doc_id: Option<&str>, doc: &Value) -> Result<()> {
         self.bulk_buffer.push(index, doc_id, doc).await
+    }
+
+    /// Buffer a delete of document `doc_id` from `index` (idempotent:
+    /// deleting a missing document is not an error).
+    pub async fn delete(&self, index: &str, doc_id: &str) -> Result<()> {
+        self.bulk_buffer.push_delete(index, doc_id).await
     }
 }
 
@@ -84,6 +102,23 @@ mod tests {
             Elasticsearch::doc_id(None, &doc, Some("m1")),
             Some("m1".to_string())
         );
+    }
+
+    #[test]
+    fn numeric_id_field_is_stringified() {
+        let doc = json!({"id": 42});
+        assert_eq!(
+            Elasticsearch::doc_id(Some("id"), &doc, None),
+            Some("42".to_string())
+        );
+    }
+
+    #[test]
+    fn delete_signal_is_empty_composition() {
+        assert!(Elasticsearch::is_delete_signal(&json!([])));
+        assert!(Elasticsearch::is_delete_signal(&json!(null)));
+        assert!(!Elasticsearch::is_delete_signal(&json!({"id": "x"})));
+        assert!(!Elasticsearch::is_delete_signal(&json!([{"id": "x"}])));
     }
 
     #[test]

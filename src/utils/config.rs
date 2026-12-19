@@ -21,6 +21,28 @@ pub struct Config {
     /// `consume` `graphql-mutate` sink.
     #[serde(default)]
     pub mutations: HashMap<String, MutationConfig>,
+
+    /// Dead-letter queue settings shared by `listen` / `consume` /
+    /// `replicate` (CLI `--dlq-*` flags win over this section).
+    #[serde(default)]
+    pub dlq: Option<DlqConfig>,
+}
+
+/// `[dlq]` config section: dead-letter queue for sink deliveries that fail
+/// after retries. Enabled by default; the file (default
+/// `~/.pgx/dlq.jsonl`, mode 0600) is created on the first failed event.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DlqConfig {
+    /// Set to `false` to disable dead-lettering entirely.
+    pub enabled: Option<bool>,
+    /// DLQ JSONL file path (`~/` is expanded).
+    pub path: Option<String>,
+    /// Retries after the first sink-delivery attempt (default 3).
+    pub max_retries: Option<u32>,
+    /// Base sink-retry delay in milliseconds (default 500).
+    pub retry_base_ms: Option<u64>,
+    /// Cap for the sink-retry delay in milliseconds (default 30000).
+    pub retry_max_ms: Option<u64>,
 }
 
 /// Behavior when the notification channel is full.
@@ -198,6 +220,25 @@ pub struct ReplicateSinkConfig {
 
     /// Emit RELATION events.
     pub emit_schema: Option<bool>,
+
+    /// Consistent initial snapshot copy before streaming (first sync only;
+    /// the slot must not already exist). Default: false.
+    #[serde(default)]
+    pub snapshot: Option<bool>,
+
+    /// Slot health poll interval in seconds (0 disables). Default: 60.
+    #[serde(default)]
+    pub slot_health_interval_secs: Option<u64>,
+
+    /// Alert when the slot retains more than this many bytes of WAL.
+    /// No default ceiling.
+    #[serde(default)]
+    pub max_retained_wal_bytes: Option<u64>,
+
+    /// Drop the slot when retained WAL exceeds the ceiling and the slot is
+    /// inactive. Default: false (alert only).
+    #[serde(default)]
+    pub slot_auto_drop: Option<bool>,
 
     /// Maximum reconnect attempts (0 = infinite). Default: 10.
     pub max_reconnect_attempts: Option<u32>,
@@ -742,6 +783,26 @@ mod tests {
             ChannelFullBehavior::default(),
             ChannelFullBehavior::DropOldest
         );
+    }
+
+    #[test]
+    fn dlq_config_toml_roundtrip() {
+        let toml_str = r#"
+        [dlq]
+        enabled = false
+        path = "~/custom/dlq.jsonl"
+        max_retries = 5
+        retry_base_ms = 100
+        retry_max_ms = 5000
+        "#;
+        let config: Config = toml::from_str(toml_str).expect("deserialize");
+        let dlq = config.dlq.expect("dlq section");
+        assert_eq!(dlq.enabled, Some(false));
+        assert_eq!(dlq.path.as_deref(), Some("~/custom/dlq.jsonl"));
+        assert_eq!(dlq.max_retries, Some(5));
+        // Absent section stays None (defaults apply at resolve time).
+        let empty: Config = toml::from_str("").expect("deserialize");
+        assert!(empty.dlq.is_none());
     }
 
     // ── ListenSinkConfig with channel_full_behavior ─────────────────────────

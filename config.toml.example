@@ -99,6 +99,14 @@ mode = "simple"
 slot = "my_slot"
 publications = ["my_pub"]
 temporary = true
+# Consistent initial snapshot copy before streaming (first sync only;
+# the slot must not already exist). Cannot combine with temporary = true.
+# snapshot = true
+# Slot health monitoring: poll interval (0 disables), retained-WAL ceiling
+# for alerts, and optional auto-drop of an inactive slot over the ceiling.
+# slot_health_interval_secs = 60
+# max_retained_wal_bytes = 10737418240
+# slot_auto_drop = false
 max_reconnect_attempts = 10
 reconnect_base_ms = 1000
 reconnect_max_ms = 60000

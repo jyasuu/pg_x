@@ -190,6 +190,7 @@ fn flush_table(
         let field_meta = |name: &str, nullable: bool| Field::new(name, DataType::Utf8, nullable);
         fields.push(field_meta("_pgx_op", false));
         fields.push(field_meta("_pgx_lsn", false));
+        fields.push(field_meta("_pgx_event_id", true));
         fields.push(field_meta("_pgx_old", true));
         for col in &columns {
             fields.push(field_meta(col, true));
@@ -200,6 +201,7 @@ fn flush_table(
 
         let mut op_builder = StringBuilder::with_capacity(num_events, num_events * 8);
         let mut lsn_builder = StringBuilder::with_capacity(num_events, num_events * 16);
+        let mut event_id_builder = StringBuilder::with_capacity(num_events, num_events * 16);
         let mut old_builder = StringBuilder::with_capacity(num_events, num_events * 32);
         let mut col_builders: Vec<StringBuilder> = (0..columns.len())
             .map(|_| StringBuilder::with_capacity(num_events, num_events * 16))
@@ -215,6 +217,10 @@ fn flush_table(
 
             op_builder.append_value(op);
             lsn_builder.append_value(&ae.lsn);
+            match ae.event.event_id() {
+                Some(id) => event_id_builder.append_value(id),
+                None => event_id_builder.append_null(),
+            }
 
             if let Some(old) = old_row {
                 let old_json = serde_json::to_string(old).unwrap_or_default();
@@ -243,6 +249,7 @@ fn flush_table(
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(num_fields);
         arrays.push(Arc::new(op_builder.finish()));
         arrays.push(Arc::new(lsn_builder.finish()));
+        arrays.push(Arc::new(event_id_builder.finish()));
         arrays.push(Arc::new(old_builder.finish()));
         for mut builder in col_builders {
             arrays.push(Arc::new(builder.finish()));

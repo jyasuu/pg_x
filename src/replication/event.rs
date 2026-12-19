@@ -18,9 +18,10 @@ use std::collections::HashMap;
 /// | `'n'`        | SQL NULL                                   | `null`              |
 /// | `'u'`        | Unchanged / not sent (TOAST or non-key)    | `{"$unchanged": true}` |
 ///
-/// The `'u'` case appears in:
-/// - UPDATE old-tuples under `REPLICA IDENTITY DEFAULT/INDEX` for non-key columns
-/// - DELETE old-tuples under `REPLICA IDENTITY DEFAULT` for non-key columns
+/// The `'u'` case is an unchanged TOAST value in an UPDATE new tuple.
+/// Key-only old tuples (REPLICA IDENTITY DEFAULT/INDEX) mark non-key columns
+/// with the NULL tag on the wire; the decoder rewrites those to `Unchanged`
+/// so "not sent" is never confused with a real NULL (see decoder.rs).
 ///
 /// Run `ALTER TABLE t REPLICA IDENTITY FULL` to receive all column values.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +111,135 @@ pub fn qualified_name(schema: &str, table: &str) -> String {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Schema identity & evolution
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Content hash identifying one exact table schema: schema name, table name,
+/// and every column's name, replica-identity key flag, type OID, and type
+/// modifier, in column order. Rendered as 16 lowercase hex digits.
+///
+/// The hash changes iff the schema changes; reverting DDL restores the
+/// previous hash. It is stamped on every DML event (`schema_version`) so
+/// consumers can detect schema drift without enabling relation events.
+/// FNV-1a is used because the value only needs to be stable and
+/// change-sensitive, not collision-resistant against adversaries.
+pub fn schema_version(schema: &str, table: &str, columns: &[ColumnDef]) -> String {
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *hash ^= b as u64;
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // Field separator so ("ab","c") and ("a","bc") hash differently.
+        *hash ^= 0xff;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    mix(&mut hash, schema.as_bytes());
+    mix(&mut hash, table.as_bytes());
+    for col in columns {
+        mix(&mut hash, col.name.as_bytes());
+        mix(&mut hash, &[col.is_key as u8]);
+        mix(&mut hash, &col.type_id.to_be_bytes());
+        mix(&mut hash, &col.type_modifier.to_be_bytes());
+    }
+    format!("{hash:016x}")
+}
+
+/// One detected difference between two consecutive `Relation` messages for
+/// the same table. Carried on the `relation` event (`changes`).
+///
+/// pgoutput carries no column identity across DDL, so a column rename is
+/// reported as `column_removed` + `column_added`; there is no way to tell it
+/// apart from a drop plus an add of a same-typed column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum SchemaChange {
+    ColumnAdded {
+        column: String,
+        type_id: u32,
+    },
+    ColumnRemoved {
+        column: String,
+        type_id: u32,
+    },
+    ColumnTypeChanged {
+        column: String,
+        old_type_id: u32,
+        new_type_id: u32,
+        old_type_modifier: i32,
+        new_type_modifier: i32,
+    },
+    ColumnKeyChanged {
+        column: String,
+        old_is_key: bool,
+        new_is_key: bool,
+    },
+    RelationRenamed {
+        old_schema: String,
+        old_table: String,
+        new_schema: String,
+        new_table: String,
+    },
+}
+
+/// Diff two versions of a relation's schema. Columns are matched by name;
+/// pure reordering produces no entries (row objects are keyed by name), but
+/// still changes `schema_version`.
+pub fn diff_schema(
+    old_schema: &str,
+    old_table: &str,
+    old_columns: &[ColumnDef],
+    new_schema: &str,
+    new_table: &str,
+    new_columns: &[ColumnDef],
+) -> Vec<SchemaChange> {
+    let mut changes = Vec::new();
+    if old_schema != new_schema || old_table != new_table {
+        changes.push(SchemaChange::RelationRenamed {
+            old_schema: old_schema.to_string(),
+            old_table: old_table.to_string(),
+            new_schema: new_schema.to_string(),
+            new_table: new_table.to_string(),
+        });
+    }
+    for old in old_columns {
+        match new_columns.iter().find(|c| c.name == old.name) {
+            None => changes.push(SchemaChange::ColumnRemoved {
+                column: old.name.clone(),
+                type_id: old.type_id,
+            }),
+            Some(new) => {
+                if new.type_id != old.type_id || new.type_modifier != old.type_modifier {
+                    changes.push(SchemaChange::ColumnTypeChanged {
+                        column: old.name.clone(),
+                        old_type_id: old.type_id,
+                        new_type_id: new.type_id,
+                        old_type_modifier: old.type_modifier,
+                        new_type_modifier: new.type_modifier,
+                    });
+                }
+                if new.is_key != old.is_key {
+                    changes.push(SchemaChange::ColumnKeyChanged {
+                        column: old.name.clone(),
+                        old_is_key: old.is_key,
+                        new_is_key: new.is_key,
+                    });
+                }
+            }
+        }
+    }
+    for new in new_columns {
+        if !old_columns.iter().any(|c| c.name == new.name) {
+            changes.push(SchemaChange::ColumnAdded {
+                column: new.name.clone(),
+                type_id: new.type_id,
+            });
+        }
+    }
+    changes
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // WAL event enum
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -137,22 +267,47 @@ pub enum WalEvent {
         schema: String,
         table: String,
         columns: Vec<ColumnDef>,
+        /// Content hash of this exact schema (see `schema_version`).
+        #[serde(default)]
+        schema_version: String,
+        /// Differences from the previous Relation for this table in this
+        /// session; empty for the first Relation seen.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changes: Vec<SchemaChange>,
     },
 
     /// A row was inserted.
     Insert {
+        /// Stable idempotency key for this change (see [`derive_event_id`]).
+        /// Assigned by the replicate session from the WAL position; `None`
+        /// for events constructed without one (tests, deserialized old JSON).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<String>,
         rel_id: u32,
         schema: String,
         table: String,
+        /// Schema hash of the relation this row was decoded against.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_version: Option<String>,
+        /// `true` for rows from the initial snapshot copy (`--snapshot`),
+        /// absent for streamed WAL inserts.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        snapshot: bool,
         /// New row — all columns are always `Text` or `Null` for inserts.
         new: Row,
     },
 
     /// A row was updated.
     Update {
+        /// Stable idempotency key; see `Insert::event_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<String>,
         rel_id: u32,
         schema: String,
         table: String,
+        /// Schema hash of the relation this row was decoded against.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_version: Option<String>,
         /// Old row values.
         ///
         /// - `None` — server sent no old tuple (update did not touch replica-identity cols)
@@ -166,9 +321,15 @@ pub enum WalEvent {
 
     /// A row was deleted.
     Delete {
+        /// Stable idempotency key; see `Insert::event_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<String>,
         rel_id: u32,
         schema: String,
         table: String,
+        /// Schema hash of the relation this row was decoded against.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_version: Option<String>,
         /// Old row at time of deletion.
         ///
         /// Under `REPLICA IDENTITY DEFAULT` only key columns are `Text`/`Null`;
@@ -180,6 +341,9 @@ pub enum WalEvent {
 
     /// One or more tables were truncated.
     Truncate {
+        /// Stable idempotency key; see `Insert::event_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<String>,
         rel_ids: Vec<u32>,
         tables: Vec<String>,
         cascade: bool,
@@ -193,8 +357,96 @@ pub enum WalEvent {
     },
 }
 
+/// Derive the stable idempotency key (`event_id`) for a WAL change.
+///
+/// `lsn` is the WAL position of the change record (the XLogData
+/// `wal_start`), *not* the server's current WAL end (`wal_end`), which
+/// changes between deliveries. `seq` disambiguates multiple row changes
+/// carried by one WAL record (e.g. a multi-row INSERT / COPY): it is the
+/// 0-based index of the change among consecutive changes sharing the same
+/// `lsn`, in stream order. Logical decoding replays an unconfirmed
+/// transaction whole and in order, so a redelivered change derives the
+/// same `event_id`, while distinct changes derive distinct ids.
+///
+/// Scope: ids are unique per source database timeline. A consumer merging
+/// streams from several databases (or across a timeline promotion) must
+/// namespace them itself.
+pub fn derive_event_id(lsn: &str, seq: u64) -> String {
+    format!("{lsn}#{seq}")
+}
+
+/// Derive the stable idempotency key (`event_id`) for one snapshot-copy row.
+///
+/// A snapshot copy has no WAL position of its own, and a failed copy is
+/// retried from a *new* slot/consistent point, so the id must not depend on
+/// either. It is `snapshot:<schema>.<table>:<key>:<content-hash>` where
+/// `<key>` is the JSON-encoded primary-key column/value pairs (in column
+/// order) and the FNV-1a content hash covers every delivered column's name
+/// and value (NULL distinguished from the text `"NULL"`). Re-sending the
+/// same row unchanged — the retry case — re-derives the same id, so a
+/// consumer deduping on `event_id` drops the duplicate; if the row changed
+/// between attempts the hash differs and the newer copy is not dropped as
+/// a duplicate of the stale one.
+///
+/// Tables whose delivered columns include no primary-key column have no
+/// row identity to key on; those fall back to
+/// `snapshot:<schema>.<table>#<seq>:<content-hash>`, where `seq` is the
+/// row's 0-based index within its table's copy. The copy query has no
+/// `ORDER BY`, so that fallback is best-effort: it dedupes a retry only if
+/// the retry reads the rows in the same order.
+pub fn derive_snapshot_event_id(
+    schema: &str,
+    table: &str,
+    columns: &[ColumnDef],
+    row: &Row,
+    seq: u64,
+) -> String {
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *hash ^= b as u64;
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // Field separator so ("ab","c") and ("a","bc") hash differently.
+        *hash ^= 0xff;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut key: Vec<(&str, Option<&str>)> = Vec::new();
+    for col in columns {
+        mix(&mut hash, col.name.as_bytes());
+        match row.get(&col.name) {
+            Some(ColVal::Text(v)) => {
+                mix(&mut hash, b"t");
+                mix(&mut hash, v.as_bytes());
+                if col.is_key {
+                    key.push((&col.name, Some(v.as_str())));
+                }
+            }
+            Some(ColVal::Null) | None => {
+                mix(&mut hash, b"n");
+                if col.is_key {
+                    key.push((&col.name, None));
+                }
+            }
+            Some(ColVal::Unchanged) => {
+                mix(&mut hash, b"u");
+                if col.is_key {
+                    key.push((&col.name, None));
+                }
+            }
+        }
+    }
+    if key.is_empty() {
+        format!("snapshot:{schema}.{table}#{seq}:{hash:016x}")
+    } else {
+        // JSON encoding keeps key values containing separators unambiguous.
+        let key_json = serde_json::to_string(&key).unwrap_or_default();
+        format!("snapshot:{schema}.{table}:{key_json}:{hash:016x}")
+    }
+}
+
 /// Column metadata from a Relation message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnDef {
     pub name: String,
     /// Whether this column is part of the replica identity.
@@ -226,6 +478,29 @@ impl WalEvent {
             | WalEvent::Update { schema, table, .. }
             | WalEvent::Delete { schema, table, .. } => Some((schema, table)),
             _ => None,
+        }
+    }
+
+    /// The stable idempotency key, when one was assigned (DML / TRUNCATE).
+    pub fn event_id(&self) -> Option<&str> {
+        match self {
+            WalEvent::Insert { event_id, .. }
+            | WalEvent::Update { event_id, .. }
+            | WalEvent::Delete { event_id, .. }
+            | WalEvent::Truncate { event_id, .. } => event_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Assign the idempotency key (DML / TRUNCATE only; other variants
+    /// already carry their LSN, and this is a no-op for them).
+    pub fn set_event_id(&mut self, id: String) {
+        match self {
+            WalEvent::Insert { event_id, .. }
+            | WalEvent::Update { event_id, .. }
+            | WalEvent::Delete { event_id, .. }
+            | WalEvent::Truncate { event_id, .. } => *event_id = Some(id),
+            _ => {}
         }
     }
 
@@ -340,16 +615,21 @@ mod tests {
                 rel_id: 0,
                 schema: "s".into(),
                 table: "t".into(),
-                columns: vec![]
+                columns: vec![],
+                schema_version: String::new(),
+                changes: vec![]
             }
             .op_label(),
             "RELATION"
         );
         assert_eq!(
             WalEvent::Insert {
+                event_id: None,
                 rel_id: 0,
                 schema: "s".into(),
                 table: "t".into(),
+                schema_version: None,
+                snapshot: false,
                 new: Row::new()
             }
             .op_label(),
@@ -357,9 +637,11 @@ mod tests {
         );
         assert_eq!(
             WalEvent::Update {
+                event_id: None,
                 rel_id: 0,
                 schema: "s".into(),
                 table: "t".into(),
+                schema_version: None,
                 old: None,
                 new: Row::new()
             }
@@ -368,9 +650,11 @@ mod tests {
         );
         assert_eq!(
             WalEvent::Delete {
+                event_id: None,
                 rel_id: 0,
                 schema: "s".into(),
                 table: "t".into(),
+                schema_version: None,
                 old: Row::new()
             }
             .op_label(),
@@ -378,6 +662,7 @@ mod tests {
         );
         assert_eq!(
             WalEvent::Truncate {
+                event_id: None,
                 rel_ids: vec![],
                 tables: vec![],
                 cascade: false,
@@ -399,26 +684,33 @@ mod tests {
     #[test]
     fn table_name_insert_update_delete() {
         let insert = WalEvent::Insert {
+            event_id: None,
             rel_id: 1,
             schema: "public".into(),
             table: "users".into(),
+            schema_version: None,
+            snapshot: false,
             new: Row::new(),
         };
         assert_eq!(insert.table_name(), Some(("public", "users")));
 
         let update = WalEvent::Update {
+            event_id: None,
             rel_id: 1,
             schema: "public".into(),
             table: "users".into(),
+            schema_version: None,
             old: None,
             new: Row::new(),
         };
         assert_eq!(update.table_name(), Some(("public", "users")));
 
         let delete = WalEvent::Delete {
+            event_id: None,
             rel_id: 1,
             schema: "public".into(),
             table: "users".into(),
+            schema_version: None,
             old: Row::new(),
         };
         assert_eq!(delete.table_name(), Some(("public", "users")));
@@ -449,9 +741,12 @@ mod tests {
     #[test]
     fn to_json_insert() {
         let event = WalEvent::Insert {
+            event_id: None,
             rel_id: 42,
             schema: "public".into(),
             table: "users".into(),
+            schema_version: None,
+            snapshot: false,
             new: {
                 let mut r = Row::new();
                 r.insert("name".into(), ColVal::Text("Alice".into()));
@@ -468,9 +763,12 @@ mod tests {
     #[test]
     fn apply_transforms_drop() {
         let mut event = WalEvent::Insert {
+            event_id: None,
             rel_id: 1,
             schema: "public".into(),
             table: "t".into(),
+            schema_version: None,
+            snapshot: false,
             new: {
                 let mut r = Row::new();
                 r.insert("a".into(), ColVal::Text("1".into()));
@@ -490,9 +788,12 @@ mod tests {
     #[test]
     fn apply_transforms_rename_simple() {
         let mut event = WalEvent::Insert {
+            event_id: None,
             rel_id: 1,
             schema: "public".into(),
             table: "t".into(),
+            schema_version: None,
+            snapshot: false,
             new: {
                 let mut r = Row::new();
                 r.insert("a".into(), ColVal::Text("1".into()));
@@ -511,9 +812,12 @@ mod tests {
     #[test]
     fn apply_transforms_swap_rename() {
         let mut event = WalEvent::Insert {
+            event_id: None,
             rel_id: 1,
             schema: "public".into(),
             table: "t".into(),
+            schema_version: None,
+            snapshot: false,
             new: {
                 let mut r = Row::new();
                 r.insert("a".into(), ColVal::Text("x".into()));
@@ -540,9 +844,11 @@ mod tests {
     #[test]
     fn apply_transforms_update_both_rows() {
         let mut event = WalEvent::Update {
+            event_id: None,
             rel_id: 1,
             schema: "public".into(),
             table: "t".into(),
+            schema_version: None,
             old: Some({
                 let mut r = Row::new();
                 r.insert("a".into(), ColVal::Text("old".into()));
@@ -568,9 +874,11 @@ mod tests {
     #[test]
     fn apply_transforms_delete() {
         let mut event = WalEvent::Delete {
+            event_id: None,
             rel_id: 1,
             schema: "public".into(),
             table: "t".into(),
+            schema_version: None,
             old: {
                 let mut r = Row::new();
                 r.insert("a".into(), ColVal::Text("val".into()));
@@ -585,6 +893,118 @@ mod tests {
         assert!(old.is_empty());
     }
 
+    // ── event_id ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn derive_event_id_is_stable_and_unique() {
+        assert_eq!(
+            derive_event_id("0/1A2B3C", 0),
+            derive_event_id("0/1A2B3C", 0)
+        );
+        assert_ne!(
+            derive_event_id("0/1A2B3C", 0),
+            derive_event_id("0/1A2B3C", 1)
+        );
+        assert_ne!(
+            derive_event_id("0/1A2B3C", 0),
+            derive_event_id("0/1A2B40", 0)
+        );
+    }
+
+    #[test]
+    fn derive_snapshot_event_id_dedupes_resend_but_not_changed_row() {
+        let cols = vec![
+            ColumnDef {
+                name: "id".into(),
+                is_key: true,
+                type_id: 23,
+                type_modifier: -1,
+            },
+            ColumnDef {
+                name: "v".into(),
+                is_key: false,
+                type_id: 25,
+                type_modifier: -1,
+            },
+        ];
+        let row = |id: &str, v: ColVal| {
+            let mut r = Row::new();
+            r.insert("id".into(), ColVal::Text(id.into()));
+            r.insert("v".into(), v);
+            r
+        };
+        let a = row("1", ColVal::Text("x".into()));
+        // Same row re-sent (retry from a new slot): same id, any seq.
+        assert_eq!(
+            derive_snapshot_event_id("public", "t", &cols, &a, 0),
+            derive_snapshot_event_id("public", "t", &cols, &a, 7)
+        );
+        assert!(derive_snapshot_event_id("public", "t", &cols, &a, 0)
+            .starts_with(r#"snapshot:public.t:[["id","1"]]:"#));
+        // Different key, or same key with changed content: different id.
+        assert_ne!(
+            derive_snapshot_event_id("public", "t", &cols, &a, 0),
+            derive_snapshot_event_id("public", "t", &cols, &row("2", ColVal::Text("x".into())), 0)
+        );
+        assert_ne!(
+            derive_snapshot_event_id("public", "t", &cols, &a, 0),
+            derive_snapshot_event_id("public", "t", &cols, &row("1", ColVal::Null), 0)
+        );
+        // NULL is not the text "NULL".
+        assert_ne!(
+            derive_snapshot_event_id("public", "t", &cols, &row("1", ColVal::Null), 0),
+            derive_snapshot_event_id(
+                "public",
+                "t",
+                &cols,
+                &row("1", ColVal::Text("NULL".into())),
+                0
+            )
+        );
+        // No key column delivered: seq distinguishes identical rows.
+        let no_key = vec![ColumnDef {
+            name: "v".into(),
+            is_key: false,
+            type_id: 25,
+            type_modifier: -1,
+        }];
+        let mut r = Row::new();
+        r.insert("v".into(), ColVal::Text("x".into()));
+        assert_ne!(
+            derive_snapshot_event_id("public", "t", &no_key, &r, 0),
+            derive_snapshot_event_id("public", "t", &no_key, &r, 1)
+        );
+        assert!(derive_snapshot_event_id("public", "t", &no_key, &r, 0)
+            .starts_with("snapshot:public.t#0:"));
+    }
+
+    #[test]
+    fn event_id_serializes_and_old_json_still_parses() {
+        let mut event = WalEvent::Insert {
+            event_id: None,
+            rel_id: 1,
+            schema: "public".into(),
+            table: "orders".into(),
+            schema_version: None,
+            snapshot: false,
+            new: Row::new(),
+        };
+        // Unassigned: omitted from JSON (pre-event_id wire format).
+        assert!(!event.to_json().contains("event_id"));
+        assert_eq!(event.event_id(), None);
+
+        event.set_event_id(derive_event_id("0/1A2B3C", 0));
+        let json = event.to_json();
+        assert!(json.contains(r#""event_id":"0/1A2B3C#0""#), "{json}");
+        let back: WalEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.event_id(), Some("0/1A2B3C#0"));
+
+        // JSON produced before event_id existed still deserializes.
+        let old = r#"{"op":"insert","rel_id":1,"schema":"public","table":"orders","new":{}}"#;
+        let parsed: WalEvent = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.event_id(), None);
+    }
+
     #[test]
     fn apply_transforms_noop_on_begin() {
         let mut event = WalEvent::Begin {
@@ -594,5 +1014,128 @@ mod tests {
         };
         // Should not panic
         event.apply_transforms(&["a".to_string()], &[]);
+    }
+    // ── Schema version / diff ────────────────────────────────────────────
+
+    fn col(name: &str, is_key: bool, type_id: u32) -> ColumnDef {
+        ColumnDef {
+            name: name.into(),
+            is_key,
+            type_id,
+            type_modifier: -1,
+        }
+    }
+
+    #[test]
+    fn schema_version_stable_and_change_sensitive() {
+        let cols = vec![col("id", true, 23), col("name", false, 25)];
+        let v = schema_version("public", "users", &cols);
+        assert_eq!(v.len(), 16);
+        assert_eq!(v, schema_version("public", "users", &cols));
+        // Any change flips it: type, key flag, name, table, order.
+        assert_ne!(
+            v,
+            schema_version(
+                "public",
+                "users",
+                &[col("id", true, 20), col("name", false, 25)]
+            )
+        );
+        assert_ne!(
+            v,
+            schema_version(
+                "public",
+                "users",
+                &[col("id", false, 23), col("name", false, 25)]
+            )
+        );
+        assert_ne!(
+            v,
+            schema_version(
+                "public",
+                "users",
+                &[col("id", true, 23), col("full_name", false, 25)]
+            )
+        );
+        assert_ne!(v, schema_version("public", "people", &cols));
+        assert_ne!(
+            v,
+            schema_version(
+                "public",
+                "users",
+                &[col("name", false, 25), col("id", true, 23)]
+            )
+        );
+        // Reverting restores the original hash.
+        assert_eq!(v, schema_version("public", "users", &cols));
+    }
+
+    #[test]
+    fn diff_schema_reports_each_change_kind() {
+        let old = vec![
+            col("id", true, 23),
+            col("name", false, 25),
+            col("gone", false, 25),
+        ];
+        let new = vec![
+            col("id", false, 20),
+            col("name", false, 25),
+            col("email", false, 25),
+        ];
+        let changes = diff_schema("public", "users", &old, "public", "users", &new);
+        assert!(changes.contains(&SchemaChange::ColumnTypeChanged {
+            column: "id".into(),
+            old_type_id: 23,
+            new_type_id: 20,
+            old_type_modifier: -1,
+            new_type_modifier: -1,
+        }));
+        assert!(changes.contains(&SchemaChange::ColumnKeyChanged {
+            column: "id".into(),
+            old_is_key: true,
+            new_is_key: false,
+        }));
+        assert!(changes.contains(&SchemaChange::ColumnRemoved {
+            column: "gone".into(),
+            type_id: 25
+        }));
+        assert!(changes.contains(&SchemaChange::ColumnAdded {
+            column: "email".into(),
+            type_id: 25
+        }));
+        assert_eq!(changes.len(), 4);
+        // Identical schemas diff to nothing.
+        assert!(diff_schema("public", "users", &old, "public", "users", &old).is_empty());
+    }
+
+    #[test]
+    fn snapshot_insert_serializes_marker_streamed_does_not() {
+        let mk = |snapshot: bool| WalEvent::Insert {
+            event_id: None,
+            rel_id: 1,
+            schema: "public".into(),
+            table: "t".into(),
+            schema_version: Some("abc".into()),
+            snapshot,
+            new: Row::new(),
+        };
+        let snap = serde_json::to_value(mk(true)).unwrap();
+        assert_eq!(snap["snapshot"], serde_json::json!(true));
+        assert_eq!(snap["schema_version"], serde_json::json!("abc"));
+        let streamed = serde_json::to_value(mk(false)).unwrap();
+        assert!(streamed.get("snapshot").is_none());
+        // Old payloads without the new fields still deserialize.
+        let old: WalEvent = serde_json::from_str(
+            r#"{"op":"insert","rel_id":1,"schema":"public","table":"t","new":{"id":"1"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            WalEvent::Insert {
+                snapshot: false,
+                schema_version: None,
+                ..
+            }
+        ));
     }
 }

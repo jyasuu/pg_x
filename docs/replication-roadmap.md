@@ -171,6 +171,9 @@ Allow multiple `--sink` flags or a single downstream config that accepts multipl
 | 3. Column remapping | **Done** | 6 unit tests for `WalEvent::apply_transforms` (drop, rename, swap, update, delete, noop) |
 | 4. Multi-sink fan-out | **Done** | `--sink "stdout:pretty=true"` alongside primary subcommand; config `additional_sinks` |
 | 5. DDL replication | Skipped | N/A |
+| 6. Snapshot + stream consistency | **Done** | `--snapshot`: EXPORT_SNAPSHOT initial copy, then stream from consistent point; see replication-snapshot-health-schema.md |
+| 7. Slot health monitoring | **Done** | Periodic `pg_replication_slots` poll, retained-WAL ceiling alert, optional auto-drop of inactive slot |
+| 8. Schema evolution | **Done** | Relation diff (`changes`), per-event `schema_version` hash, fail-closed decode errors |
 
 ---
 

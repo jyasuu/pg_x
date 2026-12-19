@@ -51,7 +51,16 @@ below.
 
 ### Event shape
 
-Every event is `{"op": "insert"|"update"|"delete"|"truncate"|"begin"|"commit"|"relation", "schema": ..., "table": ..., "new": {...}, "old": {...}}`.
+Every event is `{"op": "insert"|"update"|"delete"|"truncate"|"begin"|"commit"|"relation", "event_id": ..., "schema": ..., "table": ..., "new": {...}, "old": {...}}`.
+
+- Delivery is **at-least-once, not exactly-once**: the slot resumes from the
+  last acknowledged LSN (no committed change is lost), but changes delivered
+  without the ack reaching Postgres are redelivered — an unconfirmed
+  transaction replays whole. DML/TRUNCATE events carry a stable `event_id`
+  (`"<wal-lsn>#<seq>"`, e.g. `"0/1A2B3C#0"`) that is identical on redelivery
+  and distinct per change; dedupe on it for effectively-once. It is unique
+  per source database timeline. `PGX_LSN`/`pgx-lsn` is the server WAL end at
+  delivery — not stable or unique per change, never dedupe on it.
 
 - `old` is only populated on UPDATE/DELETE.
 - Under the default `REPLICA IDENTITY DEFAULT`, non-key columns in `old` show
@@ -85,23 +94,25 @@ Every pattern below is `pgx -U $DATABASE_URL replicate --slot pgx_slot --publica
 `shell --command 'echo "[$PGX_OP] $PGX_SCHEMA.$PGX_TABLE new=$PGX_NEW"'`
 Available vars: `PGX_OP`, `PGX_SCHEMA`, `PGX_TABLE`, `PGX_LSN`, `PGX_XID`
 (BEGIN events, requires `--emit-txn-boundaries`), `PGX_NEW`, `PGX_OLD`,
-`PGX_PAYLOAD` (full event JSON).
+`PGX_PAYLOAD` (full event JSON), `PGX_EVENT_ID` (stable idempotency key).
 
-**webhook** — POST the full event JSON:
+**webhook** — POST the full event JSON with an `Idempotency-Key: <event_id>` header:
 `webhook --url https://example.com/hooks/wal --header "Authorization=Bearer mytoken"`
 
-**RabbitMQ** — AMQP publish, with `pgx-op`/`pgx-schema`/`pgx-table`/`pgx-lsn`
-headers injected automatically:
+**RabbitMQ** — AMQP publish, with `pgx-op`/`pgx-schema`/`pgx-table`/`pgx-lsn`/`pgx-event-id`
+headers injected automatically and AMQP `message_id` set to the stable
+`event_id` (so `consume --idempotent` dedupes redeliveries):
 `rabbitmq --amqp-url amqp://guest:guest@localhost:5672/%2F --exchange wal-events --routing-key pgx.wal`
 
-**Kafka** — message key set to `schema.table` so events partition naturally by table (requires `--features kafka`):
+**Kafka** — message key set to the table name so events partition naturally by table, stable `event_id` in the `pgx-event-id` header; producer idempotence is not enabled, so redeliveries append again (requires `--features kafka`):
 `kafka --brokers localhost:9092 --topic pgx-wal`
 
 **NATS (JetStream)** — publish to a subject and await the server's persistence ack, with
-`pgx-op`/`pgx-schema`/`pgx-table`/`pgx-lsn` headers injected automatically:
+`pgx-op`/`pgx-schema`/`pgx-table`/`pgx-lsn`/`pgx-event-id` headers plus
+`Nats-Msg-Id: <event_id>` (JetStream duplicate window) injected automatically:
 `nats --nats-url nats://localhost:4222 --nats-subject pgx.wal --nats-stream pgx-events --nats-create-stream`
 
-**Parquet** — Hive-partitioned files per table (`schema/table/year=/month=/day=/part-*.parquet`), plus `_pgx_op`, `_pgx_lsn`, `_pgx_old` metadata columns:
+**Parquet** — Hive-partitioned files per table (`schema/table/year=/month=/day=/part-*.parquet`), plus `_pgx_op`, `_pgx_lsn`, `_pgx_event_id`, `_pgx_old` metadata columns; append-only, redeliveries write duplicate rows (dedupe on `_pgx_event_id`):
 `parquet --output-dir ./wal_archive --max-rows 50000 --compression zstd`
 
 **Postgres** (fan-out replica) — apply changes to a second Postgres instance, batched:
@@ -125,7 +136,7 @@ file (not available as a bare CLI flag) — e.g. apply to a Postgres replica
 ## `listen` — NOTIFY forwarding
 
 Requires the application to call `pg_notify(channel, payload)` explicitly.
-Delivery is at-most-once (use `replicate` if you need at-least-once; consumers should dedupe on the event LSN).
+Delivery is at-most-once (use `replicate` if you need at-least-once; consumers should dedupe on the event's `event_id`).
 
 ### Two modes
 
@@ -185,6 +196,10 @@ any custom keys placed in `meta.routing.shell_env`.
 
 **Elasticsearch** (contract mode, resolves a GraphQL query by `event_type` and indexes the composed document directly — see the full example below):
 `pgx listen -C materials elasticsearch --index materials --id-field mat_no`
+If composition comes back empty (source row deleted), the document is
+deleted from the index (id from `--id-field` in the NOTIFY payload).
+Documents are bulk-buffered (500 / 5 s) and acked once buffered, so a crash
+before flush can lose them.
 
 ### Backpressure control
 
@@ -250,7 +265,11 @@ batch_by = "mat_no"
 
 **stdout** (inspect the composed document): `--sink stdout`
 
-**Elasticsearch** (bulk-indexed, buffered at 500 docs / 5s intervals for throughput): `--sink elasticsearch --es-url http://localhost:9200 --index materials --id-field mat_no`
+**Elasticsearch** (bulk-indexed, buffered at 500 docs / 5s intervals for throughput; acked once buffered, so a crash before flush loses buffered docs): `--sink elasticsearch --es-url http://localhost:9200 --index materials --id-field mat_no`
+Empty composition (source row deleted) deletes the document only when keyed
+by message id (`--idempotent` without `--id-field`); with `--id-field` it
+fails the message loudly and the stale document remains. KV and
+postgres-vector sinks have no delete path (stale key/row until TTL/manual cleanup).
 
 **Webhook**: `--sink webhook --webhook-url https://hooks.example.com/events`
 

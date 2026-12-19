@@ -4,12 +4,15 @@ use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
+use crate::dlq::{deliver_with_retry, DeliveryOutcome, DlqArgs, DlqRecord, DlqStore};
 use crate::downstream::{contract::NotifyEvent, sink::Downstream};
 #[cfg(feature = "nats")]
 use crate::utils::config::merge_bool;
+use crate::utils::config::DlqConfig;
 use crate::utils::config::{
     merge_opt, merge_vec, ChannelFullBehavior, Connection, DownstreamSinkKind, ResolverConfig,
 };
@@ -38,9 +41,14 @@ pub struct ListenArgs {
     pub reconnect_max_ms: Option<u64>,
 
     /// Behavior when the internal notification channel is full.
-    /// Options: block (waits for space), drop_oldest (drops oldest), grow (unbounded).
+    /// Options: block (waits for space), drop_oldest (drops the incoming
+    /// notification when full — historical name; counted, logged, and
+    /// dead-lettered when the DLQ is enabled), grow (large bounded buffer).
     #[arg(long, default_value = "drop_oldest")]
     pub channel_full_behavior: ChannelFullBehavior,
+
+    #[command(flatten)]
+    pub dlq: DlqArgs,
 
     #[command(subcommand)]
     pub downstream: DownstreamCommand,
@@ -187,6 +195,7 @@ pub async fn run(
     conn: Option<&Connection>,
     use_tls: bool,
     resolvers: &HashMap<String, ResolverConfig>,
+    dlq_cfg: Option<&DlqConfig>,
 ) -> Result<()> {
     // Merge connection-level defaults into CLI args (CLI wins).
     if let Some(cfg) = conn.and_then(|c| c.listen.as_ref()) {
@@ -330,6 +339,16 @@ pub async fn run(
     let sink: Arc<dyn Downstream> =
         build_downstream(&args.downstream, &url, use_tls, resolvers).await?;
 
+    // DLQ (enabled by default): sink failures retry with backoff, then the
+    // event is persisted for `pgx dlq replay` instead of being lost —
+    // `listen` has no broker/WAL to redeliver from.
+    let dlq = args.dlq.resolve(dlq_cfg);
+    let dlq_store = dlq.store;
+    let retry_policy = dlq.retry;
+    let sink_target = downstream_target(&args.downstream);
+    let sink_mode = downstream_mode(&args.downstream);
+    let dropped_total = Arc::new(AtomicU64::new(0));
+
     let reconnect = ReconnectConfig {
         max_attempts: max_reconnect_attempts,
         base_ms: reconnect_base_ms,
@@ -343,6 +362,10 @@ pub async fn run(
         move |shutdown| {
             let args = args.clone();
             let sink = sink.clone();
+            let dlq_store = dlq_store.clone();
+            let sink_target = sink_target.clone();
+            let sink_mode = sink_mode.clone();
+            let dropped_total = dropped_total.clone();
             let url = url.clone();
             let use_tls = use_tls;
             async move {
@@ -379,63 +402,64 @@ pub async fn run(
                 let (tx, mut rx) =
                     tokio::sync::mpsc::channel::<tokio_postgres::Notification>(channel_capacity);
 
-                let drain_handle = tokio::spawn(async move {
-                    use std::future::Future;
-                    use std::pin::Pin;
-                    use std::task::{Context as Cx, Poll};
-
-                    struct Drainer<S> {
-                        conn: tokio_postgres::Connection<tokio_postgres::Socket, S>,
-                        tx: tokio::sync::mpsc::Sender<tokio_postgres::Notification>,
-                        behavior: ChannelFullBehavior,
-                    }
-
-                    impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Future for Drainer<S> {
-                        type Output = ();
-                        fn poll(mut self: Pin<&mut Self>, cx: &mut Cx<'_>) -> Poll<()> {
-                            loop {
-                                match self.conn.poll_message(cx) {
-                                    Poll::Pending => return Poll::Pending,
-                                    Poll::Ready(None) => return Poll::Ready(()),
-                                    Poll::Ready(Some(Ok(tokio_postgres::AsyncMessage::Notification(
-                                        n,
-                                    )))) => match self.behavior {
-                                        ChannelFullBehavior::DropOldest => {
-                                            if self.tx.try_send(n).is_err() {
-                                                // Channel full — downstream is slow, drop
-                                                // oldest to apply backpressure.
-                                            }
-                                        }
+                let drain_handle = {
+                    let dlq_store = dlq_store.clone();
+                    let sink_name = sink.name().to_string();
+                    let sink_target = sink_target.clone();
+                    let sink_mode = sink_mode.clone();
+                    let dropped_total = dropped_total.clone();
+                    tokio::spawn(async move {
+                        let mut connection = connection;
+                        loop {
+                            let message = std::future::poll_fn(|cx| {
+                                connection.poll_message(cx)
+                            })
+                            .await;
+                            match message {
+                                None => return,
+                                Some(Ok(tokio_postgres::AsyncMessage::Notification(n))) => {
+                                    match behavior {
+                                        // True backpressure: wait for space.
+                                        // (The previous implementation consumed
+                                        // the notification, returned Pending with
+                                        // no waker registered for channel space,
+                                        // and lost the event.)
                                         ChannelFullBehavior::Block => {
-                                            if self.tx.try_send(n).is_err() {
-                                                // Channel full — wait for space by returning
-                                                // Pending. The waker will be notified when
-                                                // the downstream consumes.
-                                                return Poll::Pending;
+                                            if tx.send(n).await.is_err() {
+                                                return;
                                             }
                                         }
-                                        ChannelFullBehavior::Grow => {
-                                            let _ = self.tx.try_send(n);
+                                        ChannelFullBehavior::DropOldest
+                                        | ChannelFullBehavior::Grow => {
+                                            if let Err(e) = tx.try_send(n) {
+                                                let n = match e {
+                                                    tokio::sync::mpsc::error::TrySendError::Full(n) => n,
+                                                    tokio::sync::mpsc::error::TrySendError::Closed(n) => n,
+                                                };
+                                                handle_dropped_notification(
+                                                    n,
+                                                    &behavior,
+                                                    &dropped_total,
+                                                    dlq_store.as_ref(),
+                                                    &sink_name,
+                                                    sink_target.as_deref(),
+                                                    sink_mode.as_deref(),
+                                                )
+                                                .await;
+                                            }
                                         }
-                                    },
-                                    Poll::Ready(Some(Ok(_))) => {}
-                                    Poll::Ready(Some(Err(e))) => {
-                                        error!(error = %e, "PostgreSQL connection error");
-                                        return Poll::Ready(());
-                                        // Drainer drops here -> tx dropped -> rx.recv() = None
                                     }
+                                }
+                                Some(Ok(_)) => {}
+                                Some(Err(e)) => {
+                                    error!(error = %e, "PostgreSQL connection error");
+                                    return;
+                                    // Drainer drops here -> tx dropped -> rx.recv() = None
                                 }
                             }
                         }
-                    }
-
-                    Drainer {
-                        conn: connection,
-                        tx,
-                        behavior,
-                    }
-                    .await
-                });
+                    })
+                };
                 // tx is fully moved into spawn — no copy remains in this scope.
 
                 // ── LISTEN ────────────────────────────────────────────────────
@@ -491,8 +515,24 @@ pub async fn run(
                                         "NOTIFY received"
                                     );
 
-                                    if let Err(e) = sink.send(&event).await {
-                                        error!(sink = sink.name(), error = %e, "Downstream send failed");
+                                    let outcome = deliver_with_retry(
+                                        &retry_policy,
+                                        sink.name(),
+                                        || sink.send(&event),
+                                    )
+                                    .await;
+                                    if let DeliveryOutcome::Failed { attempts, error } = outcome {
+                                        dead_letter_notify(
+                                            dlq_store.as_ref(),
+                                            sink.name(),
+                                            sink_target.as_deref(),
+                                            sink_mode.as_deref(),
+                                            &event,
+                                            attempts,
+                                            &format!("{error:#}"),
+                                            "sink_delivery_failed",
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -649,4 +689,167 @@ async fn build_downstream(
             Ok(Arc::new(ds))
         }
     }
+}
+
+/// Non-secret sink target descriptor for DLQ records. Shell commands and
+/// connection URLs (which embed passwords) are never recorded.
+fn downstream_target(cmd: &DownstreamCommand) -> Option<String> {
+    match cmd {
+        #[cfg(feature = "rabbitmq")]
+        DownstreamCommand::Rabbitmq(a) => Some(format!("{}/{}", a.exchange, a.routing_key)),
+        #[cfg(feature = "kafka")]
+        DownstreamCommand::Kafka(a) => Some(a.topic.clone()),
+        #[cfg(feature = "nats")]
+        DownstreamCommand::Nats(a) => Some(a.nats_subject.clone()),
+        #[cfg(feature = "webhook")]
+        DownstreamCommand::Webhook(a) => a.url.clone(),
+        DownstreamCommand::Shell(_) => None,
+        #[cfg(feature = "elasticsearch")]
+        DownstreamCommand::Elasticsearch(a) => {
+            Some(a.index.clone().unwrap_or_else(|| "pgx".to_string()))
+        }
+    }
+}
+
+fn downstream_mode(cmd: &DownstreamCommand) -> Option<String> {
+    let mode = match cmd {
+        #[cfg(feature = "rabbitmq")]
+        DownstreamCommand::Rabbitmq(a) => Some(&a.mode),
+        #[cfg(feature = "kafka")]
+        DownstreamCommand::Kafka(a) => Some(&a.mode),
+        #[cfg(feature = "nats")]
+        DownstreamCommand::Nats(a) => Some(&a.mode),
+        #[cfg(feature = "webhook")]
+        DownstreamCommand::Webhook(a) => Some(&a.mode),
+        DownstreamCommand::Shell(a) => Some(&a.mode),
+        #[cfg(feature = "elasticsearch")]
+        DownstreamCommand::Elasticsearch(_) => None,
+    };
+    mode.map(|m| match m {
+        ForwardMode::Simple => "simple".to_string(),
+        ForwardMode::Contract => "contract".to_string(),
+    })
+}
+
+fn notify_record(
+    sink_name: &str,
+    sink_target: Option<&str>,
+    sink_mode: Option<&str>,
+    event: &NotifyEvent,
+    attempts: u32,
+    error: &str,
+    reason: &str,
+) -> DlqRecord {
+    let mut record = DlqRecord::new(
+        "listen",
+        sink_name,
+        serde_json::json!({
+            "channel": event.channel,
+            "payload": event.payload,
+            "pid": event.pid,
+        }),
+        attempts,
+        error,
+    )
+    .with_target(sink_target.map(|t| t.to_string()))
+    .with_metadata("channel", event.channel.clone())
+    .with_metadata("reason", reason);
+    if let Some(mode) = sink_mode {
+        record = record.with_metadata("mode", mode);
+    }
+    record
+}
+
+/// Persist a failed NOTIFY event to the DLQ, or log loudly that it is lost
+/// (DLQ disabled or the DLQ write itself failed). Never silent.
+#[allow(clippy::too_many_arguments)]
+async fn dead_letter_notify(
+    dlq_store: Option<&Arc<DlqStore>>,
+    sink_name: &str,
+    sink_target: Option<&str>,
+    sink_mode: Option<&str>,
+    event: &NotifyEvent,
+    attempts: u32,
+    error: &str,
+    reason: &str,
+) {
+    match dlq_store {
+        Some(store) => {
+            let record = notify_record(
+                sink_name,
+                sink_target,
+                sink_mode,
+                event,
+                attempts,
+                error,
+                reason,
+            );
+            let id = record.id.clone();
+            match store.append_async(record).await {
+                Ok(()) => error!(
+                    sink = sink_name,
+                    channel = %event.channel,
+                    attempts,
+                    dlq_id = %id,
+                    dlq_path = %store.path().display(),
+                    error = %error,
+                    "Downstream delivery failed; event dead-lettered (replay with `pgx dlq replay`)"
+                ),
+                Err(e) => error!(
+                    sink = sink_name,
+                    channel = %event.channel,
+                    attempts,
+                    error = %error,
+                    dlq_error = %e,
+                    "Downstream delivery failed AND DLQ write failed; event is lost"
+                ),
+            }
+        }
+        None => error!(
+            sink = sink_name,
+            channel = %event.channel,
+            attempts,
+            error = %error,
+            "Downstream delivery failed and DLQ is disabled; event is lost"
+        ),
+    }
+}
+
+/// A notification dropped because the internal channel was full: count it,
+/// warn (first drop and every 100th, to avoid log flooding under overload),
+/// and dead-letter it when the DLQ is enabled.
+async fn handle_dropped_notification(
+    n: tokio_postgres::Notification,
+    behavior: &ChannelFullBehavior,
+    dropped_total: &AtomicU64,
+    dlq_store: Option<&Arc<DlqStore>>,
+    sink_name: &str,
+    sink_target: Option<&str>,
+    sink_mode: Option<&str>,
+) {
+    let total = dropped_total.fetch_add(1, Ordering::SeqCst) + 1;
+    if total == 1 || total.is_multiple_of(100) {
+        warn!(
+            dropped_total = total,
+            behavior = %behavior,
+            channel = %n.channel(),
+            "Internal notification channel full; dropping notification (consider --channel-full-behavior block)"
+        );
+    }
+    let event = NotifyEvent {
+        channel: n.channel().to_string(),
+        payload: n.payload().to_string(),
+        pid: n.process_id(),
+    };
+    dead_letter_notify(
+        dlq_store,
+        sink_name,
+        sink_target,
+        sink_mode,
+        &event,
+        0,
+        &format!("dropped: internal channel full ({behavior})"),
+        "channel_full",
+    )
+    .await;
 }

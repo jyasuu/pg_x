@@ -12,6 +12,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::consumer::dedupe::{spawn_dedup_sweeper, DedupCache};
 use crate::consumer::r#trait::{BrokerMessage, ConsumeSink, Consumer, DeliveryTag, RecvOutcome};
+use crate::dlq::{deliver_with_retry, DeliveryOutcome, DlqRecord, DlqStore, RetryPolicy};
 use crate::downstream::contract::ContractMessage;
 use crate::graphql::query::{NamedQuery, QueryLoader};
 use crate::utils::session_loop::{SessionExit, Shutdown};
@@ -41,6 +42,8 @@ pub struct ConsumeSession {
     sink: Arc<dyn ConsumeSink>,
     compose: Arc<dyn Compose>,
     dedup: Option<Arc<DedupCache>>,
+    dlq: Option<Arc<DlqStore>>,
+    retry: RetryPolicy,
 }
 
 impl ConsumeSession {
@@ -56,6 +59,8 @@ impl ConsumeSession {
         queries: Arc<QueryLoader>,
         sink: Arc<dyn ConsumeSink>,
         compose: Arc<dyn Compose>,
+        dlq: Option<Arc<DlqStore>>,
+        retry: RetryPolicy,
     ) -> Self {
         let dedup = if idempotent {
             let ttl = Duration::from_secs(dedup_ttl.unwrap_or(900));
@@ -79,7 +84,34 @@ impl ConsumeSession {
             sink,
             compose,
             dedup,
+            dlq,
+            retry,
         }
+    }
+
+    /// Build the DLQ record for a failed message. Sink-stage records carry
+    /// the composed document (what replay delivers); earlier stages carry
+    /// the raw broker payload (what an operator needs to fix and resubmit).
+    #[allow(clippy::too_many_arguments)]
+    fn dlq_record(
+        &self,
+        stage: &str,
+        topic: &str,
+        query: Option<&str>,
+        msg_id: Option<&str>,
+        payload: Value,
+        attempts: u32,
+        error: &str,
+    ) -> Option<DlqRecord> {
+        self.dlq.as_ref()?;
+        let mut record = DlqRecord::new("consume", self.sink.name(), payload, attempts, error)
+            .with_idempotency_key(msg_id.map(|s| s.to_string()))
+            .with_metadata("stage", stage)
+            .with_metadata("topic", topic);
+        if let Some(q) = query {
+            record = record.with_metadata("query", q);
+        }
+        Some(record)
     }
 
     /// Run one session against a connected consumer until shutdown, a dropped
@@ -149,6 +181,15 @@ impl ConsumeSession {
                     None => {
                         let message =
                             format!("Message is not a valid ContractMessage (topic={})", topic);
+                        let record = self.dlq_record(
+                            "parse",
+                            &topic,
+                            None,
+                            msg_id,
+                            Value::String(msg.payload.clone()),
+                            0,
+                            &message,
+                        );
                         if let Err(e) = fail(
                             &self.on_error,
                             consumer,
@@ -156,6 +197,8 @@ impl ConsumeSession {
                             ErrorStage::Parse,
                             &message,
                             anyhow!(message.clone()),
+                            self.dlq.as_ref(),
+                            record,
                         )
                         .await
                         {
@@ -177,6 +220,15 @@ impl ConsumeSession {
                 None => {
                     let message =
                         format!("No named query '{}' found (topic={})", query_name, topic);
+                    let record = self.dlq_record(
+                        "lookup",
+                        &topic,
+                        Some(&query_name),
+                        msg_id,
+                        Value::String(msg.payload.clone()),
+                        0,
+                        &message,
+                    );
                     if let Err(e) = fail(
                         &self.on_error,
                         consumer,
@@ -184,6 +236,8 @@ impl ConsumeSession {
                         ErrorStage::Lookup,
                         &message,
                         anyhow!(message.clone()),
+                        self.dlq.as_ref(),
+                        record,
                     )
                     .await
                     {
@@ -200,11 +254,33 @@ impl ConsumeSession {
                 Ok(doc) => {
                     // ── Send to sink ─────────────────────────────────────────
                     let sink_msg_id = if self.idempotent { msg_id } else { None };
-                    if let Err(e) = self.sink.send(&doc, sink_msg_id).await {
+                    let outcome = deliver_with_retry(&self.retry, self.sink.name(), || {
+                        self.sink.send(&doc, sink_msg_id)
+                    })
+                    .await;
+                    if let DeliveryOutcome::Failed { attempts, error: e } = outcome {
                         let message =
                             format!("Sink failed (topic={}, query={})", topic, query_name);
-                        if let Err(e) =
-                            fail(&self.on_error, consumer, tag, ErrorStage::Sink, &message, e).await
+                        let record = self.dlq_record(
+                            "sink",
+                            &topic,
+                            Some(&query_name),
+                            msg_id,
+                            doc.clone(),
+                            attempts,
+                            &format!("{e:#}"),
+                        );
+                        if let Err(e) = fail(
+                            &self.on_error,
+                            consumer,
+                            tag,
+                            ErrorStage::Sink,
+                            &message,
+                            e,
+                            self.dlq.as_ref(),
+                            record,
+                        )
+                        .await
                         {
                             break Err(e);
                         }
@@ -229,6 +305,15 @@ impl ConsumeSession {
                         "GraphQL execution failed (topic={}, query={})",
                         topic, query_name
                     );
+                    let record = self.dlq_record(
+                        "compose",
+                        &topic,
+                        Some(&query_name),
+                        msg_id,
+                        Value::String(msg.payload.clone()),
+                        0,
+                        &format!("{e:#}"),
+                    );
                     if let Err(e) = fail(
                         &self.on_error,
                         consumer,
@@ -236,6 +321,8 @@ impl ConsumeSession {
                         ErrorStage::Compose,
                         &message,
                         e,
+                        self.dlq.as_ref(),
+                        record,
                     )
                     .await
                     {
@@ -260,8 +347,17 @@ impl ConsumeSession {
 // ── Variable extraction helpers ──────────────────────────────────────────────
 
 /// Fail the current message through the error policy: log, settle with the
-/// consumer (nack), and return `Err` when the policy aborts the session. The
-/// caller resumes the loop on `Ok`.
+/// consumer (ack/nack), and return `Err` when the policy aborts the session.
+/// The caller resumes the loop on `Ok`.
+///
+/// With a DLQ configured, `Discard` and `Requeue` outcomes first persist the
+/// event: a discarded (poison) message becomes replayable instead of lost,
+/// and a sink failure that exhausted in-session retries is acked once safely
+/// dead-lettered instead of redelivering forever. If the DLQ write itself
+/// fails, sink failures fall back to broker requeue (nothing is acked
+/// unpersisted) and discards are logged as lost. `Abort` never dead-letters:
+/// the broker retains the message, so a DLQ copy would only duplicate it.
+#[allow(clippy::too_many_arguments)]
 async fn fail(
     on_error: &ConsumeErrorMode,
     consumer: &dyn Consumer,
@@ -269,16 +365,56 @@ async fn fail(
     stage: ErrorStage,
     message: &str,
     err: anyhow::Error,
+    dlq: Option<&Arc<DlqStore>>,
+    record: Option<DlqRecord>,
 ) -> Result<()> {
     match on_error.handle(stage) {
         ErrorAction::Discard => {
-            warn!(error = %err, "{message} — discarded per lenient policy");
+            match (dlq, record) {
+                (Some(store), Some(record)) => {
+                    let id = record.id.clone();
+                    match store.append_async(record).await {
+                        Ok(()) => warn!(
+                            error = %err, dlq_id = %id,
+                            "{message} — dead-lettered per lenient policy (replay with `pgx dlq replay`)"
+                        ),
+                        Err(e) => error!(
+                            error = %err, dlq_error = %e,
+                            "{message} — discarded and DLQ write failed; message is lost"
+                        ),
+                    }
+                }
+                _ => warn!(error = %err, "{message} — discarded per lenient policy (DLQ disabled)"),
+            }
             let _ = consumer.nack(tag, false).await;
             Ok(())
         }
         ErrorAction::Requeue => {
-            warn!(error = %err, "{message} — requeued per lenient policy");
-            let _ = consumer.nack(tag, true).await;
+            match (dlq, record) {
+                (Some(store), Some(record)) => {
+                    let id = record.id.clone();
+                    match store.append_async(record).await {
+                        Ok(()) => {
+                            warn!(
+                                error = %err, dlq_id = %id,
+                                "{message} — retries exhausted, dead-lettered and acked (replay with `pgx dlq replay`)"
+                            );
+                            let _ = consumer.ack(tag).await;
+                        }
+                        Err(e) => {
+                            error!(
+                                error = %err, dlq_error = %e,
+                                "{message} — DLQ write failed; requeueing via broker"
+                            );
+                            let _ = consumer.nack(tag, true).await;
+                        }
+                    }
+                }
+                _ => {
+                    warn!(error = %err, "{message} — requeued per lenient policy (DLQ disabled)");
+                    let _ = consumer.nack(tag, true).await;
+                }
+            }
             Ok(())
         }
         ErrorAction::Abort => {
@@ -512,6 +648,12 @@ mod error_policy_seam_tests {
             loader_with("default"),
             sink,
             compose,
+            None,
+            RetryPolicy {
+                max_retries: 0,
+                base_ms: 1,
+                max_ms: 1,
+            },
         ))
     }
 
@@ -613,6 +755,12 @@ mod error_policy_seam_tests {
             loader_with("default"),
             Arc::new(OkSink),
             Arc::new(OkCompose),
+            None,
+            RetryPolicy {
+                max_retries: 0,
+                base_ms: 1,
+                max_ms: 1,
+            },
         ));
         let (exit, nacks) = run_session(sess, scripted(vec![msg(7, "{}")])).await;
 
@@ -631,6 +779,12 @@ mod error_policy_seam_tests {
             loader_with("default"),
             Arc::new(OkSink),
             Arc::new(OkCompose),
+            None,
+            RetryPolicy {
+                max_retries: 0,
+                base_ms: 1,
+                max_ms: 1,
+            },
         ));
         let (exit, nacks) = run_session(sess, scripted(vec![msg(7, "{}")])).await;
 
@@ -665,6 +819,46 @@ mod error_policy_seam_tests {
 
         assert_eq!(nacks, vec![(DeliveryTag::from_u64(7), true)]);
         assert!(matches!(exit, SessionExit::Fatal(_)));
+    }
+
+    #[tokio::test]
+    async fn lenient_sink_failure_dead_letters_and_acks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DlqStore::new(dir.path().join("dlq.jsonl")));
+        let sess = Arc::new(ConsumeSession::new(
+            ConsumeQueryMode::Simple,
+            ConsumeErrorMode::Lenient,
+            false,
+            None,
+            "default".to_string(),
+            loader_with("default"),
+            Arc::new(FailingSink),
+            Arc::new(OkCompose),
+            Some(Arc::clone(&store)),
+            RetryPolicy {
+                max_retries: 1,
+                base_ms: 1,
+                max_ms: 1,
+            },
+        ));
+        let consumer = scripted(vec![msg(7, "{}")]);
+        let (tx, rx) = watch::channel(false);
+        let _tx = tx;
+        let mut shutdown = Shutdown::from_receiver(rx);
+        let exit = sess.run(&consumer, &mut shutdown).await;
+        assert!(matches!(exit, SessionExit::ReconnectAfterHealthy));
+        // Acked (settled via DLQ), not requeued.
+        assert_eq!(
+            *consumer.acks.lock().unwrap(),
+            vec![DeliveryTag::from_u64(7)]
+        );
+        assert!(consumer.nacks.lock().unwrap().is_empty());
+        let (records, _) = store.list().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].source, "consume");
+        assert_eq!(records[0].attempts, 2);
+        assert_eq!(records[0].idempotency_key.as_deref(), Some("m1"));
+        assert_eq!(records[0].payload, json!({"ok": true}));
     }
 
     struct FailingRecvConsumer;

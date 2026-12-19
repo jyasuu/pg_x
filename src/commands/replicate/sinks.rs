@@ -2,9 +2,18 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(any(
+    feature = "rabbitmq",
+    feature = "nats",
+    feature = "kafka",
+    feature = "webhook"
+))]
+use super::PGX_EVENT_ID;
+#[cfg(any(feature = "rabbitmq", feature = "nats", feature = "kafka"))]
+use super::PGX_TABLE;
 use super::{ReplicateArgs, ReplicateDownstreamCommand, PGX_PAYLOAD};
 #[cfg(any(feature = "rabbitmq", feature = "nats"))]
-use super::{PGX_LSN, PGX_OP, PGX_SCHEMA, PGX_TABLE};
+use super::{PGX_LSN, PGX_OP, PGX_SCHEMA};
 use crate::utils::config::DownstreamSinkKind;
 
 #[async_trait::async_trait]
@@ -89,7 +98,7 @@ impl WalSink for WebhookWalSink {
         "webhook"
     }
 
-    async fn send_wal(&self, event_json: &str, _env: &HashMap<String, String>) -> Result<()> {
+    async fn send_wal(&self, event_json: &str, env: &HashMap<String, String>) -> Result<()> {
         use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
         use std::str::FromStr;
 
@@ -98,6 +107,15 @@ impl WalSink for WebhookWalSink {
         for (k, v) in &self.default_headers {
             if let (Ok(name), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
                 hmap.insert(name, val);
+            }
+        }
+        // Stable per-change key so the receiver can dedupe redeliveries.
+        // A user-supplied Idempotency-Key header wins.
+        if !hmap.contains_key("idempotency-key") {
+            if let Some(id) = env.get(PGX_EVENT_ID) {
+                if let Ok(val) = HeaderValue::from_str(id) {
+                    hmap.insert(HeaderName::from_static("idempotency-key"), val);
+                }
             }
         }
         self.client
@@ -136,7 +154,7 @@ impl WalSink for RabbitmqWalSink {
         use std::collections::BTreeMap;
 
         let mut headers: BTreeMap<ShortString, AMQPValue> = BTreeMap::new();
-        for key in [PGX_OP, PGX_SCHEMA, PGX_TABLE, PGX_LSN] {
+        for key in [PGX_OP, PGX_SCHEMA, PGX_TABLE, PGX_LSN, PGX_EVENT_ID] {
             if let Some(val) = env.get(key) {
                 let header_key = key.to_lowercase().replace('_', "-");
                 headers.insert(
@@ -145,7 +163,12 @@ impl WalSink for RabbitmqWalSink {
                 );
             }
         }
-        let props = BasicProperties::default().with_headers(FieldTable::from(headers));
+        let mut props = BasicProperties::default().with_headers(FieldTable::from(headers));
+        // Stable message_id: `consume --idempotent` dedupes on this
+        // property, so a redelivered WAL change is recognised downstream.
+        if let Some(id) = env.get(PGX_EVENT_ID) {
+            props = props.with_message_id(ShortString::from(id.as_str()));
+        }
         self.channel
             .basic_publish(
                 &self.exchange,
@@ -176,14 +199,22 @@ impl WalSink for KafkaWalSink {
     }
 
     async fn send_wal(&self, event_json: &str, env: &HashMap<String, String>) -> Result<()> {
+        use rdkafka::message::{Header, OwnedHeaders};
         use rdkafka::producer::FutureRecord;
 
         let key = env.get(PGX_TABLE).map(|s| s.as_str()).unwrap_or("pgx-wal");
+        let mut record = FutureRecord::to(&self.topic).key(key).payload(event_json);
+        // The record key stays the table name (partitioning/ordering), so
+        // the stable per-change key rides in a header; `consume
+        // --idempotent` prefers it over the record key for dedupe.
+        if let Some(id) = env.get(PGX_EVENT_ID) {
+            record = record.headers(OwnedHeaders::new().insert(Header {
+                key: "pgx-event-id",
+                value: Some(id.as_bytes()),
+            }));
+        }
         self.producer
-            .send(
-                FutureRecord::to(&self.topic).key(key).payload(event_json),
-                std::time::Duration::from_secs(5),
-            )
+            .send(record, std::time::Duration::from_secs(5))
             .await
             .map_err(|(e, _)| anyhow::anyhow!("Kafka send failed: {e}"))?;
         Ok(())
@@ -205,11 +236,16 @@ impl WalSink for NatsWalSink {
 
     async fn send_wal(&self, event_json: &str, env: &HashMap<String, String>) -> Result<()> {
         let mut headers: Vec<(String, String)> = Vec::new();
-        for key in [PGX_OP, PGX_SCHEMA, PGX_TABLE, PGX_LSN] {
+        for key in [PGX_OP, PGX_SCHEMA, PGX_TABLE, PGX_LSN, PGX_EVENT_ID] {
             if let Some(val) = env.get(key) {
                 let header_key = key.to_lowercase().replace('_', "-");
                 headers.push((header_key, val.clone()));
             }
+        }
+        // Nats-Msg-Id engages JetStream's duplicate window and is the
+        // identity `consume --idempotent` dedupes on.
+        if let Some(id) = env.get(PGX_EVENT_ID) {
+            headers.push(("Nats-Msg-Id".to_string(), id.clone()));
         }
         self.nats.publish(&self.subject, &headers, event_json).await
     }

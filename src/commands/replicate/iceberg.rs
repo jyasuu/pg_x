@@ -223,6 +223,7 @@ async fn flush_table_to_iceberg(
     let meta_field = |name: &str, nullable: bool| Field::new(name, DataType::Utf8, nullable);
     fields.push(meta_field("_pgx_op", false));
     fields.push(meta_field("_pgx_lsn", false));
+    fields.push(meta_field("_pgx_event_id", true));
     fields.push(meta_field("_pgx_old", true));
     for col in &columns {
         fields.push(meta_field(col, true));
@@ -243,6 +244,7 @@ async fn flush_table_to_iceberg(
     let num_events = events.len();
     let mut op_builder = StringBuilder::with_capacity(num_events, num_events * 8);
     let mut lsn_builder = StringBuilder::with_capacity(num_events, num_events * 16);
+    let mut event_id_builder = StringBuilder::with_capacity(num_events, num_events * 16);
     let mut old_builder = StringBuilder::with_capacity(num_events, num_events * 32);
     let mut col_builders: Vec<StringBuilder> = (0..columns.len())
         .map(|_| StringBuilder::with_capacity(num_events, num_events * 16))
@@ -258,6 +260,10 @@ async fn flush_table_to_iceberg(
 
         op_builder.append_value(op);
         lsn_builder.append_value(&ae.lsn);
+        match ae.event.event_id() {
+            Some(id) => event_id_builder.append_value(id),
+            None => event_id_builder.append_null(),
+        }
 
         if let Some(old) = old_row {
             let old_json = serde_json::to_string(old).unwrap_or_default();
@@ -286,6 +292,7 @@ async fn flush_table_to_iceberg(
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(num_fields);
     arrays.push(Arc::new(op_builder.finish()));
     arrays.push(Arc::new(lsn_builder.finish()));
+    arrays.push(Arc::new(event_id_builder.finish()));
     arrays.push(Arc::new(old_builder.finish()));
     for mut builder in col_builders {
         arrays.push(Arc::new(builder.finish()));
@@ -410,9 +417,12 @@ mod tests {
             row.insert(k.to_string(), ColVal::Text(v.to_string()));
         }
         WalEvent::Insert {
+            event_id: None,
             rel_id: 1,
             schema: "public".to_string(),
             table: table.to_string(),
+            schema_version: None,
+            snapshot: false,
             new: row,
         }
         .to_json()
@@ -428,9 +438,11 @@ mod tests {
             new.insert(k.to_string(), ColVal::Text(v.to_string()));
         }
         WalEvent::Update {
+            event_id: None,
             rel_id: 1,
             schema: "public".to_string(),
             table: table.to_string(),
+            schema_version: None,
             old: Some(old),
             new,
         }
@@ -443,9 +455,11 @@ mod tests {
             row.insert(k.to_string(), ColVal::Text(v.to_string()));
         }
         WalEvent::Delete {
+            event_id: None,
             rel_id: 1,
             schema: "public".to_string(),
             table: table.to_string(),
+            schema_version: None,
             old: row,
         }
         .to_json()

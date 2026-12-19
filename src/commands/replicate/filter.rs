@@ -841,9 +841,12 @@ mod tests {
 
     fn insert_event(schema: &str, table: &str, pairs: &[(&str, &str)]) -> WalEvent {
         WalEvent::Insert {
+            event_id: None,
             rel_id: 1,
             schema: schema.to_string(),
             table: table.to_string(),
+            schema_version: None,
+            snapshot: false,
             new: text_row(pairs),
         }
     }

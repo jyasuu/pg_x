@@ -11,14 +11,15 @@ use tracing::{error, info, warn};
 
 use crate::commands::consume_session::{Compose, ConsumeSession};
 use crate::consumer::r#trait::{ConsumeSink, Consumer};
+use crate::dlq::DlqArgs;
 use crate::embed::{default_template, EmbedApi};
 #[cfg(feature = "embed")]
 use crate::embed::{interpolate, Embed, EmbedClient};
 use crate::graphql::query::{NamedQuery, QueryLoader};
 use crate::graphql::{executor, pool::QueryConn, schema::SchemaRegistry};
 use crate::utils::config::{
-    Connection, ConsumeConfig, ConsumeSinkKind, ConsumeSourceKind, EmbedConfig, MutationConfig,
-    ResolverConfig,
+    Connection, ConsumeConfig, ConsumeSinkKind, ConsumeSourceKind, DlqConfig, EmbedConfig,
+    MutationConfig, ResolverConfig,
 };
 use crate::utils::session_loop::{self, ReconnectConfig, SessionExit};
 use crate::utils::signal::shutdown_signal;
@@ -183,6 +184,9 @@ pub struct ConsumeArgs {
     /// has no target_url of its own.
     #[arg(long, env = "MUTATE_TARGET_URL")]
     pub mutate_target_url: Option<String>,
+
+    #[command(flatten)]
+    pub dlq: DlqArgs,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -297,11 +301,26 @@ impl ConsumeSink for ElasticsearchConsumeSink {
     }
 
     async fn send(&self, doc: &Value, msg_id: Option<&str>) -> Result<()> {
-        let doc_id = crate::downstream::delivery::elasticsearch::Elasticsearch::doc_id(
-            self.id_field.as_deref(),
-            doc,
-            msg_id,
-        );
+        use crate::downstream::delivery::elasticsearch::Elasticsearch;
+
+        if Elasticsearch::is_delete_signal(doc) {
+            // Source row is gone (DELETE): remove the indexed document
+            // instead of indexing the empty composition. The empty
+            // document carries no --id-field value, so only a message-id
+            // keyed index can be deleted from here; fail loudly otherwise
+            // rather than silently leaving a stale document.
+            return match msg_id {
+                Some(id) if self.id_field.is_none() => self.es.delete(&self.index, id).await,
+                _ => anyhow::bail!(
+                    "Elasticsearch delete: composed document is empty (source row gone) \
+                     but no document id is available to delete (id_field={:?}); \
+                     the stale document was NOT removed",
+                    self.id_field
+                ),
+            };
+        }
+
+        let doc_id = Elasticsearch::doc_id(self.id_field.as_deref(), doc, msg_id);
 
         self.es.push(&self.index, doc_id.as_deref(), doc).await
     }
@@ -1252,6 +1271,7 @@ pub async fn run(
     use_tls: bool,
     resolvers: &HashMap<String, ResolverConfig>,
     mutations: &HashMap<String, MutationConfig>,
+    dlq_cfg: Option<&DlqConfig>,
 ) -> Result<()> {
     // ── Merge connection-level defaults into an effective config ────────────
     let cfg = conn.and_then(|c| c.consume.as_ref());
@@ -1358,6 +1378,7 @@ pub async fn run(
     });
 
     // ── Build the session (owns the dedupe lifecycle) ────────────────────────
+    let dlq = args.dlq.resolve(dlq_cfg);
     let session = Arc::new(ConsumeSession::new(
         eff.query_mode.clone(),
         eff.on_error.clone(),
@@ -1367,6 +1388,8 @@ pub async fn run(
         queries,
         sink,
         compose,
+        dlq.store,
+        dlq.retry,
     ));
 
     info!(
@@ -1537,11 +1560,13 @@ mod tests {
     }
 
     #[test]
-    fn es_id_ignores_non_string_field() {
+    fn es_id_stringifies_numeric_field() {
+        // A numeric id field is a usable document id; ignoring it would
+        // silently fall back to the message id / auto-generated id.
         let doc = json!({"mat_no": 42});
         assert_eq!(
             Elasticsearch::doc_id(Some("mat_no"), &doc, Some("msg-7")),
-            Some("msg-7".into())
+            Some("42".into())
         );
     }
 }
@@ -1631,6 +1656,7 @@ mod effective_config_tests {
             vector_table: None,
             mutation: None,
             mutate_target_url: None,
+            dlq: crate::dlq::DlqArgs::default(),
         }
     }
 

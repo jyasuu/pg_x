@@ -1,5 +1,6 @@
 use anyhow::Result;
 use async_trait::async_trait;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -90,6 +91,23 @@ impl Downstream for ElasticsearchDownstream {
             self.max_depth,
         )
         .await?;
+
+        if Elasticsearch::is_delete_signal(&result) {
+            // Source row is gone (DELETE): remove the indexed document.
+            // The composed result carries no id, so derive it from the
+            // NOTIFY variables (e.g. {"mat_no": "M001"}).
+            let vars = Value::Object(variables.into_iter().collect());
+            let doc_id = Elasticsearch::doc_id(self.id_field.as_deref(), &vars, None);
+            match doc_id {
+                Some(id) => self.es.delete(&self.index, &id).await?,
+                None => anyhow::bail!(
+                    "Elasticsearch delete: composed document is empty (source row gone) \
+                     but no document id could be derived — set --id-field to a field \
+                     present in the NOTIFY payload"
+                ),
+            }
+            return Ok(());
+        }
 
         let doc_id = Elasticsearch::doc_id(self.id_field.as_deref(), &result, None);
 

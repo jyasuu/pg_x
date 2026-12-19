@@ -2,6 +2,9 @@
 
 A feature-rich PostgreSQL CLI tool — beyond psql.
 
+> Not affiliated with [jackc/pgx](https://github.com/jackc/pgx), the Go
+> PostgreSQL driver of the same name. This `pgx` (repo `pg_x`) is a Rust CLI.
+
 ## Features
 
 | Command     | Description                                                       |
@@ -13,6 +16,7 @@ A feature-rich PostgreSQL CLI tool — beyond psql.
 | `replicate` | Stream WAL changes via logical replication (INSERT/UPDATE/DELETE) |
 | `graphql`   | Validate and run named GraphQL queries with batched SQL resolvers |
 | `mcp`       | MCP server — expose pgx as tools for AI assistants (Claude, etc.) |
+| `dlq`       | Inspect, replay, or purge dead-lettered sink deliveries           |
 
 ---
 
@@ -86,6 +90,52 @@ PostgreSQL replication wire protocol (no libpq, no external replication crate).
 > is driven by application-layer `pg_notify()` payloads and is not available
 > in the replication stream.
 
+### Delivery semantics: at-least-once + `event_id`
+
+`replicate` is **at-least-once, not exactly-once**. The replication slot
+resumes from the last acknowledged LSN, so a disconnect or crash does not
+lose committed changes — but any change that was delivered to the sink
+without the acknowledgement reaching PostgreSQL is **redelivered** (an
+unconfirmed transaction replays whole, in order). End-to-end
+*effectively-once* therefore requires an idempotent sink or consumer-side
+deduplication.
+
+Every INSERT / UPDATE / DELETE / TRUNCATE event carries a stable
+idempotency key, `event_id`, derived from the WAL position of the change
+record plus a sequence number for multiple row changes in one record
+(e.g. `"0/1A2B3C#0"`). The same change redelivered after a reconnect or
+restart has the same `event_id`; distinct changes have distinct ids.
+Snapshot-copy rows (`--snapshot`) carry
+`snapshot:<schema>.<table>:<primary-key>:<content-hash>` instead (a
+per-table sequence number when no primary-key column is delivered), so a
+retried copy re-derives the same ids for unchanged rows and they can be
+deduped the same way. Ids
+are unique per source database timeline — a consumer merging streams from
+several databases must namespace them itself. (The `PGX_LSN` / `pgx-lsn`
+values are the server's WAL end at delivery time: useful for progress
+tracking, but neither stable across redelivery nor unique per change —
+dedupe on `event_id`, not on the LSN.)
+
+What each sink does with the key, and the resulting guarantee:
+
+| Sink | Key propagation | Redelivery effect |
+| ---- | --------------- | ----------------- |
+| `stdout` | `event_id` in the JSON | Printed again; dedupe downstream |
+| `shell` | `PGX_EVENT_ID` env var (+ JSON) | Command runs again; make it idempotent on `PGX_EVENT_ID` |
+| `webhook` | `Idempotency-Key: <event_id>` header (+ JSON) | POSTed again; effectively-once only if the receiver honors the header |
+| `rabbitmq` | AMQP `message_id` = `event_id`, `pgx-event-id` header | Published again (broker does not dedupe); `consume --idempotent` dedupes on `message_id` |
+| `kafka` | `pgx-event-id` header (record key stays the table name) | Appended again — producer idempotence is not enabled; `consume --idempotent` dedupes on the header |
+| `nats` | `Nats-Msg-Id` = `event_id`, `pgx-event-id` header | JetStream drops duplicates inside the stream's duplicate window; `consume --idempotent` also dedupes |
+| `parquet` / `iceberg` | `_pgx_event_id` column | Appended again as another row; dedupe/merge on `_pgx_event_id` when reading |
+| `postgres` | — (applies SQL to the target) | UPDATE/DELETE re-apply harmlessly; INSERT is a plain `INSERT`, so redelivery after the target committed fails on the primary key instead of being skipped |
+
+The `listen` and `consume` Elasticsearch/KV sinks are covered under
+[Idempotent mode](#idempotent-mode) below; note in particular that
+Elasticsearch documents are buffered in memory (bulk flush every 500 docs
+or 5 s) and the message is acked once buffered, so a crash before flush
+can still lose a document — that path is at-most-once within the buffer
+window despite the idempotent `_id`.
+
 ### PostgreSQL prerequisites
 
 ```sql
@@ -118,6 +168,7 @@ pgx -U $DATABASE_URL replicate \
 ```json
 {
   "op": "insert",
+  "event_id": "0/1A2B3C#0",
   "rel_id": 16391,
   "schema": "public",
   "table": "orders",
@@ -129,6 +180,34 @@ pgx -U $DATABASE_URL replicate \
   }
 }
 ```
+
+### Initial snapshot, slot health, schema evolution
+
+`--snapshot` performs a consistent initial sync on first run: the slot is
+created with `EXPORT_SNAPSHOT`, existing rows are copied as `insert` events
+marked `"snapshot": true`, and WAL streaming then starts at the slot's
+consistent point — no gaps, no duplicates, including writes made during the
+copy. The slot must not already exist (add `--reset-slot` to redo an initial
+sync).
+
+```bash
+pgx -U $DATABASE_URL replicate --snapshot --publication my_pub stdout
+```
+
+While running, pgx polls slot health every 60s
+(`--slot-health-interval-secs`, `0` disables) and logs
+`confirmed_flush_lsn` / `restart_lsn` / retained WAL / lag.
+`--max-retained-wal-bytes` sets an alert ceiling; `--slot-auto-drop`
+additionally drops the slot over the ceiling when it is inactive (default:
+alert only). A slot whose WAL is already lost (`wal_status=lost`) is a fatal
+startup error instead of silently skipping changes.
+
+Schema changes mid-stream are detected from `Relation` messages: every
+`insert`/`update`/`delete` event carries a `schema_version` content hash,
+and `--emit-schema` relation events include a `changes` list (column
+added/removed/type-changed; a rename appears as remove + add).
+
+Full semantics and trade-offs: [docs/replication-snapshot-health-schema.md](docs/replication-snapshot-health-schema.md).
 
 ### Downstream: shell
 
@@ -147,7 +226,8 @@ pgx -U $DATABASE_URL replicate \
 | `PGX_OP`      | `insert`, `update`, `delete`, `truncate`, `begin`, `commit`, `relation` |
 | `PGX_SCHEMA`  | Schema name (DML events)                                                |
 | `PGX_TABLE`   | Table name (DML events)                                                 |
-| `PGX_LSN`     | WAL position of this event (e.g. `0/1A2B3C`)                            |
+| `PGX_LSN`     | Server WAL end at delivery (progress only; not a dedupe key)            |
+| `PGX_EVENT_ID` | Stable idempotency key (DML / TRUNCATE), same across redelivery        |
 | `PGX_XID`     | Transaction ID (BEGIN events, requires `--emit-txn-boundaries`)         |
 | `PGX_NEW`     | JSON of new row values (INSERT / UPDATE)                                |
 | `PGX_OLD`     | JSON of old row values (UPDATE / DELETE)                                |
@@ -165,7 +245,9 @@ pgx -U $DATABASE_URL replicate \
   --header "Authorization=Bearer mytoken"
 ```
 
-The full event JSON is POSTed as the body with `Content-Type: application/json`.
+The full event JSON is POSTed as the body with `Content-Type: application/json`
+and an `Idempotency-Key: <event_id>` header (unless you set that header
+yourself), so the receiver can dedupe redeliveries.
 
 ### Downstream: RabbitMQ
 
@@ -179,7 +261,9 @@ pgx -U $DATABASE_URL replicate \
   --routing-key pgx.wal
 ```
 
-AMQP headers `pgx-op`, `pgx-schema`, `pgx-table`, `pgx-lsn` are injected automatically.
+AMQP headers `pgx-op`, `pgx-schema`, `pgx-table`, `pgx-lsn`, `pgx-event-id`
+are injected automatically, and the AMQP `message_id` property is set to the
+event's `event_id` (stable across redelivery, unlike a random UUID).
 
 ### Downstream: Kafka
 
@@ -192,7 +276,10 @@ pgx -U $DATABASE_URL replicate \
   --topic pgx-wal
 ```
 
-The Kafka message key is set to `schema.table` so events naturally partition by table.
+The Kafka message key is set to the table name so events naturally partition
+by table; the stable per-change `event_id` rides in the `pgx-event-id`
+header. Producer idempotence (`enable.idempotence`) is not enabled, so
+redelivered changes are appended again — dedupe on the header.
 
 ### Downstream: NATS JetStream
 
@@ -208,8 +295,9 @@ pgx -U $DATABASE_URL replicate \
 ```
 
 Each event is published to the subject and awaited until the server confirms
-persistence. NATS headers `pgx-op`, `pgx-schema`, `pgx-table`, `pgx-lsn` are
-injected automatically. `--nats-create-stream` provisions the JetStream stream
+persistence. NATS headers `pgx-op`, `pgx-schema`, `pgx-table`, `pgx-lsn`,
+`pgx-event-id` are injected automatically, plus `Nats-Msg-Id: <event_id>` so
+JetStream's duplicate window can drop redeliveries. `--nats-create-stream` provisions the JetStream stream
 if missing; the subject must be captured by a stream for persistence.
 
 ### Downstream: Parquet
@@ -229,7 +317,10 @@ Each table gets its own Hive-partitioned directory:
 wal_archive/public/orders/year=2026/month=06/day=08/part-20260608120000-abc123.parquet
 ```
 
-Every row has metadata columns (`_pgx_op`, `_pgx_lsn`, `_pgx_old`) plus all user columns as text.
+Every row has metadata columns (`_pgx_op`, `_pgx_lsn`, `_pgx_event_id`,
+`_pgx_old`) plus all user columns as text. Files are append-only: a
+redelivered change is written again, so dedupe on `_pgx_event_id` when
+reading.
 
 ---
 
@@ -278,7 +369,9 @@ network flap, etc.), `pgx` automatically reconnects with exponential backoff:
 
 The backoff for attempt _n_ is `base × 2ⁿ⁻¹` with ±20% jitter, capped at
 `reconnect_max_ms`. The streaming position resumes from the last confirmed
-LSN, so no events are lost or duplicated.
+LSN, so committed events are not lost — but events delivered without their
+acknowledgement reaching PostgreSQL are redelivered (at-least-once). Dedupe
+on `event_id`; see [Delivery semantics](#delivery-semantics-at-least-once--event_id).
 
 These settings can also be configured per-connection in `~/.pgx/config.toml`:
 
@@ -329,29 +422,29 @@ value, and `{"$unchanged": true}` will never appear.
 
 ```jsonc
 // INSERT — all new columns always present
-{ "op": "insert", "rel_id": 16391, "schema": "public", "table": "orders",
+{ "op": "insert", "event_id": "0/1A2B3C#0", "rel_id": 16391, "schema": "public", "table": "orders",
   "new": { "id": "42", "status": "pending", "total": "99.95" } }
 
 // UPDATE — old is null when no replica-identity column changed
-{ "op": "update", "rel_id": 16391, "schema": "public", "table": "orders",
+{ "op": "update", "event_id": "0/1A2B40#0", "rel_id": 16391, "schema": "public", "table": "orders",
   "old": null,
   "new": { "id": "42", "status": "shipped", "total": "99.95" } }
 
 // UPDATE with REPLICA IDENTITY FULL — full before image
-{ "op": "update", "rel_id": 16391, "schema": "public", "table": "orders",
+{ "op": "update", "event_id": "0/1A2B40#0", "rel_id": 16391, "schema": "public", "table": "orders",
   "old": { "id": "42", "status": "pending", "total": "99.95" },
   "new": { "id": "42", "status": "shipped", "total": "99.95" } }
 
 // DELETE — non-key columns are {"$unchanged": true} under DEFAULT identity
-{ "op": "delete", "rel_id": 16391, "schema": "public", "table": "orders",
+{ "op": "delete", "event_id": "0/1A2B68#0", "rel_id": 16391, "schema": "public", "table": "orders",
   "old": { "id": "42", "status": {"$unchanged": true}, "total": {"$unchanged": true} } }
 
 // DELETE with REPLICA IDENTITY FULL — full before image
-{ "op": "delete", "rel_id": 16391, "schema": "public", "table": "orders",
+{ "op": "delete", "event_id": "0/1A2B68#0", "rel_id": 16391, "schema": "public", "table": "orders",
   "old": { "id": "42", "status": "shipped", "total": "99.95" } }
 
 // TRUNCATE
-{ "op": "truncate", "rel_ids": [16391], "tables": ["public.orders"],
+{ "op": "truncate", "event_id": "0/1A2B90#0", "rel_ids": [16391], "tables": ["public.orders"],
   "cascade": false, "restart_seqs": false }
 
 // BEGIN (requires --emit-txn-boundaries)
@@ -369,8 +462,11 @@ Subscribe to one or more NOTIFY channels and forward every notification to a
 downstream sink. Unlike `replicate`, this requires the application to call
 `pg_notify()` explicitly.
 
-> **Delivery:** at-most-once. If the process exits or crashes between receiving
-> a NOTIFY and forwarding it to the downstream, the event is lost. Use
+> **Delivery:** at-most-once at the NOTIFY layer — PostgreSQL does not
+> redeliver. Sink failures are retried with backoff and then persisted to the
+> dead-letter queue (see [Dead-letter queue](#dead-letter-queue-dlq--replay)),
+> so a downstream outage no longer silently loses events; but a crash between
+> receiving a NOTIFY and dead-lettering it can still lose that event. Use
 > `replicate` for at-least-once delivery via WAL slots.
 
 ### Two forwarding modes
@@ -399,8 +495,15 @@ channel_full_behavior = "block"
 | Behavior      | Description                                                              |
 | ------------- | ------------------------------------------------------------------------ |
 | `block`       | Block the NOTIFY listener until the downstream catches up. Backpressure propagates to PostgreSQL. |
-| `drop_oldest` | Drop the oldest undelivered message from the buffer. Never blocks.      |
-| `grow`        | Grow the channel buffer unboundedly. May cause OOM under sustained load. |
+| `drop_oldest` | Drop the incoming notification when the buffer is full (historical name). Never blocks; drops are counted, logged, and dead-lettered when the DLQ is enabled. |
+| `grow`        | Use a large bounded buffer (100,000). Beyond that, drops are counted, logged, and dead-lettered like `drop_oldest`. |
+
+The default stays `drop_oldest` for compatibility: switching the default to
+`block` would stall the PostgreSQL connection (and every channel on it)
+behind one slow sink. With the DLQ enabled by default, dropped notifications
+are persisted for replay instead of vanishing, which removes most of the
+downside; choose `block` explicitly when ordering/backpressure matters more
+than isolation.
 
 ### Downstream: RabbitMQ
 
@@ -656,7 +759,18 @@ pgx -U $DATABASE_URL consume \
 
 > **Performance:** Documents are buffered and indexed in bulk (500 docs or every
 > 5 seconds, whichever comes first). This avoids per-document HTTP overhead and
-> significantly improves throughput under load.
+> significantly improves throughput under load. The message is acked once
+> buffered, so a crash before the flush loses buffered documents.
+
+**Deletes:** when the source row is gone, GraphQL composition returns an
+empty document. The `listen elasticsearch` sink then deletes the document
+(id derived from `--id-field` in the NOTIFY payload); the `consume`
+Elasticsearch sink deletes by message id when documents are keyed that way
+(`--idempotent` without `--id-field`), and otherwise fails the message
+loudly instead of silently leaving a stale document — with `--id-field`
+set, the empty composition carries no id to delete by. The KV and
+postgres-vector sinks have no delete path: a deleted source row leaves a
+stale key/row (KV entries expire only via `--ttl`).
 
 #### webhook
 
@@ -862,9 +976,14 @@ In idempotent mode `consume`:
   win when set.
 - **Webhook POSTs carry an `Idempotency-Key: <message-id>` header.**
 
-Message identity is stable across redelivery: Kafka records use the record key
-(or `partition:offset`), RabbitMQ messages use the AMQP `message_id` property
-(set automatically when publishing via `listen`). When RabbitMQ's property is
+Message identity is stable across redelivery: Kafka records use the
+`pgx-event-id` header when present (set by `replicate kafka`, whose record
+key is just the table name), else the record key, else `partition:offset` —
+note a record key that identifies an entity rather than an event will
+dedupe distinct events for that entity within the TTL. RabbitMQ messages
+use the AMQP `message_id` property (set automatically when publishing via
+`listen`, and to the stable `event_id` by `replicate rabbitmq`). NATS
+messages use the `Nats-Msg-Id` header, else the JetStream stream sequence. When RabbitMQ's property is
 absent the message has no stable identity, so it is not deduped and the
 non-idempotent key fallbacks apply (random UUID for KV, no `_id` for
 Elasticsearch, no `Idempotency-Key` header for webhook).
@@ -875,6 +994,107 @@ Elasticsearch, no `Idempotency-Key` header for webhook).
 | `--dedup-ttl`  | How long (seconds) to remember seen message ids        | `900`   |
 
 ---
+
+---
+
+## Dead-letter queue (DLQ) + replay
+
+When sink delivery fails, `listen`, `consume`, and `replicate` first retry
+with exponential backoff + jitter (default 3 retries, 500 ms base doubling to
+a 30 s cap; some sinks such as webhook also retry internally, so total
+attempts can be higher). An event that still fails is written to a
+dead-letter queue instead of being silently dropped:
+
+- **`listen`** — the failed NOTIFY event (channel, payload, pid) is
+  dead-lettered. Notifications dropped because the internal channel was full
+  (`drop_oldest` / `grow` overflow) are counted, logged, and dead-lettered
+  too.
+- **`consume`** — in lenient mode, parse/lookup/compose failures that used to
+  be discarded are dead-lettered (raw broker payload), and a sink failure
+  that exhausts retries is dead-lettered (composed document) and acked
+  instead of redelivering forever. If the DLQ write itself fails, sink
+  failures fall back to broker requeue — nothing is acked unpersisted.
+  Strict mode is unchanged: it aborts and the broker retains the message, so
+  no DLQ copy is made.
+- **`replicate`** — a copy is dead-lettered (deduplicated by `event_id` +
+  sink; boundary/relation events without an `event_id` fall back to
+  LSN + sink) for inspection/replay, but the session still ends without
+  advancing the LSN: the WAL slot remains the source of truth for
+  redelivery and ordering. Snapshot-copy rows get the same treatment
+  (deduplicated by their stable snapshot `event_id`); a final failure
+  fails the copy, the new slot is dropped, and a retry re-sends the rows.
+  A poison event therefore still blocks the stream until the sink is
+  fixed; do not replay its DLQ copy if the slot later redelivers it
+  successfully, or the event will be delivered twice.
+
+Each DLQ record carries the original payload, source command, sink kind and
+non-secret target, failure reason, timestamps, attempt counts, and the
+event's idempotency key when it has one (broker message id, WAL `event_id`).
+**Credentials are never stored**: URL userinfo/query strings are stripped and
+`password=`-style values in error messages are redacted; shell commands are
+not recorded at all.
+
+### Storage and defaults
+
+The DLQ is an append-only JSONL file — no extra dependency, inspectable with
+standard tools, and available even when the database is the thing that is
+down. Appends are `fsync`ed before the event is settled. It is **enabled by
+default** at `~/.pgx/dlq.jsonl`, created with mode `0600` (parent directory
+`0700`) on the first dead-lettered event. The payload is stored verbatim, so
+treat the file as sensitive data.
+
+| Flag                    | Description                                              | Default              |
+| ----------------------- | -------------------------------------------------------- | -------------------- |
+| `--dlq-path <path>`     | DLQ file (also `PGX_DLQ_PATH`)                           | `~/.pgx/dlq.jsonl`   |
+| `--disable-dlq`         | Turn the DLQ off (failures are then only logged / follow the existing error policy) | off |
+| `--dlq-max-retries <n>` | Retries after the first delivery attempt                 | `3`                  |
+| `--dlq-retry-base-ms`   | Base retry delay, doubling per attempt                   | `500`                |
+| `--dlq-retry-max-ms`    | Retry delay cap                                          | `30000`              |
+
+The same settings live in `~/.pgx/config.toml` (CLI flags win):
+
+```toml
+[dlq]
+enabled = true
+path = "~/.pgx/dlq.jsonl"
+max_retries = 3
+retry_base_ms = 500
+retry_max_ms = 30000
+```
+
+### Inspecting and replaying
+
+```bash
+pgx dlq list                     # table of dead-lettered events
+pgx dlq list --json --limit 10
+pgx dlq replay                   # original sink, when its stored non-secret
+                                 # target suffices (webhook/stdout only)
+pgx dlq replay webhook --url https://hooks.example.com/events
+pgx dlq replay shell --command 'process-event'   # payload in $PGX_PAYLOAD
+pgx dlq replay stdout --id <record-id>
+pgx dlq purge --id <record-id>
+pgx dlq purge --yes              # remove everything
+```
+
+Replay retries each record with backoff (`--max-retries` etc. on
+`dlq replay`). Successfully replayed records are removed; failures stay with
+an incremented replay count and updated error. Because credentials are not
+stored, replaying to the original sink only works for webhook (URL without
+auth/query tokens) and stdout records; for other sinks name an explicit
+replay sink and supply credentials there. A shell command is only ever taken
+from your own command line, never from the DLQ file, and the payload is
+passed via environment variables, never interpolated into the command.
+
+### Delivery semantics
+
+The DLQ upgrades failure handling, it does not create exactly-once delivery.
+Replay is at-least-once: a crash after the sink accepted a replay but before
+the record was removed redelivers it. Webhook replay sends an
+`Idempotency-Key` header (the event's key, or the DLQ record id) so receivers
+can dedupe; other sinks rely on their own idempotency (stable document ids,
+upserts). Fan-out sinks retry as a unit, so a retry after a later sink failed
+can redeliver to earlier sinks — the same caveat as broker redelivery, and
+the reason `--idempotent` / `--id-field` exist for `consume`.
 
 ## Other commands
 
@@ -1109,3 +1329,9 @@ stdout / shell / webhook / rabbitmq / kafka / nats / parquet
 | `parquet`  | ✅      | Parquet file output via `arrow` + `parquet`           |
 | `iceberg`  | ❌      | Apache Iceberg table output (export + replicate)      |
 | `mcp`      | ❌      | MCP (Model Context Protocol) server for AI assistants |
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

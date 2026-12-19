@@ -71,6 +71,7 @@ pub mod kafka {
                 payload,
                 headers,
                 message_id: Some(Self::kafka_message_id(
+                    headers.get("pgx-event-id").map(String::as_str),
                     msg.key()
                         .map(|k| String::from_utf8_lossy(k).into_owned())
                         .as_deref(),
@@ -81,8 +82,18 @@ pub mod kafka {
             }
         }
 
-        fn kafka_message_id(key: Option<&str>, partition: i32, offset: i64) -> String {
-            match key {
+        /// Dedupe identity, most specific first: the producer-set
+        /// `pgx-event-id` header (stable per WAL change; `replicate kafka`
+        /// keys records by table name, so the record key alone would
+        /// falsely dedupe distinct changes on the same table), then the
+        /// record key, then the stable `partition:offset` position.
+        fn kafka_message_id(
+            event_id: Option<&str>,
+            key: Option<&str>,
+            partition: i32,
+            offset: i64,
+        ) -> String {
+            match event_id.filter(|id| !id.is_empty()).or(key) {
                 Some(k) if !k.is_empty() => {
                     derive_message_id(NativeId::Provided(k.to_string())).unwrap()
                 }
@@ -137,19 +148,36 @@ pub mod kafka {
         #[test]
         fn message_id_prefers_record_key() {
             assert_eq!(
-                KafkaConsumer::kafka_message_id(Some("order-42"), 0, 17),
+                KafkaConsumer::kafka_message_id(None, Some("order-42"), 0, 17),
                 "order-42"
             );
         }
 
         #[test]
+        fn message_id_prefers_pgx_event_id_header_over_table_key() {
+            // replicate kafka keys by table name: distinct changes on one
+            // table must not share a dedupe identity.
+            assert_eq!(
+                KafkaConsumer::kafka_message_id(Some("0/1A2B3C#0"), Some("orders"), 0, 17),
+                "0/1A2B3C#0"
+            );
+            assert_eq!(
+                KafkaConsumer::kafka_message_id(Some(""), Some("orders"), 0, 17),
+                "orders"
+            );
+        }
+
+        #[test]
         fn message_id_falls_back_to_partition_offset() {
-            assert_eq!(KafkaConsumer::kafka_message_id(None, 3, 42), "3:42");
+            assert_eq!(KafkaConsumer::kafka_message_id(None, None, 3, 42), "3:42");
         }
 
         #[test]
         fn message_id_ignores_empty_key() {
-            assert_eq!(KafkaConsumer::kafka_message_id(Some(""), 3, 42), "3:42");
+            assert_eq!(
+                KafkaConsumer::kafka_message_id(None, Some(""), 3, 42),
+                "3:42"
+            );
         }
 
         #[test]

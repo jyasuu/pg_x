@@ -73,12 +73,30 @@ mod iceberg;
 #[cfg(feature = "parquet")]
 mod parquet;
 mod sinks;
+mod slot_monitor;
+mod snapshot;
 mod table_prefix;
 mod transforms;
 
+#[cfg(any(
+    feature = "rabbitmq",
+    feature = "nats",
+    feature = "kafka",
+    feature = "webhook"
+))]
+pub(crate) use replicate_session::PGX_EVENT_ID;
+#[cfg(any(
+    feature = "rabbitmq",
+    feature = "nats",
+    feature = "parquet",
+    feature = "iceberg"
+))]
+pub(crate) use replicate_session::PGX_LSN;
 pub(crate) use replicate_session::PGX_PAYLOAD;
-#[cfg(any(feature = "rabbitmq", feature = "parquet"))]
-pub(crate) use replicate_session::{PGX_LSN, PGX_OP, PGX_SCHEMA, PGX_TABLE};
+#[cfg(any(feature = "rabbitmq", feature = "nats", feature = "kafka"))]
+pub(crate) use replicate_session::PGX_TABLE;
+#[cfg(any(feature = "rabbitmq", feature = "nats"))]
+pub(crate) use replicate_session::{PGX_OP, PGX_SCHEMA};
 
 mod replicate_session;
 
@@ -88,12 +106,15 @@ use clap::{Args, Subcommand, ValueEnum};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
+use crate::dlq::DlqArgs;
 use crate::replication::{
-    client::{ReplicationClient, ReplicationConfig},
+    client::{ReplicationClient, ReplicationConfig, SnapshotSlot},
     lsn::Lsn,
     slot,
 };
-use crate::utils::config::{merge_bool, merge_opt, merge_vec, Connection, DownstreamSinkKind};
+use crate::utils::config::{
+    merge_bool, merge_opt, merge_vec, Connection, DlqConfig, DownstreamSinkKind,
+};
 use crate::utils::session_loop::{self, ReconnectConfig, SessionExit};
 use crate::utils::signal::{parse_key_val, shutdown_signal};
 use crate::utils::tls;
@@ -150,6 +171,32 @@ pub struct ReplicateArgs {
     #[arg(long)]
     pub emit_schema: bool,
 
+    /// Consistent initial sync: create the slot with EXPORT_SNAPSHOT, copy
+    /// the publication's existing rows as insert events marked
+    /// "snapshot": true, then stream WAL from the slot's consistent point
+    /// (no gaps, no duplicates). First sync only: the slot must not already
+    /// exist (combine with --reset-slot to redo an initial sync). Cannot be
+    /// combined with --temporary or --start-lsn.
+    #[arg(long)]
+    pub snapshot: bool,
+
+    /// Slot health poll interval in seconds (default 60, 0 disables).
+    /// Logs confirmed_flush_lsn / restart_lsn / retained WAL / lag.
+    #[arg(long)]
+    pub slot_health_interval_secs: Option<u64>,
+
+    /// Alert when the slot retains more than this many bytes of WAL
+    /// (pg_current_wal_lsn - restart_lsn). No default ceiling.
+    #[arg(long)]
+    pub max_retained_wal_bytes: Option<u64>,
+
+    /// Drop the slot when retained WAL exceeds --max-retained-wal-bytes and
+    /// the slot is inactive (an active slot cannot be dropped). Default is
+    /// alert-only. WARNING: dropping loses the CDC position; re-sync with
+    /// --reset-slot --snapshot.
+    #[arg(long)]
+    pub slot_auto_drop: bool,
+
     /// Maximum consecutive reconnect attempts before giving up (0 = infinite, default 0).
     #[arg(long, env = "PGX_REPLICATE_MAX_RECONNECT_ATTEMPTS")]
     pub max_reconnect_attempts: Option<u32>,
@@ -192,6 +239,9 @@ pub struct ReplicateArgs {
     ///          --sink "kafka:brokers=localhost:9092,topic=pgx-wal"
     #[arg(long = "sink")]
     pub additional_sinks: Vec<String>,
+
+    #[command(flatten)]
+    pub dlq: DlqArgs,
 
     #[command(subcommand)]
     pub downstream: ReplicateDownstreamCommand,
@@ -280,6 +330,7 @@ pub struct ShellArgs {
     ///   PGX_NEW      — JSON of new row values (INSERT / UPDATE)
     ///   PGX_OLD      — JSON of old row values (UPDATE / DELETE)
     ///   PGX_PAYLOAD  — full event JSON
+    ///   PGX_EVENT_ID — stable idempotency key (DML / TRUNCATE events)
     ///
     /// Required unless provided via config.
     #[arg(long)]
@@ -382,6 +433,7 @@ pub async fn run(
     mut args: ReplicateArgs,
     conn: Option<&Connection>,
     use_tls: bool,
+    dlq_cfg: Option<&DlqConfig>,
 ) -> Result<()> {
     // Merge connection-level defaults into CLI args (CLI wins).
     let mut config_additional_sinks: Vec<DownstreamSinkKind> = Vec::new();
@@ -400,6 +452,16 @@ pub async fn run(
         merge_bool(&mut args.temporary, cfg.temporary);
         merge_bool(&mut args.emit_txn_boundaries, cfg.emit_txn_boundaries);
         merge_bool(&mut args.emit_schema, cfg.emit_schema);
+        merge_bool(&mut args.snapshot, cfg.snapshot);
+        merge_opt(
+            &mut args.slot_health_interval_secs,
+            &cfg.slot_health_interval_secs,
+        );
+        merge_opt(
+            &mut args.max_retained_wal_bytes,
+            &cfg.max_retained_wal_bytes,
+        );
+        merge_bool(&mut args.slot_auto_drop, cfg.slot_auto_drop);
         merge_opt(
             &mut args.max_reconnect_attempts,
             &cfg.max_reconnect_attempts,
@@ -510,6 +572,36 @@ pub async fn run(
     }
 
     let slot_name = args.slot.clone().unwrap_or_else(|| "pgx_slot".to_string());
+
+    if args.snapshot && args.temporary {
+        bail!(concat!(
+            "--snapshot cannot be combined with --temporary: a temporary slot dies with the ",
+            "connection that created it, so it cannot survive the snapshot copy. ",
+            "Use a permanent slot"
+        ));
+    }
+    if args.snapshot && args.start_lsn.is_some() {
+        bail!(concat!(
+            "--snapshot cannot be combined with --start-lsn: the snapshot defines the ",
+            "start position (the slot's consistent point)"
+        ));
+    }
+    if args.slot_auto_drop && args.max_retained_wal_bytes.is_none() {
+        bail!("--slot-auto-drop requires --max-retained-wal-bytes");
+    }
+    if args.slot_auto_drop && args.temporary {
+        bail!(concat!(
+            "--slot-auto-drop cannot be used with --temporary: dropping the slot between ",
+            "reconnects would silently skip changes"
+        ));
+    }
+    let slot_health_interval_secs = args.slot_health_interval_secs.unwrap_or(60);
+    let monitor_cfg = slot_monitor::SlotMonitorConfig {
+        slot_name: slot_name.clone(),
+        interval: std::time::Duration::from_secs(slot_health_interval_secs),
+        max_retained_wal_bytes: args.max_retained_wal_bytes,
+        auto_drop: args.slot_auto_drop,
+    };
     let max_reconnect_attempts = args.max_reconnect_attempts.unwrap_or(0);
     let reconnect_base_ms = args.reconnect_base_ms.unwrap_or(1000);
     let reconnect_max_ms = args.reconnect_max_ms.unwrap_or(60000);
@@ -554,27 +646,17 @@ pub async fn run(
         );
     }
 
-    // Slot lifecycle (once, before the retry loop).
-    if args.reset_slot {
-        warn!(slot = %slot_name, "Dropping slot (--reset-slot)");
-        slot::drop_slot(&mgmt_client, &slot_name).await?;
-    }
-    if !args.temporary {
-        slot::ensure_slot(&mgmt_client, &slot_name, false).await?;
-    }
-    info!(slot = %slot_name, "Slot ready");
-
     // ── 3. Build the base ReplicationConfig (cloned per attempt) ─────────────
     let pub_names = args.publications.join(", ");
 
-    let initial_lsn = match &args.start_lsn {
+    let mut initial_lsn = match &args.start_lsn {
         Some(s) => {
             Lsn::parse(s).map_err(|e| anyhow::anyhow!("Invalid start LSN '{}': {}", s, e))?
         }
         None => Lsn::ZERO,
     };
 
-    let base_cfg = ReplicationConfig {
+    let mut base_cfg = ReplicationConfig {
         host,
         port,
         user,
@@ -588,18 +670,125 @@ pub async fn run(
         ..Default::default()
     };
 
-    // ── 4. Reconnection loop ──────────────────────────────────────────────────
-
     let session_config = ReplicateSessionConfig {
         emit_txn_boundaries: args.emit_txn_boundaries,
         emit_schema: args.emit_schema,
         tables: args.tables.clone(),
         ops: args.ops.clone(),
     };
-    let resume_lsn = Arc::new(tokio::sync::Mutex::new(initial_lsn));
     let pg_applier: Arc<tokio::sync::Mutex<Option<Box<dyn Applier>>>> = Arc::new(
         tokio::sync::Mutex::new(pg_applier.map(|a| Box::new(a) as Box<dyn Applier>)),
     );
+
+    // Resolve DLQ/retry up front: snapshot rows get the same
+    // retry/dead-letter treatment as streamed events.
+    let dlq = args.dlq.resolve(dlq_cfg);
+    let dlq_store = dlq.store;
+    let retry_policy = dlq.retry;
+
+    // Slot lifecycle (once, before the retry loop).
+    if args.reset_slot {
+        warn!(slot = %slot_name, "Dropping slot (--reset-slot)");
+        slot::drop_slot(&mgmt_client, &slot_name).await?;
+    }
+    if args.snapshot {
+        // First sync only: an existing slot already has a stream position,
+        // so copying again would duplicate rows. Fail loudly instead of
+        // silently skipping the snapshot.
+        if slot::slot_health(&mgmt_client, &slot_name).await?.is_some() {
+            bail!(
+                "replication slot '{slot_name}' already exists, so --snapshot cannot run: \
+                 the slot already has a stream position and re-copying would duplicate \
+                 rows. Drop --snapshot to resume streaming, or add --reset-slot to drop \
+                 the slot and redo the initial sync"
+            );
+        }
+        snapshot::ensure_publications_exist(&mgmt_client, &args.publications).await?;
+
+        info!(slot = %slot_name, "Creating slot with EXPORT_SNAPSHOT for initial sync…");
+        let snap_slot = SnapshotSlot::create(&base_cfg)
+            .await
+            .context("Failed to create replication slot with EXPORT_SNAPSHOT")?;
+        info!(
+            slot = %slot_name,
+            consistent_point = %snap_slot.consistent_point,
+            "Slot created; copying snapshot (writes during the copy arrive via WAL)"
+        );
+
+        // The exporting connection (snap_slot) stays open until the copy
+        // transaction commits; only then is the snapshot importable no
+        // longer needed and streaming can start at the consistent point.
+        let delivery = snapshot::SnapshotDelivery {
+            config: &session_config,
+            row_filter: &row_filter,
+            transforms: &transforms,
+            sink: &sink,
+            applier: &pg_applier,
+            dlq: &dlq_store,
+            retry: retry_policy,
+        };
+        let copy_result = async {
+            let connector = tls::build_tls(use_tls)?;
+            let (mut copy_client, copy_conn) = tokio_postgres::connect(&base_url, connector)
+                .await
+                .context("Failed to connect for snapshot copy")?;
+            tokio::spawn(async move {
+                if let Err(e) = copy_conn.await {
+                    error!(error = %e, "Snapshot copy connection error");
+                }
+            });
+            snapshot::copy_snapshot(
+                &mut copy_client,
+                &snap_slot.snapshot_name,
+                snap_slot.consistent_point,
+                &args.publications,
+                &delivery,
+            )
+            .await
+        }
+        .await;
+        match copy_result {
+            Ok(rows) => {
+                info!(
+                    rows,
+                    "Snapshot copy complete; streaming from consistent point"
+                );
+            }
+            Err(e) => {
+                // The slot was created by this run and nothing has streamed
+                // yet; drop it so a plain retry can redo the initial sync.
+                warn!(slot = %slot_name, "Snapshot copy failed; dropping the new slot");
+                if let Err(drop_err) = slot::drop_slot(&mgmt_client, &slot_name).await {
+                    warn!(error = %drop_err, "Failed to drop slot after snapshot failure");
+                }
+                return Err(e.context(
+                    "snapshot copy failed (slot dropped; rows already delivered will be                      re-sent on retry)",
+                ));
+            }
+        }
+        initial_lsn = snap_slot.consistent_point;
+        base_cfg.start_lsn = initial_lsn;
+        drop(snap_slot);
+    } else if !args.temporary {
+        slot::ensure_slot(&mgmt_client, &slot_name, false).await?;
+    }
+    info!(slot = %slot_name, "Slot ready");
+
+    // Startup slot health check (lost = fatal, unreserved/over-ceiling =
+    // warn) and the background monitor. Temporary slots do not exist yet at
+    // this point; the monitor picks them up once streaming creates them.
+    if !args.temporary {
+        slot_monitor::check_slot_at_startup(&mgmt_client, &monitor_cfg).await?;
+    }
+    let monitor_handle = if slot_health_interval_secs > 0 {
+        Some(slot_monitor::spawn(base_url.clone(), use_tls, monitor_cfg))
+    } else {
+        None
+    };
+
+    // ── 4. Reconnection loop ──────────────────────────────────────────────────
+
+    let resume_lsn = Arc::new(tokio::sync::Mutex::new(initial_lsn));
 
     let reconnect = ReconnectConfig {
         max_attempts: max_reconnect_attempts,
@@ -609,7 +798,7 @@ pub async fn run(
 
     let sink_for_session = sink.clone();
 
-    session_loop::run(
+    let session_result = session_loop::run(
         move |shutdown| {
             let session_config = session_config.clone();
             let sink = sink_for_session.clone();
@@ -619,6 +808,7 @@ pub async fn run(
             let pub_names = pub_names.clone();
             let resume_lsn = resume_lsn.clone();
             let pg_applier = pg_applier.clone();
+            let dlq_store = dlq_store.clone();
 
             async move {
                 let mut shutdown = shutdown;
@@ -648,6 +838,8 @@ pub async fn run(
                     sink,
                     pg_applier,
                     resume_lsn,
+                    dlq_store,
+                    retry_policy,
                 );
                 session.run(&mut repl_client, &mut shutdown).await
             }
@@ -655,7 +847,12 @@ pub async fn run(
         shutdown_signal(),
         &reconnect,
     )
-    .await?;
+    .await;
+
+    if let Some(handle) = monitor_handle {
+        handle.abort();
+    }
+    session_result?;
 
     if let Err(e) = sink.flush().await {
         warn!(error = %e, "Failed to flush sink on shutdown");

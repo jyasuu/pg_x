@@ -10,9 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
+use crate::dlq::{deliver_with_retry, DeliveryOutcome, DlqRecord, DlqStore, RetryPolicy};
 use crate::replication::client::{ReplicationClient, ReplicationEvent};
 use crate::replication::decoder::{decode_pgoutput, RelationCache};
-use crate::replication::event::{qualified_name, WalEvent};
+use crate::replication::event::{derive_event_id, qualified_name, WalEvent};
 use crate::replication::lsn::Lsn;
 use crate::utils::session_loop::{SessionExit, Shutdown};
 
@@ -101,9 +102,89 @@ pub(crate) struct ReplicateSession {
     applier: Arc<tokio::sync::Mutex<Option<Box<dyn Applier>>>>,
     resume_lsn: Arc<tokio::sync::Mutex<Lsn>>,
     rel_cache: RelationCache,
+    /// Last WAL position that carried a DML/TRUNCATE change, and how many
+    /// such changes have been seen at that position. Together they derive
+    /// each change's stable `event_id` (see `derive_event_id`). Kept across
+    /// sessions/reconnects so a replayed transaction re-derives the same
+    /// ids; relation/boundary messages do not touch this state, since
+    /// whether they are re-sent depends on cache state.
+    last_change_lsn: Option<Lsn>,
+    change_seq: u64,
+    dlq: Option<Arc<DlqStore>>,
+    retry: RetryPolicy,
+}
+
+/// Deliver one event (streamed WAL change or snapshot row) to the sink
+/// with retry/backoff. On final failure a copy is dead-lettered,
+/// deduplicated by event_id+sink (falling back to LSN+sink for
+/// boundary/relation events, which carry no event_id), since the same
+/// event is redelivered after every reconnect / re-sent on a snapshot
+/// retry. `Err(())` tells the caller to stop without acknowledging the
+/// event: the WAL slot (streaming) or a fresh snapshot copy (initial
+/// sync) remains the source of truth for redelivery and ordering; the
+/// DLQ copy is for inspection/replay.
+pub(crate) async fn deliver_to_sink(
+    sink: &Arc<dyn WalSink>,
+    dlq: &Option<Arc<DlqStore>>,
+    retry: &RetryPolicy,
+    event_json: &str,
+    env: &HashMap<String, String>,
+    lsn: &str,
+    what: &str,
+) -> std::result::Result<(), ()> {
+    let outcome = deliver_with_retry(retry, sink.name(), || sink.send_wal(event_json, env)).await;
+    let DeliveryOutcome::Failed { attempts, error } = outcome else {
+        return Ok(());
+    };
+    error!(
+        sink = sink.name(), attempts, error = %error,
+        "Downstream send failed ({what})"
+    );
+    if let Some(store) = dlq {
+        let payload = serde_json::from_str::<serde_json::Value>(event_json)
+            .unwrap_or_else(|_| serde_json::Value::String(event_json.to_string()));
+        let mut record = DlqRecord::new(
+            "replicate",
+            sink.name(),
+            payload,
+            attempts,
+            &format!("{error:#}"),
+        )
+        // Dedupe on the stable per-change event_id when there is one:
+        // `lsn` here is the server's WAL end at delivery time, which is
+        // neither stable across redelivery nor unique per change, so it
+        // would both duplicate DLQ copies and suppress distinct ones.
+        .with_idempotency_key(Some(format!(
+            "replicate:{}:{}",
+            env.get(PGX_EVENT_ID).map_or(lsn, String::as_str),
+            sink.name()
+        )))
+        .with_metadata("lsn", lsn);
+        for (env_key, meta_key) in [
+            (PGX_OP, "op"),
+            (PGX_SCHEMA, "schema"),
+            (PGX_TABLE, "table"),
+            (PGX_EVENT_ID, "event_id"),
+            (PGX_SOURCE, "source"),
+        ] {
+            if let Some(v) = env.get(env_key) {
+                record = record.with_metadata(meta_key, v.clone());
+            }
+        }
+        match store.append_if_absent_key_async(record).await {
+            Ok(true) => warn!(
+                lsn, dlq_path = %store.path().display(),
+                "Dead-lettered a copy of the undelivered event (it will be redelivered/re-sent; the DLQ copy is for inspection/replay)"
+            ),
+            Ok(false) => debug!(lsn, "DLQ already holds this event; not duplicating"),
+            Err(e) => error!(lsn, dlq_error = %e, "DLQ write failed for event"),
+        }
+    }
+    Err(())
 }
 
 impl ReplicateSession {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         config: ReplicateSessionConfig,
         row_filter: RowFilter,
@@ -111,6 +192,8 @@ impl ReplicateSession {
         sink: Arc<dyn WalSink>,
         applier: Arc<tokio::sync::Mutex<Option<Box<dyn Applier>>>>,
         resume_lsn: Arc<tokio::sync::Mutex<Lsn>>,
+        dlq: Option<Arc<DlqStore>>,
+        retry: RetryPolicy,
     ) -> Self {
         Self {
             config,
@@ -120,7 +203,40 @@ impl ReplicateSession {
             applier,
             resume_lsn,
             rel_cache: RelationCache::new(),
+            last_change_lsn: None,
+            change_seq: 0,
+            dlq,
+            retry,
         }
+    }
+
+    /// Deliver one WAL event with retry/backoff. On final failure a copy is
+    /// dead-lettered (deduplicated by event_id+sink — falling back to
+    /// LSN+sink for boundary/relation events, which carry no event_id —
+    /// since the same event is redelivered after every reconnect) and
+    /// `Err(())` tells the caller to
+    /// end the session *without* advancing the LSN: the WAL slot remains the
+    /// source of truth for redelivery and ordering, the DLQ copy is for
+    /// inspection/replay. A poison event therefore still blocks the stream
+    /// until the sink is fixed — deliberately, since skipping it would break
+    /// ordering and the applier's transaction semantics.
+    async fn deliver(
+        &self,
+        event_json: &str,
+        env: &HashMap<String, String>,
+        lsn: &str,
+        what: &str,
+    ) -> std::result::Result<(), ()> {
+        deliver_to_sink(
+            &self.sink,
+            &self.dlq,
+            &self.retry,
+            event_json,
+            env,
+            lsn,
+            what,
+        )
+        .await
     }
 
     /// Run one session against a freshly connected source. Returns the existing
@@ -178,6 +294,13 @@ impl ReplicateSession {
                     xid,
                     commit_time,
                 } => {
+                    // A (re)played transaction always starts with Begin, so
+                    // resetting the event_id sequence here makes redelivery
+                    // re-derive the same ids — including a single-change
+                    // transaction whose LSN equals the last one seen.
+                    self.last_change_lsn = None;
+                    self.change_seq = 0;
+
                     if let Some(applier) = applier.as_deref_mut() {
                         applier.handle_begin();
                     }
@@ -190,12 +313,15 @@ impl ReplicateSession {
                         };
                         log_event(&event, &final_lsn.to_string());
                         let env = event_env(&event, &final_lsn.to_string());
-                        if let Err(e) = self.sink.send_wal(&event.to_json(), &env).await {
-                            // Stop here so the reconnect resumes from the last
-                            // acknowledged LSN. Continuing would let a later
-                            // event advance the monotonic LSN past this one,
-                            // silently dropping it.
-                            error!(error = %e, "Downstream send failed (Begin); ending session to redeliver");
+                        // Stop here so the reconnect resumes from the last
+                        // acknowledged LSN. Continuing would let a later
+                        // event advance the monotonic LSN past this one,
+                        // silently dropping it.
+                        if self
+                            .deliver(&event.to_json(), &env, &final_lsn.to_string(), "Begin")
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -210,6 +336,9 @@ impl ReplicateSession {
                     end_lsn,
                     commit_time,
                 } => {
+                    self.last_change_lsn = None;
+                    self.change_seq = 0;
+
                     if let Some(applier) = applier.as_deref_mut() {
                         if let Err(e) = applier.handle_commit().await {
                             error!(error = %e, "PG applier commit failed");
@@ -225,24 +354,53 @@ impl ReplicateSession {
                         };
                         log_event(&event, &end_lsn.to_string());
                         let env = event_env(&event, &end_lsn.to_string());
-                        if let Err(e) = self.sink.send_wal(&event.to_json(), &env).await {
-                            // Stop here so the reconnect resumes from the last
-                            // acknowledged LSN. Continuing would let a later
-                            // event advance the monotonic LSN past this one,
-                            // silently dropping it.
-                            error!(error = %e, "Downstream send failed (Commit); ending session to redeliver");
+                        // Stop here so the reconnect resumes from the last
+                        // acknowledged LSN. Continuing would let a later
+                        // event advance the monotonic LSN past this one,
+                        // silently dropping it.
+                        if self
+                            .deliver(&event.to_json(), &env, &end_lsn.to_string(), "Commit")
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
                     source.update_applied_lsn(end_lsn);
                 }
 
-                ReplicationEvent::XLogData { data, wal_end, .. } => {
+                ReplicationEvent::XLogData {
+                    data,
+                    wal_start,
+                    wal_end,
+                } => {
                     let lsn_str = wal_end.to_string();
                     let is_pg_active = applier.is_some();
 
                     match decode_pgoutput(&data, &mut self.rel_cache) {
                         Ok(Some(mut event)) => {
+                            // Assign the stable idempotency key before
+                            // filtering/transforms, so it depends only on
+                            // the WAL position and stream order — a
+                            // redelivered change re-derives the same id
+                            // regardless of sink/filter configuration.
+                            if matches!(
+                                event,
+                                WalEvent::Insert { .. }
+                                    | WalEvent::Update { .. }
+                                    | WalEvent::Delete { .. }
+                                    | WalEvent::Truncate { .. }
+                            ) {
+                                if self.last_change_lsn == Some(wal_start) {
+                                    self.change_seq += 1;
+                                } else {
+                                    self.last_change_lsn = Some(wal_start);
+                                    self.change_seq = 0;
+                                }
+                                let id = derive_event_id(&wal_start.to_string(), self.change_seq);
+                                event.set_event_id(id);
+                            }
+
                             // One gate: computed on the pre-transform event,
                             // then applied to the applier AND the sinks.
                             // Transforms apply afterward.
@@ -261,11 +419,14 @@ impl ReplicateSession {
                                 }
 
                                 let env = event_env(&event, &lsn_str);
-                                if let Err(e) = self.sink.send_wal(&event.to_json(), &env).await {
-                                    // See the Begin arm: never `continue` past an
-                                    // undelivered event, or a later LSN advance
-                                    // acknowledges it and it is lost for good.
-                                    error!(sink = self.sink.name(), error = %e, "Downstream send failed; ending session to redeliver");
+                                // See the Begin arm: never `continue` past an
+                                // undelivered event, or a later LSN advance
+                                // acknowledges it and it is lost for good.
+                                if self
+                                    .deliver(&event.to_json(), &env, &lsn_str, "row")
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -281,7 +442,13 @@ impl ReplicateSession {
                             source.update_applied_lsn(wal_end);
                         }
                         Err(e) => {
-                            error!(error = %e, "WAL decode error; LSN not advanced");
+                            // Fail closed: continuing would let the next
+                            // event advance the monotonic LSN past this
+                            // one, silently acknowledging a lost change.
+                            // Ending the session redelivers from the last
+                            // acknowledged LSN (with reconnect backoff).
+                            error!(error = %e, "WAL decode error; ending session to redeliver");
+                            break;
                         }
                     }
                 }
@@ -327,7 +494,7 @@ fn op_matches(op: &str, filter: &[OpFilter]) -> bool {
     })
 }
 
-fn should_forward(
+pub(crate) fn should_forward(
     event: &WalEvent,
     config: &ReplicateSessionConfig,
     row_filter: &RowFilter,
@@ -367,6 +534,8 @@ pub(crate) const PGX_OLD: &str = "PGX_OLD";
 pub(crate) const PGX_XID: &str = "PGX_XID";
 pub(crate) const PGX_TABLES: &str = "PGX_TABLES";
 pub(crate) const PGX_PAYLOAD: &str = "PGX_PAYLOAD";
+pub(crate) const PGX_EVENT_ID: &str = "PGX_EVENT_ID";
+pub(crate) const PGX_SOURCE: &str = "PGX_SOURCE";
 
 fn json_or_dash(v: &impl serde::Serialize) -> String {
     match serde_json::to_string(v) {
@@ -378,18 +547,28 @@ fn json_or_dash(v: &impl serde::Serialize) -> String {
     }
 }
 
-fn event_env(event: &WalEvent, lsn_str: &str) -> HashMap<String, String> {
+pub(crate) fn event_env(event: &WalEvent, lsn_str: &str) -> HashMap<String, String> {
     let mut env = HashMap::new();
     env.insert(PGX_OP.to_string(), event.op_label().to_lowercase());
     env.insert(PGX_LSN.to_string(), lsn_str.to_string());
+    if let Some(id) = event.event_id() {
+        env.insert(PGX_EVENT_ID.to_string(), id.to_string());
+    }
 
     match event {
         WalEvent::Insert {
-            schema, table, new, ..
+            schema,
+            table,
+            new,
+            snapshot,
+            ..
         } => {
             env.insert(PGX_SCHEMA.to_string(), schema.clone());
             env.insert(PGX_TABLE.to_string(), table.clone());
             env.insert(PGX_NEW.to_string(), json_or_dash(new));
+            if *snapshot {
+                env.insert(PGX_SOURCE.to_string(), "snapshot".to_string());
+            }
         }
         WalEvent::Update {
             schema,
@@ -427,7 +606,7 @@ fn event_env(event: &WalEvent, lsn_str: &str) -> HashMap<String, String> {
 // Console log helper
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn log_event(event: &WalEvent, lsn_str: &str) {
+pub(crate) fn log_event(event: &WalEvent, lsn_str: &str) {
     match event {
         WalEvent::Insert { schema, table, .. } => debug!(
             op = "insert", schema = %schema, table = %table, lsn = %lsn_str, "WAL event"
@@ -447,10 +626,13 @@ fn log_event(event: &WalEvent, lsn_str: &str) {
             schema,
             table,
             columns,
+            schema_version,
+            changes,
             ..
         } => debug!(
             op = "relation", schema = %schema, table = %table,
-            col_count = columns.len(), "WAL schema event"
+            col_count = columns.len(), schema_version = %schema_version,
+            change_count = changes.len(), "WAL schema event"
         ),
         WalEvent::Keepalive { .. } => {}
     }
@@ -683,6 +865,12 @@ mod tests {
                 sink,
                 Arc::new(tokio::sync::Mutex::new(applier)),
                 resume.clone(),
+                None,
+                RetryPolicy {
+                    max_retries: 0,
+                    base_ms: 1,
+                    max_ms: 1,
+                },
             );
 
             Self {
@@ -794,8 +982,9 @@ mod tests {
         );
         let exit = h
             .run(vec![
-                xlog(20, insert_msg(1, &["42"])),
-                xlog(30, insert_msg(1, &["43"])),
+                xlog(10, orders_relation()),
+                xlog(20, insert_msg(1, &["42", "active"])),
+                xlog(30, insert_msg(1, &["43", "active"])),
             ])
             .await;
 
@@ -816,8 +1005,9 @@ mod tests {
         let exit = h
             .run(vec![
                 begin_event(10),
-                xlog(20, insert_msg(1, &["42"])),
-                xlog(30, insert_msg(1, &["43"])),
+                xlog(15, orders_relation()),
+                xlog(20, insert_msg(1, &["42", "active"])),
+                xlog(30, insert_msg(1, &["43", "active"])),
                 commit_event(40),
             ])
             .await;
@@ -842,7 +1032,8 @@ mod tests {
         let exit = h
             .run(vec![
                 begin_event(10),
-                xlog(20, insert_msg(1, &["42"])),
+                xlog(15, orders_relation()),
+                xlog(20, insert_msg(1, &["42", "active"])),
                 commit_event(30),
             ])
             .await;
@@ -864,7 +1055,12 @@ mod tests {
             RowFilter::new(),
             ApplierMode::FailOn(0),
         );
-        let exit = h.run(vec![xlog(20, insert_msg(1, &["42"]))]).await;
+        let exit = h
+            .run(vec![
+                xlog(10, orders_relation()),
+                xlog(20, insert_msg(1, &["42", "active"])),
+            ])
+            .await;
 
         assert!(matches!(exit, SessionExit::Reconnect));
         assert_eq!(h.applied().await, Lsn::ZERO);
@@ -882,9 +1078,10 @@ mod tests {
         let exit = h
             .run(vec![
                 begin_event(10),
-                xlog(20, insert_msg(1, &["42"])),
+                xlog(15, orders_relation()),
+                xlog(20, insert_msg(1, &["42", "active"])),
                 commit_event(40),
-                xlog(50, insert_msg(1, &["43"])),
+                xlog(50, insert_msg(1, &["43", "active"])),
             ])
             .await;
 
@@ -910,6 +1107,81 @@ mod tests {
         assert_eq!(h.applied().await, Lsn::from_u64(50));
     }
 
+    fn sent_event_ids(h: &Harness) -> Vec<String> {
+        h.sink_sent()
+            .iter()
+            .map(|j| {
+                serde_json::from_str::<serde_json::Value>(j).unwrap()["event_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Every DML event carries a stable event_id; changes sharing one WAL
+    /// record (same wal_start, e.g. multi-row INSERT) get distinct seq
+    /// suffixes, and replaying the transaction re-derives identical ids.
+    #[tokio::test]
+    async fn event_ids_are_stable_across_redelivery_and_unique_per_change() {
+        let mut h = Harness::new(
+            ReplicateSessionConfig::default(),
+            RowFilter::new(),
+            ApplierMode::None,
+        );
+        let script = || {
+            vec![
+                begin_event(100),
+                xlog(20, orders_relation()),
+                xlog(30, insert_msg(1, &["42", "active"])),
+                xlog(30, insert_msg(1, &["43", "active"])), // same WAL record
+                xlog(40, insert_msg(1, &["44", "active"])),
+                commit_event(110),
+            ]
+        };
+
+        h.run(script()).await;
+        let first = sent_event_ids(&h);
+        assert_eq!(first.len(), 3);
+        assert!(first[0].ends_with("#0"), "{first:?}");
+        assert!(first[1].ends_with("#1"), "{first:?}");
+        assert!(first[2].ends_with("#0"), "{first:?}");
+        let unique: std::collections::HashSet<_> = first.iter().collect();
+        assert_eq!(unique.len(), 3, "distinct changes, distinct ids");
+
+        // Redelivery of the same transaction (reconnect replay).
+        h.run(script()).await;
+        let second = sent_event_ids(&h);
+        assert_eq!(&second[3..], &first[..], "redelivery re-derives same ids");
+    }
+
+    /// Regression: a single-change transaction redelivered in-process must
+    /// not get a bumped seq just because its LSN was the last one seen.
+    #[tokio::test]
+    async fn single_change_txn_redelivery_keeps_event_id() {
+        let mut h = Harness::new(
+            ReplicateSessionConfig::default(),
+            RowFilter::new(),
+            ApplierMode::None,
+        );
+        let script = || {
+            vec![
+                begin_event(100),
+                // Relation first, as pgoutput always sends it: decoding a
+                // change for an unknown relation now fails closed and ends
+                // the session for redelivery instead of forwarding it.
+                xlog(20, orders_relation()),
+                xlog(30, insert_msg(1, &["42", "active"])),
+                commit_event(110),
+            ]
+        };
+        h.run(script()).await;
+        h.run(script()).await;
+        let ids = sent_event_ids(&h);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], ids[1]);
+    }
+
     /// Regression: a failed sink send must not be skipped. Previously the loop
     /// `continue`d, so the next event advanced the monotonic LSN past the
     /// undelivered one and it was never redelivered. Now the session ends and
@@ -924,9 +1196,10 @@ mod tests {
         );
         let exit = h
             .run(vec![
-                xlog(20, insert_msg(1, &["42"])),
-                xlog(30, insert_msg(1, &["43"])), // sink fails here
-                xlog(40, insert_msg(1, &["44"])), // must not be reached
+                xlog(10, orders_relation()),
+                xlog(20, insert_msg(1, &["42", "active"])),
+                xlog(30, insert_msg(1, &["43", "active"])), // sink fails here
+                xlog(40, insert_msg(1, &["44", "active"])), // must not be reached
             ])
             .await;
 
@@ -941,17 +1214,24 @@ mod tests {
     /// A sink failure on the very first event leaves progress untouched, so the
     /// reconnect replays from the start position.
     #[tokio::test]
-    async fn sink_failure_on_first_event_is_plain_reconnect() {
+    async fn sink_failure_on_first_row_does_not_acknowledge_it() {
         let mut h = Harness::with_sink_failure(
             ReplicateSessionConfig::default(),
             RowFilter::new(),
             ApplierMode::None,
             Some(0),
         );
-        let exit = h.run(vec![xlog(20, insert_msg(1, &["42"]))]).await;
+        let exit = h
+            .run(vec![
+                xlog(10, orders_relation()),
+                xlog(20, insert_msg(1, &["42", "active"])),
+            ])
+            .await;
 
-        assert!(matches!(exit, SessionExit::Reconnect));
-        assert_eq!(h.applied().await, Lsn::ZERO);
+        // The Relation message itself counts as progress (LSN 10); the
+        // failed insert at LSN 20 is not acknowledged.
+        assert!(matches!(exit, SessionExit::ReconnectAfterHealthy));
+        assert_eq!(h.applied().await, Lsn::from_u64(10));
         assert!(h.sink_sent().is_empty());
     }
 
@@ -969,8 +1249,9 @@ mod tests {
         let exit = h
             .run(vec![
                 begin_event(100),
-                xlog(20, insert_msg(1, &["42"])),
-                xlog(30, insert_msg(1, &["43"])), // sink fails here
+                xlog(15, orders_relation()),
+                xlog(20, insert_msg(1, &["42", "active"])),
+                xlog(30, insert_msg(1, &["43", "active"])), // sink fails here
                 commit_event(110),
             ])
             .await;

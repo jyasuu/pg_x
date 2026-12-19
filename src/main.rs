@@ -1,5 +1,6 @@
 mod commands;
 mod consumer;
+mod dlq;
 mod downstream;
 mod embed;
 mod graphql;
@@ -10,7 +11,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 #[cfg(feature = "mcp")]
 use commands::mcp;
-use commands::{consume, doctor, export, info, listen, profiles, psql, query, replicate};
+use commands::{
+    consume, dlq as dlq_cmd, doctor, export, info, listen, profiles, psql, query, replicate,
+};
 use utils::config::Config;
 
 /// pgx — PostgreSQL power CLI (beyond psql & pg_*)
@@ -83,6 +86,9 @@ enum Commands {
     /// Consume messages from a broker, compose GraphQL, and sink downstream
     Consume(Box<commands::consume::ConsumeArgs>),
 
+    /// Inspect, replay, or purge the dead-letter queue (failed sink deliveries)
+    Dlq(dlq_cmd::DlqArgs),
+
     /// Start an MCP (Model Context Protocol) server
     #[cfg(feature = "mcp")]
     Mcp(mcp::McpArgs),
@@ -120,6 +126,12 @@ async fn main() -> Result<()> {
     let cfg = Config::load()?;
 
     // ── Commands that don't need a URL ──────────────────────────────────────
+    if matches!(cli.command, Commands::Dlq(_)) {
+        let Commands::Dlq(d) = cli.command else {
+            unreachable!()
+        };
+        return dlq_cmd::run(d, cfg.dlq.as_ref()).await;
+    }
     match &cli.command {
         Commands::Doctor(d) => {
             return doctor::run(d, cli.url.clone(), cli.connection.clone()).await
@@ -141,11 +153,24 @@ async fn main() -> Result<()> {
         Commands::Export(args) => export::run(url, args, cli.tls).await,
         Commands::Query(args) => query::run(url, args, cli.tls).await,
         Commands::Info(args) => info::run(url, args, cli.tls).await,
-        Commands::Listen(args) => listen::run(url, args, conn, cli.tls, &cfg.resolvers).await,
-        Commands::Replicate(args) => replicate::run(url, args, conn, cli.tls).await,
+        Commands::Listen(args) => {
+            listen::run(url, args, conn, cli.tls, &cfg.resolvers, cfg.dlq.as_ref()).await
+        }
+        Commands::Replicate(args) => {
+            replicate::run(url, args, conn, cli.tls, cfg.dlq.as_ref()).await
+        }
         Commands::Psql(args) => psql::run(url, args),
         Commands::Consume(args) => {
-            consume::run(url, *args, conn, cli.tls, &cfg.resolvers, &cfg.mutations).await
+            consume::run(
+                url,
+                *args,
+                conn,
+                cli.tls,
+                &cfg.resolvers,
+                &cfg.mutations,
+                cfg.dlq.as_ref(),
+            )
+            .await
         }
         Commands::Graphql(args) => {
             commands::graphql::run(url, args, conn_name.as_deref(), cli.tls).await

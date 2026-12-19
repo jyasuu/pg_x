@@ -460,6 +460,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
         }
     }
 
+    /// Create the (permanent) slot with `EXPORT_SNAPSHOT`, returning the
+    /// exported snapshot name and the slot's consistent-point LSN.
+    ///
+    /// The caller must keep this connection open while another connection
+    /// imports the snapshot (`SET TRANSACTION SNAPSHOT`): an exported
+    /// snapshot is only importable while the exporting session is alive.
+    /// Streaming can then start from the consistent point on a fresh
+    /// connection, which is what makes snapshot + stream gap- and
+    /// duplicate-free.
+    pub async fn create_slot_export_snapshot(&mut self) -> ReplResult<(String, Lsn)> {
+        let escaped = self.cfg.slot.replace('"', "\"\"");
+        let sql = format!("CREATE_REPLICATION_SLOT \"{escaped}\" LOGICAL pgoutput EXPORT_SNAPSHOT");
+        write_query(&mut self.stream, &sql).await?;
+
+        // Result row: (slot_name, consistent_point, snapshot_name, output_plugin)
+        let mut row: Option<Vec<Option<String>>> = None;
+        loop {
+            let msg = self.read_message().await?;
+            match msg.tag {
+                b'D' => row = Some(parse_data_row(&msg.payload)?),
+                b'Z' => break,
+                b'E' => return Err(ReplError::Server(parse_error_response(&msg.payload))),
+                _ => {} // RowDescription, CommandComplete, notices, …
+            }
+        }
+        let row = row.ok_or_else(|| {
+            ReplError::Protocol("CREATE_REPLICATION_SLOT returned no result row".into())
+        })?;
+        let consistent_point =
+            row.get(1).cloned().flatten().ok_or_else(|| {
+                ReplError::Protocol("slot result missing consistent_point".into())
+            })?;
+        let snapshot_name = row
+            .get(2)
+            .cloned()
+            .flatten()
+            .ok_or_else(|| ReplError::Protocol("slot result missing snapshot_name".into()))?;
+        let consistent_point = Lsn::parse(&consistent_point)
+            .map_err(|e| ReplError::Protocol(format!("invalid consistent_point: {e}")))?;
+        Ok((snapshot_name, consistent_point))
+    }
+
     // ── Main stream loop ──────────────────────────────────────────────────────
 
     async fn stream_loop(&mut self) -> ReplResult<()> {
@@ -652,6 +694,151 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
     }
 }
 
+/// Parse a DataRow ('D') payload into text columns (`None` for NULL).
+fn parse_data_row(payload: &[u8]) -> ReplResult<Vec<Option<String>>> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> ReplResult<&[u8]> {
+        if *pos + n > payload.len() {
+            return Err(ReplError::Protocol("truncated DataRow".into()));
+        }
+        let slice = &payload[*pos..*pos + n];
+        *pos += n;
+        Ok(slice)
+    };
+    let nfields = i16::from_be_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+    let mut fields = Vec::with_capacity(nfields);
+    for _ in 0..nfields {
+        let len = i32::from_be_bytes(take(&mut pos, 4)?.try_into().unwrap());
+        if len < 0 {
+            fields.push(None);
+        } else {
+            let bytes = take(&mut pos, len as usize)?;
+            fields.push(Some(String::from_utf8_lossy(bytes).into_owned()));
+        }
+    }
+    Ok(fields)
+}
+
+/// Perform the PostgreSQL TLS handshake on an already-connected TCP stream:
+/// 1. Send SSLRequest (Int32 8, Int32 80877103)
+/// 2. Read the server's one-byte response ('S' = proceed, 'N' = reject)
+/// 3. Wrap the TCP stream in a rustls TLS session
+#[cfg(feature = "tls")]
+async fn negotiate_tls(
+    cfg: &ReplicationConfig,
+    mut tcp: TcpStream,
+) -> ReplResult<tokio_rustls::client::TlsStream<TcpStream>> {
+    use std::sync::Arc;
+
+    use tokio::io::AsyncReadExt;
+    use tokio_rustls::TlsConnector as RustlsTlsConnector;
+
+    use super::framing::write_ssl_request;
+
+    write_ssl_request(&mut tcp).await?;
+
+    let mut resp = [0u8; 1];
+    tcp.read_exact(&mut resp).await?;
+
+    match resp[0] {
+        b'S' => {} // server accepted TLS
+        b'N' => {
+            return Err(ReplError::Protocol(
+                "PostgreSQL server does not support TLS".into(),
+            ))
+        }
+        other => {
+            return Err(ReplError::Protocol(format!(
+                "unexpected SSLRequest response byte: 0x{other:02x}"
+            )))
+        }
+    }
+
+    let config = rustls::ClientConfig::builder()
+        .with_safe_defaults()
+        .with_root_certificates(crate::utils::tls::build_root_store())
+        .with_no_client_auth();
+
+    let connector = RustlsTlsConnector::from(Arc::new(config));
+    let domain = rustls::ServerName::try_from(cfg.host.as_str())
+        .map_err(|e| ReplError::Protocol(format!("invalid TLS server name: {e}")))?;
+
+    connector
+        .connect(domain, tcp)
+        .await
+        .map_err(|e| ReplError::Protocol(format!("TLS handshake failed: {e}")))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Snapshot slot — create a slot with EXPORT_SNAPSHOT and hold the exporting
+// connection open while the caller copies the snapshot on another connection.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A slot created with `EXPORT_SNAPSHOT`, plus the still-open replication
+/// connection that exported the snapshot. Dropping this closes that
+/// connection; do so only after the snapshot copy transaction has committed.
+pub struct SnapshotSlot {
+    pub snapshot_name: String,
+    pub consistent_point: Lsn,
+    _conn: SnapshotConn,
+    _stop_tx: watch::Sender<bool>,
+}
+
+// Held only to keep the exporting connection alive; never read.
+#[allow(dead_code)]
+enum SnapshotConn {
+    Plain(ReplicationProtocol<TcpStream>),
+    #[cfg(feature = "tls")]
+    Tls(ReplicationProtocol<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl SnapshotSlot {
+    /// Connect (replication mode), authenticate, and create `cfg.slot` with
+    /// `EXPORT_SNAPSHOT`. Fails if the slot already exists.
+    pub async fn create(cfg: &ReplicationConfig) -> anyhow::Result<Self> {
+        let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port)).await?;
+        tcp.set_nodelay(true)?;
+
+        let (tx, _rx) = mpsc::channel(1);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let progress = Arc::new(SharedProgress::new(Lsn::ZERO));
+
+        #[cfg(feature = "tls")]
+        if cfg.use_tls {
+            let tls_stream = negotiate_tls(cfg, tcp).await?;
+            let mut proto =
+                ReplicationProtocol::new(tls_stream, cfg.clone(), progress, stop_rx, tx);
+            proto.startup().await?;
+            proto.authenticate().await?;
+            let (snapshot_name, consistent_point) = proto.create_slot_export_snapshot().await?;
+            return Ok(Self {
+                snapshot_name,
+                consistent_point,
+                _conn: SnapshotConn::Tls(proto),
+                _stop_tx: stop_tx,
+            });
+        }
+
+        #[cfg(not(feature = "tls"))]
+        if cfg.use_tls {
+            return Err(anyhow::anyhow!(
+                "TLS support not enabled. Rebuild with --features tls"
+            ));
+        }
+
+        let mut proto = ReplicationProtocol::new(tcp, cfg.clone(), progress, stop_rx, tx);
+        proto.startup().await?;
+        proto.authenticate().await?;
+        let (snapshot_name, consistent_point) = proto.create_slot_export_snapshot().await?;
+        Ok(Self {
+            snapshot_name,
+            consistent_point,
+            _conn: SnapshotConn::Plain(proto),
+            _stop_tx: stop_tx,
+        })
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Background worker — owns the connection (TCP/TLS) and drives the protocol
 // ─────────────────────────────────────────────────────────────────────────────
@@ -684,7 +871,7 @@ impl Worker {
 
         #[cfg(feature = "tls")]
         if self.cfg.use_tls {
-            let tls_stream = self.negotiate_tls(tcp).await?;
+            let tls_stream = negotiate_tls(&self.cfg, tcp).await?;
             return self.run_protocol(tls_stream).await;
         }
 
@@ -710,56 +897,6 @@ impl Worker {
             self.out.clone(),
         );
         proto.run().await
-    }
-
-    /// Perform the PostgreSQL TLS handshake on an already-connected TCP stream:
-    /// 1. Send SSLRequest (Int32 8, Int32 80877103)
-    /// 2. Read the server's one-byte response ('S' = proceed, 'N' = reject)
-    /// 3. Wrap the TCP stream in a rustls TLS session
-    #[cfg(feature = "tls")]
-    async fn negotiate_tls(
-        &self,
-        mut tcp: TcpStream,
-    ) -> ReplResult<tokio_rustls::client::TlsStream<TcpStream>> {
-        use std::sync::Arc;
-
-        use tokio::io::AsyncReadExt;
-        use tokio_rustls::TlsConnector as RustlsTlsConnector;
-
-        use super::framing::write_ssl_request;
-
-        write_ssl_request(&mut tcp).await?;
-
-        let mut resp = [0u8; 1];
-        tcp.read_exact(&mut resp).await?;
-
-        match resp[0] {
-            b'S' => {} // server accepted TLS
-            b'N' => {
-                return Err(ReplError::Protocol(
-                    "PostgreSQL server does not support TLS".into(),
-                ))
-            }
-            other => {
-                return Err(ReplError::Protocol(format!(
-                    "unexpected SSLRequest response byte: 0x{other:02x}"
-                )))
-            }
-        }
-
-        let config = rustls::ClientConfig::builder()
-            .with_safe_defaults()
-            .with_root_certificates(crate::utils::tls::build_root_store())
-            .with_no_client_auth();
-
-        let connector = RustlsTlsConnector::from(Arc::new(config));
-        let domain = rustls::ServerName::try_from(self.cfg.host.as_str())
-            .map_err(|e| ReplError::Protocol(format!("invalid TLS server name: {e}")))?;
-
-        connector
-            .connect(domain, tcp)
-            .await
-            .map_err(|e| ReplError::Protocol(format!("TLS handshake failed: {e}")))
     }
 }
 
@@ -1139,6 +1276,53 @@ mod tests {
         // 5. stop
         stop_tx.send(true).unwrap();
         assert!(handle.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn create_slot_export_snapshot_parses_result_row() {
+        let (client, mut server) = duplex();
+        let (mut proto, _rx, _stop) = test_proto(client, "");
+
+        let handle = tokio::spawn(async move { proto.create_slot_export_snapshot().await });
+
+        // Client sends CREATE_REPLICATION_SLOT ... EXPORT_SNAPSHOT
+        let (tag, qbody) = read_msg(&mut server).await;
+        assert_eq!(tag, b'Q');
+        let sql = String::from_utf8_lossy(&qbody);
+        assert!(sql.contains("CREATE_REPLICATION_SLOT"), "{sql}");
+        assert!(sql.contains("EXPORT_SNAPSHOT"), "{sql}");
+        assert!(!sql.contains("TEMPORARY"), "{sql}");
+
+        // Server replies RowDescription (ignored), DataRow, CommandComplete, ReadyForQuery.
+        write_backend_msg(&mut server, b'T', &[0, 4]).await;
+        let mut row = Vec::new();
+        row.extend_from_slice(&4i16.to_be_bytes());
+        for field in ["pgx_slot", "0/1A2B3C", "00000003-0000001A-1", "pgoutput"] {
+            row.extend_from_slice(&(field.len() as i32).to_be_bytes());
+            row.extend_from_slice(field.as_bytes());
+        }
+        write_backend_msg(&mut server, b'D', &row).await;
+        write_backend_msg(&mut server, b'C', b"CREATE_REPLICATION_SLOT\0").await;
+        write_backend_msg(&mut server, b'Z', b"I").await;
+
+        let (snapshot, lsn) = handle.await.unwrap().unwrap();
+        assert_eq!(snapshot, "00000003-0000001A-1");
+        assert_eq!(lsn.to_string(), "0/1A2B3C");
+    }
+
+    #[tokio::test]
+    async fn create_slot_export_snapshot_surfaces_server_error() {
+        let (client, mut server) = duplex();
+        let (mut proto, _rx, _stop) = test_proto(client, "");
+        let handle = tokio::spawn(async move { proto.create_slot_export_snapshot().await });
+        let _ = read_msg(&mut server).await;
+        let mut err = Vec::new();
+        err.push(b'M');
+        err.extend_from_slice(b"replication slot \"pgx_slot\" already exists\0");
+        err.push(0);
+        write_backend_msg(&mut server, b'E', &err).await;
+        let res = handle.await.unwrap();
+        assert!(matches!(res, Err(ReplError::Server(m)) if m.contains("already exists")));
     }
 
     // ── Test-side SCRAM helpers (independent peer implementation) ─────────────

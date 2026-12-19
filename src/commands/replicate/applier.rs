@@ -405,18 +405,23 @@ mod tests {
 
     fn insert(schema: &str, table: &str, new: Row) -> WalEvent {
         WalEvent::Insert {
+            event_id: None,
             rel_id: 1,
             schema: schema.to_string(),
             table: table.to_string(),
+            schema_version: None,
+            snapshot: false,
             new,
         }
     }
 
     fn update(schema: &str, table: &str, old: Option<Row>, new: Row) -> WalEvent {
         WalEvent::Update {
+            event_id: None,
             rel_id: 1,
             schema: schema.to_string(),
             table: table.to_string(),
+            schema_version: None,
             old,
             new,
         }
@@ -424,9 +429,11 @@ mod tests {
 
     fn delete(schema: &str, table: &str, old: Row) -> WalEvent {
         WalEvent::Delete {
+            event_id: None,
             rel_id: 1,
             schema: schema.to_string(),
             table: table.to_string(),
+            schema_version: None,
             old,
         }
     }
@@ -535,6 +542,7 @@ mod tests {
     #[test]
     fn truncate_sql() {
         let event = WalEvent::Truncate {
+            event_id: None,
             rel_ids: vec![1],
             tables: vec!["public.orders".to_string(), "public.inventory".to_string()],
             cascade: true,
