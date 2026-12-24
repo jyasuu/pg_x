@@ -402,7 +402,10 @@ pub struct ShellArgs {
 #[derive(Args)]
 pub struct WebhookArgs {
     /// Webhook URL. Required unless provided via config or WEBHOOK_URL env.
-    #[arg(long, env = "WEBHOOK_URL")]
+    // id must differ from the global -U/--url (database URL): clap
+    // propagates global args by id, so a shared "url" id lets the
+    // webhook URL overwrite the database connection string.
+    #[arg(long = "url", id = "webhook_url", env = "WEBHOOK_URL")]
     pub url: Option<String>,
     #[arg(long = "header", value_parser = parse_key_val)]
     pub headers: Vec<(String, String)>,

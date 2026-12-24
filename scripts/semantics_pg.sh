@@ -2,9 +2,12 @@
 # Real-PostgreSQL event-semantics assertions (M1/S1): the pgoutput edge
 # cases unit tests can only simulate with hand-built wire bytes.
 #
-#   1. No-PK table (no replica identity): INSERT/UPDATE stream normally;
-#      DELETE arrives with "old":{} (pgoutput sends no old tuple at all)
-#      instead of wedging the stream.
+#   1. No-PK table (no replica identity): INSERT streams normally.
+#      UPDATE/DELETE are not exercised: PostgreSQL itself rejects both
+#      on a published table with no replica identity (verified against
+#      PG 16), so the decoder's no-old-tuple DELETE shape ("old":{})
+#      cannot be produced by a real server this way and stays covered
+#      by unit tests only.
 #   2. REPLICA IDENTITY DEFAULT with PK: DELETE old has the key value and
 #      {"$unchanged":true} for non-key columns.
 #   3. REPLICA IDENTITY FULL: DELETE old carries every column's value.
@@ -101,12 +104,9 @@ REPL_PID=$!
 sleep 3
 kill -0 "$REPL_PID" 2>/dev/null || fail "pgx exited during startup"
 
-echo "==> semantics: no-PK insert/update/delete"
+echo "==> semantics: no-PK insert"
 sql "INSERT INTO $NOPK VALUES ('nopk_a_${SUFFIX}', 'x');"
 wait_for "nopk_a_${SUFFIX}"
-sql "UPDATE $NOPK SET b = 'nopk_b_${SUFFIX}';"
-wait_for "nopk_b_${SUFFIX}"
-sql "DELETE FROM $NOPK;"
 
 echo "==> semantics: DEFAULT vs FULL delete"
 sql "INSERT INTO $PKT VALUES (1, 'pk_v_${SUFFIX}');"
@@ -160,11 +160,9 @@ def find(op, table, pred=lambda e: True):
 
 unchanged = {"$unchanged": True}
 
-# 1. No-PK: update old is null, delete old is the empty map.
-upd = find("update", os.environ["NOPK"])[0]
-assert upd["old"] is None, f"nopk update old: {upd}"
-dele = find("delete", os.environ["NOPK"])[0]
-assert dele["old"] == {}, f"nopk delete old must be {{}}: {dele}"
+# 1. No-PK: insert carries both columns.
+ins = find("insert", os.environ["NOPK"])[0]
+assert ins["new"] == {"a": f"nopk_a_{suffix}", "b": "x"}, f"nopk insert: {ins}"
 
 # 2. DEFAULT identity: key value present, non-key unchanged.
 dele = find("delete", os.environ["PKT"], lambda e: e["old"].get("id") == "1")[0]

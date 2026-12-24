@@ -14,7 +14,7 @@ which is what makes the bounds below meaningful.
 | WAL worker → delivery loop | `--buffer-events` (env `PGX_BUFFER_EVENTS`, config `buffer_events`), default **8192 events** | The worker blocks on send; backpressure propagates over the replication connection to PostgreSQL. Slot lag / retained WAL grows (see `--max-retained-wal-bytes` and the `pgx_slot_*` gauges) instead of memory growing or events dropping. |
 | Sink delivery | One event at a time, ack after confirm, bounded retries then DLQ | A slow sink stalls the stream (by design — ordering and at-least-once are preserved); it does not accumulate an in-process backlog beyond the buffer above. |
 | Postgres sink | `--batch-size` (default 1000) pre-allocates the per-transaction statement buffer | Target transactions follow source WAL boundaries and are never split; a single huge source transaction is buffered whole. That is a correctness choice, and it means one giant transaction's memory is not bounded by `--batch-size`. |
-| Parquet / Iceberg sinks | `max_rows` (default 100000) and `flush_interval` (default 300 s) per table buffer | Flush to a file; the stream waits for the write. |
+| Parquet / Iceberg sinks | `max_rows` (default 100000) and `flush_interval` (default 300 s) per table buffer | Flush to a file; the stream waits for the write. Until a flush lands, the slot ack is capped at the last flushed position, so retained WAL — not memory — is the crash buffer for the unflushed batch; a failed flush rebuffers and the ack stays capped. |
 | Snapshot / backfill copy | Chunked copy (1000-row applier chunks; backfill cursor at chunk boundaries) | Rows stream through the same sink path; the table is never loaded into memory whole. |
 
 Caveats, stated plainly:

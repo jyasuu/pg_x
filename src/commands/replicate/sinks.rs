@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[cfg(any(
     feature = "rabbitmq",
@@ -14,6 +15,7 @@ use super::PGX_TABLE;
 use super::{ReplicateArgs, ReplicateDownstreamCommand, PGX_PAYLOAD};
 #[cfg(any(feature = "rabbitmq", feature = "nats"))]
 use super::{PGX_LSN, PGX_OP, PGX_SCHEMA};
+use crate::replication::lsn::Lsn;
 use crate::utils::config::DownstreamSinkKind;
 
 #[async_trait::async_trait]
@@ -22,6 +24,26 @@ pub(crate) trait WalSink: Send + Sync {
     async fn send_wal(&self, event_json: &str, env: &HashMap<String, String>) -> Result<()>;
     async fn flush(&self) -> Result<()> {
         Ok(())
+    }
+    /// Highest WAL position the session may acknowledge, for sinks that
+    /// buffer events in memory before making them durable (parquet /
+    /// iceberg batches). `None` means everything delivered so far is
+    /// durable, so the session may ack freely; `Some(lsn)` caps the ack
+    /// at the last position a successful flush covered. Without this cap
+    /// the slot would be acked for events still only in a memory buffer,
+    /// and a crash would lose them for good.
+    fn durable_lsn(&self) -> Option<Lsn> {
+        None
+    }
+    /// Flush if the sink's own batching interval has elapsed. The session
+    /// calls this on a timer so an idle stream still flushes (and the
+    /// ack cap lifts) without waiting for the next event.
+    async fn flush_if_due(&self) -> Result<()> {
+        Ok(())
+    }
+    /// How often the session should call `flush_if_due`, if ever.
+    fn flush_check_interval(&self) -> Option<Duration> {
+        None
     }
 }
 
@@ -399,6 +421,51 @@ impl WalSink for FanOutSink {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    async fn flush(&self) -> Result<()> {
+        // Flush every sink even if one fails: the others' buffered events
+        // should still become durable on shutdown.
+        let mut first_err: Option<anyhow::Error> = None;
+        for sink in &self.sinks {
+            if let Err(e) = sink.flush().await {
+                tracing::error!(sink = sink.name(), error = %e, "Fan-out sink flush failed");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn durable_lsn(&self) -> Option<Lsn> {
+        // The ack may only advance as far as the least-durable sink.
+        self.sinks.iter().filter_map(|s| s.durable_lsn()).min()
+    }
+
+    async fn flush_if_due(&self) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        for sink in &self.sinks {
+            if let Err(e) = sink.flush_if_due().await {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn flush_check_interval(&self) -> Option<Duration> {
+        self.sinks
+            .iter()
+            .filter_map(|s| s.flush_check_interval())
+            .min()
     }
 }
 

@@ -215,7 +215,7 @@ What each sink does with the key, and the resulting guarantee:
 | `rabbitmq` | AMQP `message_id` = `event_id`, `pgx-event-id` header | Publisher confirms + `mandatory` + persistent (`delivery_mode = 2`): the slot is acked only after the broker confirms a routed message, and an unroutable publish (no queue bound) is an error, not a silent drop. Published again after a crash in the ack window (broker does not dedupe); `consume --idempotent` dedupes on `message_id` |
 | `kafka` | `pgx-event-id` header (record key stays the table name) | Producer idempotence is enabled (`enable.idempotence`, `acks=all`), so the producer's own retries after a lost ack are deduped by the broker; a redelivery after process restart is a new send and appends again — `consume --idempotent` dedupes on the header |
 | `nats` | `Nats-Msg-Id` = `event_id`, `pgx-event-id` header | JetStream drops duplicates inside the stream's duplicate window; `consume --idempotent` also dedupes |
-| `parquet` / `iceberg` | `_pgx_event_id` column | Appended again as another row; dedupe/merge on `_pgx_event_id` when reading |
+| `parquet` / `iceberg` | `_pgx_event_id` column | Events batch in memory (`--max-rows` / `--flush-interval`), but the slot ack is capped at the last flushed position until a flush writes the batch — a crash redelivers the buffered tail instead of losing it; appended again as another row, dedupe/merge on `_pgx_event_id` when reading. A failed flush rebuffers instead of dropping. Note the iceberg sink's catalog is in-memory: data files are written, but table metadata does not survive a restart |
 | `postgres` | — (applies SQL to the target) | UPDATE/DELETE re-apply harmlessly; INSERT carries `ON CONFLICT DO NOTHING` (default `--on-conflict do-nothing`), so redelivery after the target committed is a no-op instead of failing on the primary key. `--on-conflict error` restores plain INSERTs that fail the target transaction on any unique conflict |
 
 The `listen` and `consume` Elasticsearch/KV sinks are covered under
@@ -251,8 +251,12 @@ Evidence for the table above (test names, `cargo test --all-features`):
 - `nats`: `nats_headers_carry_msg_id_and_event_id`,
   `message_id_prefers_nats_msg_id_header`.
 - `parquet`: `redelivery_appends_row_with_same_pgx_event_id` (write +
-  read-back). `iceberg`: `test_iceberg_sink_insert_read_back` asserts the
-  `_pgx_event_id` column exists; its values are not yet read back in a test.
+  read-back), `buffered_events_cap_durable_lsn_until_flush`,
+  `failed_flush_rebuffers_instead_of_dropping`; session ack cap:
+  `ack_never_passes_sink_durable_watermark`. `iceberg`:
+  `test_iceberg_sink_insert_read_back` asserts the `_pgx_event_id`
+  column exists; its values are not yet read back in a test, and the
+  ack-cap path is unit-tested via parquet (shared trait contract).
 - `postgres`: `insert_defaults_to_on_conflict_do_nothing`,
   `redelivered_txn_is_noop_with_do_nothing`,
   `redelivered_txn_fails_in_error_mode`.
@@ -266,11 +270,23 @@ Crash recovery on the stdout sink is covered by
 `scripts/fault_kill9.sh` (CI `integration` job): SIGKILL mid-delivery,
 insert while down and immediately before a second SIGKILL, restart on
 the same persistent slot, assert no loss and a stable `event_id` on
-any redelivery. Connection-drop recovery is covered by
+any redelivery. The RabbitMQ sink has the same treatment in
+`scripts/fault_kill9_rabbitmq.sh` (same job): the queue is drained
+through the management API after each kill/restart cycle, asserting
+no loss, `message_id` equal to the stable `event_id` on every copy,
+and persistent delivery mode. The NATS JetStream sink has the same
+treatment in `scripts/fault_kill9_nats.sh` (same job, after NATS
+starts): the stream is read back through the JetStream direct-get API,
+asserting no loss and `Nats-Msg-Id` equal to the stable `event_id` on
+every copy. Connection-drop recovery is covered by
 `scripts/fault_pg_disconnect.sh` (same job): the walsender backend is
 terminated twice mid-stream and the same pgx process must reconnect
 on the same slot and deliver rows inserted during the outage. Both
-count as evidence only once CI has run them against real PostgreSQL.
+count as evidence only once CI has run them against real PostgreSQL;
+the NATS script and the env-gated NATS DLQ-replay dedupe test have
+also been run locally against real PostgreSQL 16 and nats-server
+2.15.4 (2026-12-24, PASS), which caught a subscription-id reuse bug
+in the script's direct-get helper.
 
 Sink-outage recovery is covered by `scripts/fault_sink_outage.sh`
 (same job): a webhook receiver returns 500 for two rows, which must
@@ -282,8 +298,10 @@ DLQ recovery is not in-order). Same caveat: evidence only once CI
 has run it.
 
 Event shapes for the pgoutput edge cases are asserted against real
-PostgreSQL by `scripts/semantics_pg.sh` (same CI job): no-PK DELETE
-(`"old": {}`), DEFAULT vs FULL replica identity, unchanged TOAST
+PostgreSQL by `scripts/semantics_pg.sh` (same CI job): no-PK INSERT
+(PostgreSQL itself rejects UPDATE/DELETE on a published table with no
+replica identity, so the decoder's no-old-tuple DELETE shape is
+unit-tested only), DEFAULT vs FULL replica identity, unchanged TOAST
 (`{"$unchanged": true}`), TRUNCATE cascade/restart flags, and
 ADD COLUMN mid-stream (`schema_version` change). Same caveat: evidence
 only once CI has run it.
@@ -309,7 +327,7 @@ each claim graded by what backs it, is in
 [docs/failure-modes.md](docs/failure-modes.md).
 
 Not covered by the local suite (claims above rest on the mechanism, not a
-live run): per-sink kill -9 ack-loss windows, real-broker Kafka ack-loss retry dedupe and JetStream's
+live run): per-sink kill -9 ack-loss windows beyond stdout/RabbitMQ, real-broker Kafka ack-loss retry dedupe and JetStream's
 duplicate window (env-gated `send_against_real_broker_when_configured`,
 `PGX_TEST_KAFKA_BROKERS`), real-PostgreSQL redelivery (env-gated
 `redelivery_against_real_postgres`, `PGX_TEST_TARGET_URL`), and a real
@@ -561,7 +579,12 @@ wal_archive/public/orders/year=2026/month=06/day=08/part-20260608120000-abc123.p
 Every row has metadata columns (`_pgx_op`, `_pgx_lsn`, `_pgx_event_id`,
 `_pgx_old`) plus all user columns as text. Files are append-only: a
 redelivered change is written again, so dedupe on `_pgx_event_id` when
-reading.
+reading. Events batch in memory until `--max-rows` or
+`--flush-interval` (default 100000 rows / 300s, also flushed on a timer
+while idle and on shutdown); the replication slot is not acked past
+the last flushed batch, so a crash redelivers the unflushed tail
+rather than losing it — slot lag therefore includes up to one batch
+window by design.
 
 ---
 
@@ -1130,10 +1153,11 @@ pgx -U $DATABASE_URL consume \
   --id-field mat_no
 ```
 
-> **Performance:** Documents are buffered and indexed in bulk (500 docs or every
-> 5 seconds, whichever comes first). This avoids per-document HTTP overhead and
-> significantly improves throughput under load. The message is acked once
-> buffered, so a crash before the flush loses buffered documents.
+> **Performance:** Concurrent documents coalesce into one bulk request, but
+> delivery is ack-safe: a message is acked only after Elasticsearch confirms
+> the bulk write containing it, and a failed bulk write nacks for redelivery
+> instead of being requeued in memory. Sequential delivery therefore costs
+> one bulk request per message; the idempotent `_id` absorbs redeliveries.
 
 **Deletes:** when the source row is gone, GraphQL composition returns an
 empty document. The `listen elasticsearch` sink then deletes the document
@@ -1389,16 +1413,17 @@ dead-letter queue instead of being silently dropped:
   failures fall back to broker requeue — nothing is acked unpersisted.
   Strict mode is unchanged: it aborts and the broker retains the message, so
   no DLQ copy is made.
-- **`replicate`** — a copy is dead-lettered (deduplicated by `event_id` +
-  sink; boundary/relation events without an `event_id` fall back to
-  LSN + sink) for inspection/replay, but the session still ends without
-  advancing the LSN: the WAL slot remains the source of truth for
-  redelivery and ordering. Snapshot-copy rows get the same treatment
-  (deduplicated by their stable snapshot `event_id`); a final failure
-  fails the copy, the new slot is dropped, and a retry re-sends the rows.
-  A poison event therefore still blocks the stream until the sink is
-  fixed; do not replay its DLQ copy if the slot later redelivers it
-  successfully, or the event will be delivered twice.
+- **`replicate`** — the event is dead-lettered (deduplicated by
+  `event_id` + sink; boundary/relation events without an `event_id`
+  fall back to LSN + sink) and, once that write succeeds, counts as
+  handled: the stream advances instead of one poison event wedging it
+  and growing slot lag forever. Recover with `dlq replay` under the
+  same `event_id`; replay is out of order with the live stream, so
+  consumers dedupe/order on `event_id`. Snapshot-copy rows get the
+  same treatment (deduplicated by their stable snapshot `event_id`).
+  With `--disable-dlq`, or if the DLQ write itself fails, nothing is
+  acked unpersisted: the session ends without advancing the LSN and
+  the slot redelivers.
 
 Each DLQ record carries the original payload, source command, sink kind and
 non-secret target, failure reason, timestamps, attempt counts, and the

@@ -182,7 +182,8 @@ pub struct ReplayElasticsearchArgs {
 #[cfg(feature = "webhook")]
 #[derive(Args, Clone)]
 pub struct ReplayWebhookArgs {
-    #[arg(long, env = "WEBHOOK_URL")]
+    // Distinct id from the global -U/--url; see replicate WebhookArgs.
+    #[arg(long = "url", id = "webhook_url", env = "WEBHOOK_URL")]
     pub url: String,
     #[arg(long = "header", value_parser = parse_key_val)]
     pub headers: Vec<(String, String)>,
@@ -502,6 +503,13 @@ async fn prepare_replay_sink(sink: Option<&ReplaySink>) -> Result<PreparedSink> 
 /// The stable per-event identity a replay carries so receivers dedupe a
 /// redelivered replay: the WAL `event_id` metadata wins, then the stored
 /// idempotency key, then the DLQ record id.
+#[cfg(any(
+    test,
+    feature = "rabbitmq",
+    feature = "kafka",
+    feature = "nats",
+    feature = "elasticsearch"
+))]
 fn replay_event_id(record: &DlqRecord) -> &str {
     record
         .metadata
@@ -536,7 +544,9 @@ async fn deliver_to_replay_sink(sink: &PreparedSink, record: &DlqRecord) -> Resu
             let headers: HashMap<String, String> = a.headers.iter().cloned().collect();
             // Retries are handled by replay_records; one attempt here.
             let webhook = crate::downstream::delivery::webhook::Webhook::with_retries(0);
-            let key = record.idempotency_key.as_deref().unwrap_or(&record.id);
+            // Same key the original delivery carried (event_id), not
+            // the DLQ-internal dedupe key.
+            let key = replay_event_id(record);
             webhook
                 .post(&a.url, &headers, &replay_body(record), Some(key))
                 .await
@@ -643,7 +653,7 @@ async fn deliver_to_original_sink(record: &DlqRecord) -> Result<()> {
             )
         })?;
         let webhook = crate::downstream::delivery::webhook::Webhook::with_retries(0);
-        let key = record.idempotency_key.as_deref().unwrap_or(&record.id);
+        let key = replay_event_id(record);
         return webhook
             .post(url, &HashMap::new(), &replay_body(record), Some(key))
             .await;

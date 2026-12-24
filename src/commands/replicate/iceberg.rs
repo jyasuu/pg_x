@@ -8,6 +8,7 @@ use tracing::{debug, error};
 use super::sinks::WalSink;
 use super::PGX_LSN;
 use crate::replication::event::{qualified_name, ColVal, WalEvent};
+use crate::replication::lsn::Lsn;
 
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct IcebergArgs {
@@ -40,6 +41,12 @@ pub(crate) struct IcebergSink {
 struct IcebergSinkInner {
     buffers: HashMap<(String, String), Vec<AccumulatedEvent>>,
     last_flush: Instant,
+    /// Highest WAL position ever buffered; a flush that empties the
+    /// buffers makes everything up to here durable.
+    max_buffered_lsn: Lsn,
+    /// Highest WAL position covered by a successful flush. While the
+    /// buffers are non-empty the session must not ack past this.
+    durable_lsn: Lsn,
 }
 
 impl IcebergSink {
@@ -63,6 +70,8 @@ impl IcebergSink {
             inner: Mutex::new(IcebergSinkInner {
                 buffers: HashMap::new(),
                 last_flush: Instant::now(),
+                max_buffered_lsn: Lsn::ZERO,
+                durable_lsn: Lsn::ZERO,
             }),
             max_rows: args.max_rows,
             flush_interval: Duration::from_secs(args.flush_interval),
@@ -79,6 +88,9 @@ impl IcebergSink {
             | WalEvent::Delete { schema, table, .. } => (schema.clone(), table.clone()),
             _ => return,
         };
+        if let Ok(parsed) = Lsn::parse(&lsn) {
+            inner.max_buffered_lsn = inner.max_buffered_lsn.max(parsed);
+        }
         inner
             .buffers
             .entry(key)
@@ -101,12 +113,30 @@ impl IcebergSink {
             if !self.should_flush(&inner) {
                 return Ok(());
             }
-            let buffers = std::mem::take(&mut inner.buffers);
-            inner.last_flush = Instant::now();
-            buffers
+            std::mem::take(&mut inner.buffers)
         };
+        self.flush_buffers(buffers).await
+    }
 
-        for ((schema, table), events) in buffers {
+    async fn flush_all(&self) -> Result<()> {
+        let buffers = {
+            let mut inner = self.inner.lock().unwrap();
+            std::mem::take(&mut inner.buffers)
+        };
+        self.flush_buffers(buffers).await
+    }
+
+    /// Write every buffered table. On failure the failed table and every
+    /// table not yet attempted go back into the buffers instead of being
+    /// dropped. Only a flush that leaves the buffers empty advances
+    /// `durable_lsn`.
+    async fn flush_buffers(
+        &self,
+        buffers: HashMap<(String, String), Vec<AccumulatedEvent>>,
+    ) -> Result<()> {
+        let mut pending: Vec<((String, String), Vec<AccumulatedEvent>)> =
+            buffers.into_iter().collect();
+        while let Some(((schema, table), events)) = pending.pop() {
             let full_name = qualified_name(&schema, &table);
             if let Err(e) = flush_table_to_iceberg(
                 &self.catalog,
@@ -122,36 +152,27 @@ impl IcebergSink {
                     error = %e,
                     schema = %schema,
                     table = %full_name,
-                    "Failed to flush iceberg table"
+                    "Failed to flush iceberg table; rebuffering"
                 );
+                pending.push(((schema, table), events));
+                self.rebuffer(pending);
                 return Err(e);
             }
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_flush = Instant::now();
+        if inner.buffers.values().all(|v| v.is_empty()) {
+            inner.durable_lsn = inner.max_buffered_lsn;
         }
         Ok(())
     }
 
-    async fn flush_all(&self) -> Result<()> {
-        let buffers = {
-            let mut inner = self.inner.lock().unwrap();
-            let buffers = std::mem::take(&mut inner.buffers);
-            inner.last_flush = Instant::now();
-            buffers
-        };
-
-        for ((schema, table), events) in buffers {
-            let full_name = qualified_name(&schema, &table);
-            flush_table_to_iceberg(
-                &self.catalog,
-                &schema,
-                &full_name,
-                &events,
-                &self.namespace,
-                &self.compression,
-            )
-            .await
-            .with_context(|| format!("Failed to flush iceberg {full_name}"))?;
+    fn rebuffer(&self, pending: Vec<((String, String), Vec<AccumulatedEvent>)>) {
+        let mut inner = self.inner.lock().unwrap();
+        for (key, mut events) in pending {
+            events.extend(inner.buffers.remove(&key).unwrap_or_default());
+            inner.buffers.insert(key, events);
         }
-        Ok(())
     }
 }
 
@@ -171,6 +192,35 @@ impl WalSink for IcebergSink {
 
     async fn flush(&self) -> Result<()> {
         self.flush_all().await
+    }
+
+    fn durable_lsn(&self) -> Option<Lsn> {
+        let inner = self.inner.lock().unwrap();
+        if inner.buffers.values().all(|v| v.is_empty()) {
+            None
+        } else {
+            Some(inner.durable_lsn)
+        }
+    }
+
+    async fn flush_if_due(&self) -> Result<()> {
+        let due = {
+            let inner = self.inner.lock().unwrap();
+            !inner.buffers.values().all(|v| v.is_empty())
+                && inner.last_flush.elapsed() >= self.flush_interval
+        };
+        if due {
+            self.flush_all().await
+        } else {
+            Ok(())
+        }
+    }
+
+    fn flush_check_interval(&self) -> Option<Duration> {
+        Some(
+            self.flush_interval
+                .clamp(Duration::from_secs(1), Duration::from_secs(30)),
+        )
     }
 }
 

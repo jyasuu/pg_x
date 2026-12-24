@@ -53,18 +53,18 @@ same content organised by the crash question.
 | `stdout` | Printed again | Downstream on `event_id` | CI script (`fault_kill9.sh`) |
 | `shell` | Command runs again | Script checks `PGX_EVENT_ID` | Unit/mock |
 | `webhook` | POSTed again, same `Idempotency-Key` | Receiver honours the header | CI script (`fault_sink_outage.sh`, outage path) |
-| `rabbitmq` | Published again; broker does not dedupe. Slot acked only after publisher confirm of a routed (`mandatory`), persistent message; unroutable publish errors instead of dropping | `consume --idempotent` on `message_id` | Unit/mock + Env-gated replay/confirm |
+| `rabbitmq` | Published again; broker does not dedupe. Slot acked only after publisher confirm of a routed (`mandatory`), persistent message; unroutable publish errors instead of dropping | `consume --idempotent` on `message_id` | CI script (`fault_kill9_rabbitmq.sh`) + Unit/mock + Env-gated replay/confirm |
 | `kafka` | Appended again after restart (producer-session dedupe does not span restarts) | `consume --idempotent` on `pgx-event-id` header | Unit/mock + Env-gated send |
-| `nats` | Republished with same `Nats-Msg-Id` | JetStream duplicate window; `consume --idempotent` | Unit/mock + Env-gated replay |
-| `parquet` / `iceberg` | Appended again as another row | Merge on `_pgx_event_id` when reading (iceberg values not yet read back in a test) | Unit/mock |
+| `nats` | Republished with same `Nats-Msg-Id` | JetStream duplicate window; `consume --idempotent` | CI script (`fault_kill9_nats.sh`, also run locally vs real PG 16 + NATS 2.15.4) + Unit/mock + Env-gated replay |
+| `parquet` / `iceberg` | Unflushed batch redelivered (ack capped at last flush); flushed rows appended again | Merge on `_pgx_event_id` when reading (iceberg values not yet read back in a test; iceberg catalog is in-memory, metadata does not survive restart) | Unit/mock (`ack_never_passes_sink_durable_watermark`, `failed_flush_rebuffers_instead_of_dropping`) |
 | `postgres` | INSERT no-op by default; UPDATE/DELETE re-apply harmlessly | Built in (`ON CONFLICT DO NOTHING`) | Unit/mock + Env-gated |
 | Elasticsearch (listen/consume) | Redelivered; stable `_id` overwrites | Built in (ack only after ES confirms) | Unit/mock (mock ES) |
 
 ## Not covered yet
 
-- Per-sink `kill -9` ack-loss windows against real RabbitMQ / Kafka /
-  Elasticsearch (the stdout kill -9 script plus mechanism-level tests
-  are what exist).
+- Per-sink `kill -9` ack-loss windows against real Kafka /
+  Elasticsearch (stdout, RabbitMQ and NATS have kill -9 scripts; the
+  rest is mechanism-level tests).
 - Broker-sink outage (the outage script covers webhook; broker
   backpressure behaviour is documented in
   [backpressure.md](backpressure.md), not fault-tested live).

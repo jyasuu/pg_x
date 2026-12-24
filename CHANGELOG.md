@@ -29,6 +29,23 @@ Only the latest `main` is supported; see [SECURITY.md](SECURITY.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Breaking (CLI placement):** `-U/--url` (database URL) is no longer
+  a global flag; it must come before the subcommand, as in every
+  documented example. As a global it shared its clap id/long with the
+  webhook sinks' `--url`, so `replicate … webhook --url …` (and the
+  `listen` equivalent) overwrote the database connection string and
+  could never connect. Found by running the sink-outage fault script
+  against real PostgreSQL.
+- `replicate` delivery failure semantics now match the documented
+  DLQ contract: once the failed event is durably dead-lettered it
+  counts as handled and the stream advances (recover via
+  `dlq replay`, out of order with the live stream). Previously the
+  session ended unacked, so one poison event wedged the stream and
+  grew slot lag forever. With `--disable-dlq` or a failing DLQ write,
+  the event still stays unacked and is redelivered.
+
 ### Added
 
 - Delivery guarantees are documented per sink in the README, each row
@@ -70,6 +87,12 @@ Only the latest `main` is supported; see [SECURITY.md](SECURITY.md).
 
 ### Fixed
 
+- Event JSON now serializes row columns in deterministic (sorted)
+  order. Rows were a `HashMap`, so the same event could serialize with
+  different key order across runs — redelivered and snapshot events
+  were not byte-identical even though their `event_id` matched. This
+  was caught by the first real-PostgreSQL CI run of the env-gated
+  backfill test.
 - Malformed replication-protocol input can no longer panic or drive
   giant allocations: hostile wire counts (truncate relations, relation
   columns, DataRow fields) are rejected against the remaining buffer
@@ -86,6 +109,14 @@ Only the latest `main` is supported; see [SECURITY.md](SECURITY.md).
   unroutable publishes are now errors. **Behavior change:** a queue
   must be bound to the exchange/routing key or delivery fails loudly
   (retry/DLQ) instead of dropping events.
+- Parquet/Iceberg batch sinks no longer ack the slot for events still
+  only in their in-memory buffer (previously up to `--max-rows` /
+  `--flush-interval` of acked events could be lost on crash): the ack
+  is capped at the last flushed position, batches flush on a timer
+  while idle, a failed flush rebuffers instead of dropping the taken
+  buffers, fan-out sinks now flush on shutdown, and snapshot/backfill
+  completion (and each backfill cursor advance) flushes first.
+  **Behavior change:** slot lag includes up to one batch window.
 - The stdout sink writes and flushes each event before the slot is
   acked. Previously `println!` (block-buffered on pipes/files) could
   ack events still in the buffer, losing them on kill -9, and panicked

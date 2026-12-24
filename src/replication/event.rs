@@ -1,7 +1,7 @@
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Column value — three distinct states from pgoutput
@@ -103,7 +103,11 @@ impl Serialize for ColVal {
     }
 }
 
-pub type Row = HashMap<String, ColVal>;
+/// BTreeMap, not HashMap: event JSON must serialize deterministically
+/// (stable column order) so redelivered/snapshot events are byte-identical
+/// and downstream diffing/dedupe on the payload works. A HashMap made the
+/// same event serialize with different key order across runs.
+pub type Row = BTreeMap<String, ColVal>;
 
 /// Qualified `schema.table` name used for filtering, file names, and tables.
 pub fn qualified_name(schema: &str, table: &str) -> String {

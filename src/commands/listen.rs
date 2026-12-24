@@ -129,7 +129,8 @@ pub struct NatsArgs {
 #[derive(Args)]
 pub struct WebhookArgs {
     /// Webhook URL. Required unless provided via config or WEBHOOK_URL env.
-    #[arg(long, env = "WEBHOOK_URL")]
+    // Distinct id from the global -U/--url; see replicate WebhookArgs.
+    #[arg(long = "url", id = "webhook_url", env = "WEBHOOK_URL")]
     pub url: Option<String>,
     #[arg(long = "header", value_parser = parse_key_val)]
     pub headers: Vec<(String, String)>,

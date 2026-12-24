@@ -5,8 +5,8 @@ Counts as of 2026-12-24 (`cargo test --all-features -- --list`).
 
 ## Shape of the suite
 
-405 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
-integration directory. 402 run by default, 3 are `#[ignore]`d
+415 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
+integration directory. 412 run by default, 3 are `#[ignore]`d
 benchmarks/performance probes (see `docs/benchmarks.md`).
 
 | Area | Tests | What they cover |
@@ -107,11 +107,21 @@ manually.
   `integration` job) kills pgx with SIGKILL mid-delivery on the stdout
   sink, inserts while it is down and immediately before a second
   kill -9, restarts on the same persistent slot, and asserts no loss
-  plus a stable `event_id` on any redelivery. Per-sink kill -9
-  (RabbitMQ/ES/Kafka ack-loss windows) is still not covered; those ack
+  plus a stable `event_id` on any redelivery.
+  `scripts/fault_kill9_rabbitmq.sh` (same job) does the same against
+  the RabbitMQ sink, draining the queue via the management API and
+  asserting `message_id` == stable `event_id` and persistent
+  delivery on every copy. `scripts/fault_kill9_nats.sh` (same job,
+  after NATS starts) does the same against the NATS JetStream sink,
+  reading the stream back via direct-get and asserting
+  `Nats-Msg-Id` == stable `event_id` on every copy. Per-sink kill -9
+  for the remaining sinks (ES/Kafka ack-loss windows) is still not
+  covered; those ack
   semantics are tested at the mechanism level (confirmed push,
   ON CONFLICT, idempotent producer config). Results count only once
-  CI has run the script against real PostgreSQL.
+  CI has run the script against real PostgreSQL; the NATS script and
+  the env-gated NATS replay test additionally passed locally against
+  real PostgreSQL 16 + nats-server 2.15.4 on 2026-12-24.
 - **TLS**: rustls paths compile and unit-test; no live TLS handshake
   against PostgreSQL or a broker.
 - **Version matrix**: a `pg-matrix` CI job runs the env-gated

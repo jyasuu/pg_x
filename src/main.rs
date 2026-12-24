@@ -28,7 +28,11 @@ use utils::config::Config;
 struct Cli {
     /// PostgreSQL connection URL
     /// e.g. postgres://user:pass@localhost:5432/mydb
-    #[arg(short = 'U', long = "url", env = "DATABASE_URL", global = true)]
+    // Not global: a global --url collides with the webhook sinks'
+    // own --url (same clap id/long), which silently overwrote this
+    // connection string. -U belongs before the subcommand, as in
+    // every documented example.
+    #[arg(short = 'U', long = "url", env = "DATABASE_URL")]
     url: Option<String>,
 
     /// Named connection from ~/.pgx/config.toml
@@ -176,5 +180,46 @@ async fn main() -> Result<()> {
             commands::graphql::run(url, args, conn_name.as_deref(), cli.tls).await
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(all(test, feature = "webhook"))]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// Regression: the webhook sink's `--url` shared clap arg id "url"
+    /// with the global `-U/--url` database URL, so the webhook URL
+    /// overwrote the connection string and replicate/listen webhook
+    /// could never connect ("invalid connection string"). Found by
+    /// running scripts/fault_sink_outage.sh against real PostgreSQL.
+    #[test]
+    fn webhook_url_does_not_overwrite_database_url() {
+        let cli = Cli::try_parse_from([
+            "pgx",
+            "-U",
+            "postgres://u:p@dbhost:5432/mydb",
+            "replicate",
+            "--slot",
+            "s",
+            "--publication",
+            "p",
+            "webhook",
+            "--url",
+            "http://127.0.0.1:9999/hook",
+        ])
+        .expect("parse replicate webhook");
+        assert_eq!(
+            cli.url.as_deref(),
+            Some("postgres://u:p@dbhost:5432/mydb"),
+            "database URL must survive the webhook --url"
+        );
+        let Commands::Replicate(args) = cli.command else {
+            panic!("expected replicate command");
+        };
+        let replicate::ReplicateDownstreamCommand::Webhook(hook) = args.downstream else {
+            panic!("expected webhook downstream");
+        };
+        assert_eq!(hook.url.as_deref(), Some("http://127.0.0.1:9999/hook"));
     }
 }

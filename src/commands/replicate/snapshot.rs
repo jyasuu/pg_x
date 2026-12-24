@@ -797,7 +797,7 @@ pub(crate) async fn copy_snapshot(
         // filter later drops, so filtering does not shift later ids.
         let mut row_seq: u64 = 0;
         while let Some(row) = rows.try_next().await.context("Snapshot copy read failed")? {
-            let mut new = Row::with_capacity(columns.len());
+            let mut new = Row::new();
             for (i, col) in columns.iter().enumerate() {
                 let value: Option<String> = row.get(i);
                 new.insert(
@@ -875,6 +875,17 @@ pub(crate) async fn copy_snapshot(
                     applier.handle_begin();
                 }
                 in_chunk = 0;
+                // A buffering sink (parquet/iceberg) has only taken the
+                // chunk into memory at this point; flush before the
+                // cursor advances past it, or a crash would resume after
+                // rows that never reached a file.
+                if backfill_state.is_some() {
+                    delivery
+                        .sink
+                        .flush()
+                        .await
+                        .context("Sink flush failed (backfill chunk)")?;
+                }
                 // Cursor advances only past rows whose sink delivery
                 // succeeded and whose applier chunk committed.
                 if let (Some(path), Some(key)) = (backfill_state, &pending_key) {
@@ -906,6 +917,13 @@ pub(crate) async fn copy_snapshot(
                 .await
                 .context("PG applier commit failed (snapshot table)")?;
         }
+        if backfill_state.is_some() {
+            delivery
+                .sink
+                .flush()
+                .await
+                .context("Sink flush failed (backfill table)")?;
+        }
         if let Some(path) = backfill_state {
             if let Some(entry) = state.tables.get_mut(&state_key) {
                 if pending_key.is_some() {
@@ -922,6 +940,15 @@ pub(crate) async fn copy_snapshot(
         );
     }
 
+    // Snapshot/backfill completion is the point after which streaming
+    // (or a cursor resume) assumes these rows were delivered. Flush a
+    // buffering sink now; on failure the caller drops the fresh slot /
+    // keeps the cursor, and a retry re-sends under the same event_ids.
+    delivery
+        .sink
+        .flush()
+        .await
+        .context("Sink flush failed (snapshot complete)")?;
     drop(applier_guard);
     txn.commit()
         .await

@@ -8,8 +8,21 @@ PostgreSQL) and no Kafka / Kafka Connect cluster (compare Debezium).
 Measured 2026-12-23 on x86_64 Linux, release profile (`lto`, `strip`,
 `codegen-units = 1`). Reproduce with `scripts/measure-footprint.sh`.
 Startup is the median of 30 `--version` runs; peak RSS is the maximum
-resident set of those runs. Idle/loaded RSS of a running `replicate`
-process needs a live PostgreSQL and is not measured here yet.
+resident set of those runs.
+
+Running-process RSS (2026-12-24, PostgreSQL 16.16, default build,
+13,387,040-byte binary, `replicate ... stdout` to a file; reproduce
+with `scripts/footprint_rss_pg.sh`, two runs):
+
+- idle (streaming, no writes, 5 s): median 10.0–10.1 MiB, max same
+- loaded (50,000 rows inserted in 1,000-row batches, all delivered):
+  median 10.2–10.3 MiB, max 10.3 MiB
+
+That is the pgx process alone (VmRSS), not PostgreSQL. A broker sink
+(RabbitMQ/Kafka/ES) adds its client buffers and is not measured here;
+neither is a snapshot/backfill copy phase. Large single transactions
+are buffered whole (see `docs/backpressure.md`), so loaded RSS scales
+with transaction size, not with total rows streamed.
 
 | build | features | binary (MiB) | startup median (ms) | peak RSS (MiB) | direct deps | total deps |
 |---|---|---:|---:|---:|---:|---:|

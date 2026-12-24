@@ -118,14 +118,15 @@ pub(crate) struct ReplicateSession {
 }
 
 /// Deliver one event (streamed WAL change or snapshot row) to the sink
-/// with retry/backoff. On final failure a copy is dead-lettered,
+/// with retry/backoff. On final failure the event is dead-lettered,
 /// deduplicated by event_id+sink (falling back to LSN+sink for
-/// boundary/relation events, which carry no event_id), since the same
-/// event is redelivered after every reconnect / re-sent on a snapshot
-/// retry. `Err(())` tells the caller to stop without acknowledging the
-/// event: the WAL slot (streaming) or a fresh snapshot copy (initial
-/// sync) remains the source of truth for redelivery and ordering; the
-/// DLQ copy is for inspection/replay.
+/// boundary/relation events, which carry no event_id). Once the DLQ
+/// copy is durably written the event counts as handled (`Ok`), so one
+/// poison event cannot wedge the stream and grow slot lag forever;
+/// recovery is `dlq replay` under the same event_id (out of order with
+/// the live stream). `Err(())` — stop without acknowledging — is
+/// reserved for when there is no DLQ or the DLQ write itself fails:
+/// nothing is acked unpersisted.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn deliver_to_sink(
     sink: &Arc<dyn WalSink>,
@@ -191,11 +192,15 @@ pub(crate) async fn deliver_to_sink(
                     m.inc_dlq_written();
                 }
                 warn!(
-                lsn, dlq_path = %store.path().display(),
-                "Dead-lettered a copy of the undelivered event (it will be redelivered/re-sent; the DLQ copy is for inspection/replay)"
-                )
+                    lsn, dlq_path = %store.path().display(),
+                    "Dead-lettered the undelivered event; stream advances, recover with dlq replay"
+                );
+                return Ok(());
             }
-            Ok(false) => debug!(lsn, "DLQ already holds this event; not duplicating"),
+            Ok(false) => {
+                debug!(lsn, "DLQ already holds this event; not duplicating");
+                return Ok(());
+            }
             Err(e) => error!(lsn, dlq_error = %e, "DLQ write failed for event"),
         }
     }
@@ -261,6 +266,19 @@ impl ReplicateSession {
         .await
     }
 
+    /// Acknowledge progress up to `lsn`, capped at the sink's durable
+    /// watermark. A buffering sink (parquet/iceberg) returns Ok from
+    /// `send_wal` while the event is still only in memory; acking the
+    /// slot then would lose it on crash. The cap lifts when a flush
+    /// empties the buffers (`durable_lsn` returns None again).
+    fn ack(&self, source: &(impl EventSource + ?Sized), lsn: Lsn) {
+        let capped = match self.sink.durable_lsn() {
+            Some(durable) => lsn.min(durable),
+            None => lsn,
+        };
+        source.update_applied_lsn(capped);
+    }
+
     /// Run one session against a freshly connected source. Returns the existing
     /// `SessionExit` outcomes so the session-loop factory is unchanged. Owns
     /// the resume-LSN: on exit, progress is persisted before the outcome is
@@ -275,6 +293,13 @@ impl ReplicateSession {
             m.set_ready(true);
         }
         let start_lsn = *self.resume_lsn.lock().await;
+        // Furthest WAL position seen this session, so a timer flush can
+        // ack up to it once the sink's buffers are durable.
+        let mut last_seen_lsn = start_lsn;
+        let flush_tick = self
+            .sink
+            .flush_check_interval()
+            .unwrap_or(Duration::from_secs(3600));
 
         let mut clean_exit = false;
         let mut applier_guard = self.applier.lock().await;
@@ -297,6 +322,18 @@ impl ReplicateSession {
                     break;
                 }
 
+                _ = tokio::time::sleep(flush_tick) => {
+                    // Buffering sinks flush on their interval even when
+                    // the stream is idle; only then may the ack advance
+                    // past the buffered events. A failed flush keeps the
+                    // buffers (and the ack cap) and retries next tick.
+                    match self.sink.flush_if_due().await {
+                        Ok(()) => self.ack(source, last_seen_lsn),
+                        Err(e) => warn!(error = %e, sink = self.sink.name(), "Sink interval flush failed; ack held, will retry"),
+                    }
+                    continue;
+                }
+
                 result = source.recv() => match result {
                     Ok(None) => {
                         clean_exit = true;
@@ -312,7 +349,8 @@ impl ReplicateSession {
 
             match ev {
                 ReplicationEvent::KeepAlive { wal_end } => {
-                    source.update_applied_lsn(wal_end);
+                    last_seen_lsn = last_seen_lsn.max(wal_end);
+                    self.ack(source, wal_end);
                 }
 
                 ReplicationEvent::Begin {
@@ -392,7 +430,8 @@ impl ReplicateSession {
                             break;
                         }
                     }
-                    source.update_applied_lsn(end_lsn);
+                    last_seen_lsn = last_seen_lsn.max(end_lsn);
+                    self.ack(source, end_lsn);
                 }
 
                 ReplicationEvent::XLogData {
@@ -460,12 +499,14 @@ impl ReplicateSession {
                             // LSN-advance policy: with an applier active the rows
                             // are buffered until commit, so progress advances at
                             // commit boundaries; without one, it advances here.
+                            last_seen_lsn = last_seen_lsn.max(wal_end);
                             if !is_pg_active {
-                                source.update_applied_lsn(wal_end);
+                                self.ack(source, wal_end);
                             }
                         }
                         Ok(None) => {
-                            source.update_applied_lsn(wal_end);
+                            last_seen_lsn = last_seen_lsn.max(wal_end);
+                            self.ack(source, wal_end);
                         }
                         Err(e) => {
                             // Fail closed: continuing would let the next
@@ -680,6 +721,53 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex as StdMutex;
 
+    struct FailingSink;
+    #[async_trait::async_trait]
+    impl WalSink for FailingSink {
+        fn name(&self) -> &str {
+            "failing"
+        }
+        async fn send_wal(&self, _event_json: &str, _env: &HashMap<String, String>) -> Result<()> {
+            anyhow::bail!("sink down")
+        }
+    }
+
+    /// Regression (real-PG sink-outage script): a dead-lettered event
+    /// must count as handled so the stream advances past a poison
+    /// event; without a DLQ the failure must stay unacked.
+    #[tokio::test]
+    async fn dlq_write_advances_stream_no_dlq_stays_unacked() {
+        let sink: Arc<dyn WalSink> = Arc::new(FailingSink);
+        let retry = RetryPolicy {
+            max_retries: 0,
+            base_ms: 1,
+            max_ms: 1,
+        };
+        let env = HashMap::from([(PGX_EVENT_ID.to_string(), "0/1#0".to_string())]);
+        let event = r#"{"op":"insert","event_id":"0/1#0"}"#;
+
+        let dir = std::env::temp_dir().join(format!("pgx-dlq-advance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dlq = Some(Arc::new(DlqStore::new(dir.join("dlq.jsonl"))));
+        assert!(
+            deliver_to_sink(&sink, &dlq, &retry, &None, event, &env, "0/1", "row")
+                .await
+                .is_ok()
+        );
+        // Second delivery of the same event: already in DLQ, still Ok.
+        assert!(
+            deliver_to_sink(&sink, &dlq, &retry, &None, event, &env, "0/1", "row")
+                .await
+                .is_ok()
+        );
+        assert!(
+            deliver_to_sink(&sink, &None, &retry, &None, event, &env, "0/1", "row")
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ── pgoutput test encoders ──────────────────────────────────────────────
 
     fn u16(v: u16) -> Vec<u8> {
@@ -791,6 +879,8 @@ mod tests {
         /// Fail the Nth `send_wal` call (0-based); the event is not recorded.
         fail_on: Option<usize>,
         calls: std::sync::atomic::AtomicUsize,
+        /// Simulate a buffering sink's durable watermark cap.
+        durable_cap: Option<Lsn>,
     }
 
     #[async_trait]
@@ -808,6 +898,9 @@ mod tests {
         }
         async fn flush(&self) -> Result<()> {
             Ok(())
+        }
+        fn durable_lsn(&self) -> Option<Lsn> {
+            self.durable_cap
         }
     }
 
@@ -856,7 +949,7 @@ mod tests {
 
     impl Harness {
         fn new(config: ReplicateSessionConfig, row_filter: RowFilter, mode: ApplierMode) -> Self {
-            Self::with_sink_failure(config, row_filter, mode, None)
+            Self::with_sink_failure(config, row_filter, mode, None, None)
         }
 
         fn with_sink_failure(
@@ -864,6 +957,7 @@ mod tests {
             row_filter: RowFilter,
             mode: ApplierMode,
             sink_fail_on: Option<usize>,
+            durable_cap: Option<Lsn>,
         ) -> Self {
             let applier_log = Arc::new(StdMutex::new(ApplierLog::default()));
             let sink_log = Arc::new(StdMutex::new(Vec::new()));
@@ -885,6 +979,7 @@ mod tests {
                 sent: sink_log.clone(),
                 fail_on: sink_fail_on,
                 calls: std::sync::atomic::AtomicUsize::new(0),
+                durable_cap,
             });
 
             let session = ReplicateSession::new(
@@ -1021,6 +1116,33 @@ mod tests {
         assert!(matches!(exit, SessionExit::Shutdown));
         assert_eq!(h.applied().await, Lsn::from_u64(30));
         assert_eq!(h.sink_sent().len(), 2);
+    }
+
+    /// A buffering sink's durable watermark caps every ack — per-row,
+    /// commit, and keepalive alike — so the slot is never acked past
+    /// events that exist only in the sink's memory buffer.
+    #[tokio::test]
+    async fn ack_never_passes_sink_durable_watermark() {
+        let mut h = Harness::with_sink_failure(
+            ReplicateSessionConfig::default(),
+            RowFilter::new(),
+            ApplierMode::None,
+            None,
+            Some(Lsn::from_u64(15)),
+        );
+        let exit = h
+            .run(vec![
+                xlog(10, orders_relation()),
+                xlog(20, insert_msg(1, &["42", "active"])),
+                xlog(30, insert_msg(1, &["43", "active"])),
+                ReplicationEvent::KeepAlive {
+                    wal_end: Lsn::from_u64(100),
+                },
+            ])
+            .await;
+        assert!(matches!(exit, SessionExit::Shutdown));
+        assert_eq!(h.applied().await, Lsn::from_u64(15));
+        assert_eq!(h.sink_sent().len(), 2, "events still delivered to the sink");
     }
 
     /// With an applier active, per-row LSNs are not advanced; progress moves at
@@ -1223,6 +1345,7 @@ mod tests {
             RowFilter::new(),
             ApplierMode::None,
             Some(1),
+            None,
         );
         let exit = h
             .run(vec![
@@ -1250,6 +1373,7 @@ mod tests {
             RowFilter::new(),
             ApplierMode::None,
             Some(0),
+            None,
         );
         let exit = h
             .run(vec![
@@ -1275,6 +1399,7 @@ mod tests {
             RowFilter::new(),
             ApplierMode::None,
             Some(1),
+            None,
         );
         let exit = h
             .run(vec![

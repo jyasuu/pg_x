@@ -277,7 +277,7 @@ fn decode_tuple(buf: &mut Buf<'_>, columns: &[ColumnDef]) -> Result<Row> {
             columns.len()
         );
     }
-    let mut row = HashMap::with_capacity(ncols);
+    let mut row = Row::new();
 
     for col_def in columns {
         let col = col_def.name.clone();
