@@ -172,6 +172,15 @@ jobs:
         run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/fault_kill9.sh
         timeout-minutes: 3
 
+      # Fault injection (S1): kill -9 mid-delivery on the RabbitMQ sink,
+      # restart on the same persistent slot, drain the queue via the
+      # management API and assert no loss, message_id == stable
+      # event_id, persistent delivery. See
+      # scripts/fault_kill9_rabbitmq.sh.
+      - name: Fault injection kill -9 RabbitMQ sink recovery
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/fault_kill9_rabbitmq.sh
+        timeout-minutes: 3
+
       # Event semantics (M1): no-PK delete (empty old), DEFAULT vs FULL
       # replica identity, unchanged TOAST, TRUNCATE flags, ADD COLUMN
       # mid-stream. See scripts/semantics_pg.sh.
@@ -258,6 +267,15 @@ jobs:
           done
           cargo test -- replay_against_real_broker publish_confirm_against_real_broker 2>&1 | tee /tmp/env-gated-broker.log
           grep -E "test result: ok\. 4 passed" /tmp/env-gated-broker.log
+
+      # Fault injection (S1): kill -9 mid-delivery on the NATS
+      # JetStream sink, restart on the same persistent slot, read the
+      # stream back via direct-get and assert no loss and
+      # Nats-Msg-Id == stable event_id. Placed after NATS starts.
+      # See scripts/fault_kill9_nats.sh.
+      - name: Fault injection kill -9 NATS sink recovery
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres NATS_URL=nats://localhost:4222 bash scripts/fault_kill9_nats.sh
+        timeout-minutes: 3
 
       - name: Test consume command
         run: DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres" bash scripts/test_consume.sh
