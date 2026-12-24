@@ -146,11 +146,84 @@ jobs:
             'CREATE PUBLICATION pgx_pub FOR TABLE users;' \
             | docker exec -i ${{ job.services.postgres.id }} psql -U postgres -d postgres
 
+      # Env-gated real-PostgreSQL tests (docs/testing.md). These skip
+      # silently without the env vars, so set them against the service
+      # container and assert the exact pass count: a filter matching
+      # zero tests must fail this step, not pass vacuously.
+      - name: Env-gated real-PostgreSQL tests
+        env:
+          PGX_TEST_SOURCE_URL: postgres://postgres:postgres@localhost:5432/postgres
+          PGX_TEST_TARGET_URL: postgres://postgres:postgres@localhost:5432/postgres
+        run: |
+          set -o pipefail
+          cargo test -- env_gated against_real_postgres 2>&1 | tee /tmp/env-gated.log
+          grep -E "test result: ok\. 4 passed" /tmp/env-gated.log
+
       - name: Test listen command
         run: DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres" bash scripts/test_listen.sh
 
       - name: Test replicate command
         run: DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres" bash scripts/test_replicate.sh
+
+      # Fault injection (S1): kill -9 mid-delivery, restart on the same
+      # persistent slot, assert no loss and stable event_id on any
+      # redelivery. See scripts/fault_kill9.sh.
+      - name: Fault injection kill -9 restart recovery
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/fault_kill9.sh
+        timeout-minutes: 3
+
+      # Event semantics (M1): no-PK delete (empty old), DEFAULT vs FULL
+      # replica identity, unchanged TOAST, TRUNCATE flags, ADD COLUMN
+      # mid-stream. See scripts/semantics_pg.sh.
+      - name: Event semantics against real PostgreSQL
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/semantics_pg.sh
+        timeout-minutes: 3
+
+      # Fault injection (S1/M1): terminate the walsender backend twice
+      # mid-stream (wire-level equivalent of a PG restart / network
+      # drop); same pgx process must reconnect on the same slot and
+      # deliver rows inserted during the outage. See
+      # scripts/fault_pg_disconnect.sh.
+      - name: Fault injection PostgreSQL disconnect reconnect
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/fault_pg_disconnect.sh
+        timeout-minutes: 3
+
+      # Fault injection (S1/M1): webhook sink returns 500 for two
+      # rows (retried, then dead-lettered, stream not wedged), then
+      # recovers; live delivery resumes and dlq replay delivers the
+      # outage rows with stable Idempotency-Keys. See
+      # scripts/fault_sink_outage.sh.
+      - name: Fault injection sink outage and DLQ recovery
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/fault_sink_outage.sh
+        timeout-minutes: 3
+
+      # Large/long transactions (M1/S1): a concurrent commit is
+      # delivered while a long transaction is still open (and the open
+      # transaction's row is not leaked before commit), then 100k rows
+      # in one transaction arrive complete, in order, unique
+      # event_ids, inside one BEGIN/COMMIT pair. See
+      # scripts/large_txn_pg.sh.
+      - name: Large and long transactions against real PostgreSQL
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/large_txn_pg.sh
+        timeout-minutes: 3
+
+      # Snapshot+stream consistency (M1/S1): seed 50k rows, start
+      # --snapshot, and concurrently insert/update/delete in
+      # batches; ordered application of delivered events must
+      # reconstruct the exact final state with no (op,id)
+      # delivered twice at the snapshot/stream seam. See
+      # scripts/snapshot_stream_pg.sh.
+      - name: Snapshot and stream consistency against real PostgreSQL
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/snapshot_stream_pg.sh
+        timeout-minutes: 3
+
+      # Soak smoke (M4): 60s sustained writes at 200 rows/s sampling
+      # RSS/lag, asserting completeness, one session, drained lag.
+      # The multi-hour drift claim needs scripts/soak_pg.sh at its
+      # default duration against real PostgreSQL, not this step.
+      - name: Soak smoke against real PostgreSQL
+        run: PGX_SOAK_SECONDS=60 PGX_SOAK_RATE=200 DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/soak_pg.sh
+        timeout-minutes: 3
 
       - name: Setup GraphQL schema for consume test
         run: |
@@ -162,6 +235,29 @@ jobs:
 
       - name: Start NATS with JetStream
         run: docker run -d --name pgx-nats -p 4222:4222 nats:2-alpine -js
+
+      # Env-gated real-broker DLQ replay tests (docs/testing.md). Same
+      # guard as the PostgreSQL step: set the env vars against the
+      # service containers and assert the exact pass count so a filter
+      # matching zero tests fails instead of passing vacuously. The
+      # filters are replay_against_real_broker (3 tests: rabbitmq,
+      # elasticsearch, nats) plus publish_confirm_against_real_broker
+      # (RabbitMQ confirms: unroutable publish must fail); the Kafka
+      # send test is behind the kafka feature, which this job does
+      # not enable.
+      - name: Env-gated real-broker DLQ replay tests
+        env:
+          PGX_TEST_AMQP_URL: amqp://guest:guest@localhost:5672/%2F
+          PGX_TEST_ES_URL: http://localhost:9200
+          PGX_TEST_NATS_URL: nats://localhost:4222
+        run: |
+          set -o pipefail
+          for i in $(seq 1 30); do
+            (exec 3<>/dev/tcp/127.0.0.1/4222) 2>/dev/null && break
+            sleep 1
+          done
+          cargo test -- replay_against_real_broker publish_confirm_against_real_broker 2>&1 | tee /tmp/env-gated-broker.log
+          grep -E "test result: ok\. 4 passed" /tmp/env-gated-broker.log
 
       - name: Test consume command
         run: DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres" bash scripts/test_consume.sh
@@ -183,4 +279,72 @@ jobs:
 
       - name: Test listen → rabbitmq → consume → elasticsearch
         run: DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres" bash scripts/test_listen_consume_es.sh
+        timeout-minutes: 3
+
+  # PostgreSQL version matrix (docs/compatibility.md): the same
+  # env-gated real-PostgreSQL tests plus a streaming smoke test
+  # (scripts/pg_matrix_smoke.sh) against each supported major.
+  # Debezium 3.8 covers PostgreSQL 15-19; pgx claims nothing until
+  # this job is green, so each leg first asserts the server really
+  # is the major version the matrix asked for.
+  pg-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["15", "16", "17", "18", "19"]
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:${{ matrix.pg }}-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Configure PostgreSQL for replication
+        run: |
+          docker exec ${{ job.services.postgres.id }} psql -U postgres -d postgres \
+            -c "ALTER SYSTEM SET wal_level = logical;"
+          docker exec ${{ job.services.postgres.id }} psql -U postgres -d postgres \
+            -c "ALTER USER postgres REPLICATION;"
+          docker restart ${{ job.services.postgres.id }}
+          for i in $(seq 1 15); do
+            docker exec ${{ job.services.postgres.id }} pg_isready -U postgres -d postgres 2>/dev/null && break
+            sleep 2
+          done
+          docker exec ${{ job.services.postgres.id }} psql -U postgres -d postgres \
+            -c "SHOW wal_level;" | grep logical
+          version_num=$(docker exec ${{ job.services.postgres.id }} \
+            psql -U postgres -d postgres -tAc "SHOW server_version_num;")
+          major=$((version_num / 10000))
+          echo "server_version_num=$version_num major=$major expected=${{ matrix.pg }}"
+          test "$major" = "${{ matrix.pg }}"
+
+      - name: Env-gated real-PostgreSQL tests
+        env:
+          PGX_TEST_SOURCE_URL: postgres://postgres:postgres@localhost:5432/postgres
+          PGX_TEST_TARGET_URL: postgres://postgres:postgres@localhost:5432/postgres
+        run: |
+          set -o pipefail
+          cargo test -- env_gated against_real_postgres 2>&1 | tee /tmp/env-gated.log
+          grep -E "test result: ok\. 4 passed" /tmp/env-gated.log
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Streaming smoke test
+        run: DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres" bash scripts/pg_matrix_smoke.sh
         timeout-minutes: 3

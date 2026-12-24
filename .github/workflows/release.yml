@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]*"
+  # Dry run: builds every target and generates checksums without
+  # publishing. Use this before the first real tag (and after changing
+  # this workflow) -- see docs/releasing.md.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,9 +18,24 @@ permissions:
   contents: write   # needed to create the GitHub Release and upload assets
 
 jobs:
+  # ── Consistency gate: tag == Cargo.toml version, changelog present ─────
+  check:
+    name: Release checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag/version/changelog consistency
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            scripts/release_check.sh "${{ github.ref_name }}"
+          else
+            scripts/release_check.sh
+          fi
+
   # ── Build matrix ──────────────────────────────────────────────────────────
   build:
     name: Build (${{ matrix.target }})
+    needs: check
     runs-on: ${{ matrix.os }}
 
     strategy:
@@ -28,30 +47,35 @@ jobs:
             target: x86_64-unknown-linux-musl
             asset_name: pgx-linux-x86_64
             cross: true
+            smoke: true  # musl x86_64 binary runs on the ubuntu runner
 
           # Linux aarch64 — cross-compiled via cross
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             asset_name: pgx-linux-aarch64
             cross: true
+            smoke: false  # cannot execute aarch64 on an x86_64 runner
 
           # macOS x86_64
           - os: macos-latest
             target: x86_64-apple-darwin
             asset_name: pgx-macos-x86_64
             cross: false
+            smoke: true
 
           # macOS arm64 (Apple Silicon)
           - os: macos-latest
             target: aarch64-apple-darwin
             asset_name: pgx-macos-aarch64
             cross: false
+            smoke: true
 
           # Windows x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset_name: pgx-windows-x86_64
             cross: false
+            smoke: true
 
     steps:
       - uses: actions/checkout@v4
@@ -88,6 +112,17 @@ jobs:
           Copy-Item "target\${{ matrix.target }}\release\${{ env.BINARY_NAME }}.exe" `
                     "${{ matrix.asset_name }}.exe"
 
+      # A binary that does not even start must not ship. Cross legs that
+      # cannot execute on their runner are marked smoke: false above.
+      - name: Smoke test binary (Unix)
+        if: matrix.smoke && runner.os != 'Windows'
+        run: ./${{ matrix.asset_name }} --version
+
+      - name: Smoke test binary (Windows)
+        if: matrix.smoke && runner.os == 'Windows'
+        shell: pwsh
+        run: .\${{ matrix.asset_name }}.exe --version
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -100,6 +135,9 @@ jobs:
   # ── Publish GitHub Release ────────────────────────────────────────────────
   release:
     name: Publish Release
+    # Dry runs (workflow_dispatch) stop after build + checksums in the
+    # build artifacts; only a tag push publishes.
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
 
@@ -113,11 +151,14 @@ jobs:
 
       - name: Generate SHA-256 checksums
         run: |
-          cd artifacts
-          # Flatten: each artifact was uploaded into its own subdirectory
-          find . -type f \( -name 'pgx-*' \) | sort | while read f; do
-            sha256sum "$f" | sed 's|  \./[^/]*/|  |' >> ../checksums.txt
-          done
+          # Flatten: each artifact was downloaded into its own subdirectory.
+          # Checksums must name the bare asset so `sha256sum -c` works in
+          # the directory a user downloaded the assets into.
+          mkdir dist
+          find artifacts -type f -name 'pgx-*' -exec cp {} dist/ \;
+          cd dist
+          sha256sum pgx-* | sort -k2 > ../checksums.txt
+          sha256sum -c ../checksums.txt
           cat ../checksums.txt
 
       - name: Create GitHub Release
@@ -127,5 +168,5 @@ jobs:
           # Auto-generate release notes from PRs / commits since last tag.
           generate_release_notes: true
           files: |
-            artifacts/**/*
+            dist/*
             checksums.txt
