@@ -8,17 +8,30 @@ use tracing::warn;
 /// Threshold-based: flushes when `max_items` is reached.
 pub struct BulkBuffer {
     inner: Mutex<Inner>,
+    /// Serializes flushes so concurrent confirmed pushes coalesce: items
+    /// enqueued while a `_bulk` POST is in flight form the next batch
+    /// instead of racing parallel POSTs.
+    flush_lock: Mutex<()>,
     client: reqwest::Client,
     es_url: String,
     max_items: usize,
 }
 
 struct Inner {
-    /// One entry per bulk item: an `index` item is `[action, document]`,
-    /// a `delete` item is `[action]` only. Keeping items grouped (rather
-    /// than a flat line list) is what lets a failed flush requeue exactly
-    /// the failed items when deletes and indexes are mixed.
-    items: Vec<Vec<String>>,
+    items: Vec<BulkItem>,
+}
+
+/// One bulk item: an `index` item is `[action, document]`, a `delete`
+/// item is `[action]` only. Keeping items grouped (rather than a flat
+/// line list) is what lets a failed flush settle exactly the failed
+/// items when deletes and indexes are mixed.
+struct BulkItem {
+    lines: Vec<String>,
+    /// `Some` for ack-safe (confirmed) pushes: resolved only when
+    /// Elasticsearch has answered for this item, so the caller must not
+    /// ack its source message before then. `None` for buffered pushes
+    /// (bulk export), whose caller flushes explicitly and owns retries.
+    waiter: Option<tokio::sync::oneshot::Sender<std::result::Result<(), String>>>,
 }
 
 impl BulkBuffer {
@@ -27,30 +40,86 @@ impl BulkBuffer {
             inner: Mutex::new(Inner {
                 items: Vec::with_capacity(max_items),
             }),
+            flush_lock: Mutex::new(()),
             client,
             es_url,
             max_items,
         })
     }
 
+    /// Buffered push: returns once the document is in the in-memory
+    /// buffer, NOT once Elasticsearch has it. Only for callers that
+    /// flush explicitly and can rerun on failure (bulk export); a
+    /// caller that acks a source message on `Ok` would lose buffered
+    /// documents on crash. Ack-driven callers use `push_confirmed`.
     pub async fn push(self: &Arc<Self>, index: &str, id: Option<&str>, doc: &Value) -> Result<()> {
         let action = bulk_action_line("index", index, id);
         let doc_str = serde_json::to_string(doc)?;
         self.enqueue(vec![action, doc_str]).await
     }
 
+    /// Ack-safe push: returns `Ok` only after Elasticsearch confirms
+    /// this document in a `_bulk` response, and `Err` when it does not
+    /// (transport failure, HTTP error, or per-item rejection), leaving
+    /// redelivery to the caller instead of requeueing in memory. This
+    /// closes the ack-before-flush loss window: previously `push`
+    /// returned on buffer insertion and the source was acked up to one
+    /// flush interval before the document reached Elasticsearch.
+    /// Concurrent confirmed pushes still batch: items enqueued while a
+    /// flush is in flight go out together in the next one.
+    pub async fn push_confirmed(
+        self: &Arc<Self>,
+        index: &str,
+        id: Option<&str>,
+        doc: &Value,
+    ) -> Result<()> {
+        let action = bulk_action_line("index", index, id);
+        let doc_str = serde_json::to_string(doc)?;
+        self.enqueue_confirmed(vec![action, doc_str]).await
+    }
+
     /// Buffer a delete of document `id` from `index`. Deleting a document
     /// that does not exist is not an error (see `failed_items`), so
     /// redelivered deletes are harmless.
-    pub async fn push_delete(self: &Arc<Self>, index: &str, id: &str) -> Result<()> {
+    /// Ack-safe delete; see `push_confirmed`.
+    pub async fn push_delete_confirmed(self: &Arc<Self>, index: &str, id: &str) -> Result<()> {
         let action = bulk_action_line("delete", index, Some(id));
-        self.enqueue(vec![action]).await
+        self.enqueue_confirmed(vec![action]).await
+    }
+
+    async fn enqueue_confirmed(self: &Arc<Self>, lines: Vec<String>) -> Result<()> {
+        let rx = self.queue_confirmed(lines).await;
+        // Drive the flush ourselves; if a concurrent flush already took
+        // the item, this flushes the next batch or nothing, and the
+        // waiter still carries this item's own outcome.
+        let _ = self.flush().await;
+        match rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => anyhow::bail!(e),
+            Err(_) => anyhow::bail!("ES bulk flush dropped the item without a result"),
+        }
+    }
+
+    async fn queue_confirmed(
+        &self,
+        lines: Vec<String>,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<(), String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut inner = self.inner.lock().await;
+        inner.items.push(BulkItem {
+            lines,
+            waiter: Some(tx),
+        });
+        rx
     }
 
     async fn enqueue(self: &Arc<Self>, item: Vec<String>) -> Result<()> {
         let full = {
             let mut inner = self.inner.lock().await;
-            inner.items.push(item);
+            inner.items.push(BulkItem {
+                lines: item,
+                waiter: None,
+            });
             inner.items.len() >= self.max_items
         };
         if full {
@@ -64,6 +133,7 @@ impl BulkBuffer {
     }
 
     async fn flush_inner(&self) -> Result<()> {
+        let _flush_guard = self.flush_lock.lock().await;
         let items = {
             let mut inner = self.inner.lock().await;
             if inner.items.is_empty() {
@@ -74,7 +144,7 @@ impl BulkBuffer {
         let item_count = items.len();
         let body = items
             .iter()
-            .flatten()
+            .flat_map(|item| item.lines.iter())
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join("\n")
@@ -92,13 +162,14 @@ impl BulkBuffer {
         let response = match result {
             Ok(r) => r,
             Err(e) => {
-                // Previously the batch was cleared before the POST, so a
-                // transport failure silently lost every buffered document
-                // (callers had already been told delivery succeeded).
-                // Requeue at the front so the next flush retries it.
-                self.requeue(items).await;
+                // Buffered items requeue at the front so the next flush
+                // retries them; confirmed items report the failure to
+                // their waiter so the caller nacks/redelivers instead of
+                // the document living only in this process's memory.
+                let msg = format!("ES _bulk POST failed to {url}: {e}");
+                self.settle_failed(items, &msg).await;
                 return Err(e).with_context(|| {
-                    format!("ES _bulk POST failed to {url}; {item_count} item(s) requeued")
+                    format!("ES _bulk POST failed to {url}; {item_count} item(s) not confirmed")
                 });
             }
         };
@@ -106,8 +177,9 @@ impl BulkBuffer {
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
-            self.requeue(items).await;
-            anyhow::bail!("ES _bulk failed (HTTP {status}): {text}; {item_count} item(s) requeued");
+            let msg = format!("ES _bulk failed (HTTP {status}): {text}");
+            self.settle_failed(items, &msg).await;
+            anyhow::bail!("{msg}; {item_count} item(s) not confirmed");
         }
 
         // A 200 _bulk response can still carry per-item failures
@@ -117,47 +189,74 @@ impl BulkBuffer {
         // them (a delete of a missing document is success, not failure).
         let text = response.text().await.unwrap_or_default();
         let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+            settle_ok(items);
             return Ok(()); // unparseable body: HTTP status already checked
         };
         if parsed.get("errors").and_then(Value::as_bool) != Some(true) {
+            settle_ok(items);
             return Ok(());
         }
         let Some(failed) = failed_items(&parsed) else {
             // errors:true but no item list to identify the failures:
-            // requeue everything rather than guess which items landed.
-            self.requeue(items).await;
-            anyhow::bail!(
-                "ES _bulk reported errors without an item list; {item_count} item(s) requeued"
-            );
+            // settle everything as failed rather than guess which
+            // items landed (redelivery/upsert makes retry safe).
+            let msg = "ES _bulk reported errors without an item list";
+            self.settle_failed(items, msg).await;
+            anyhow::bail!("{msg}; {item_count} item(s) not confirmed");
         };
         if failed.is_empty() {
             // Every item succeeded (delete-of-missing-doc 404s included).
+            settle_ok(items);
             return Ok(());
         }
         let reasons: Vec<String> = failed.iter().map(|(_, reason)| reason.clone()).collect();
-        let failed_indices: std::collections::HashSet<usize> =
-            failed.iter().map(|(idx, _)| *idx).collect();
-        let (failed_items, _succeeded): (Vec<_>, Vec<_>) = items
-            .into_iter()
-            .enumerate()
-            .partition(|(idx, _)| failed_indices.contains(idx));
+        let reason_by_idx: std::collections::HashMap<usize, String> = failed.into_iter().collect();
+        let mut failed_items = Vec::new();
+        for (idx, item) in items.into_iter().enumerate() {
+            match reason_by_idx.get(&idx) {
+                Some(reason) => failed_items.push((item, reason.clone())),
+                None => settle_ok(vec![item]),
+            }
+        }
         let n = failed_items.len();
-        self.requeue(failed_items.into_iter().map(|(_, item)| item).collect())
-            .await;
+        for (item, reason) in failed_items {
+            self.settle_failed(vec![item], &format!("ES _bulk item failed: {reason}"))
+                .await;
+        }
         anyhow::bail!(
-            "ES _bulk item failures ({n} of {item_count} requeued): {}",
+            "ES _bulk item failures ({n} of {item_count} not confirmed): {}",
             reasons.join("; ")
         )
     }
 
-    /// Put items back at the front of the buffer for the next flush.
-    /// Note: a long ES outage grows the buffer (producers were already told
-    /// their documents were accepted); that trade-off is preferable to
-    /// silently losing them, and the periodic flusher keeps retrying.
-    async fn requeue(&self, mut items: Vec<Vec<String>>) {
-        let mut inner = self.inner.lock().await;
-        items.append(&mut inner.items);
-        inner.items = items;
+    /// Settle failed items: confirmed waiters get the error (their
+    /// caller redelivers), buffered items requeue at the front for the
+    /// next flush. Note: a long ES outage grows the buffered backlog;
+    /// confirmed pushes instead backpressure their caller, which is
+    /// the point of the ack-safe path.
+    async fn settle_failed(&self, items: Vec<BulkItem>, msg: &str) {
+        let mut requeue = Vec::new();
+        for item in items {
+            match item.waiter {
+                Some(tx) => {
+                    let _ = tx.send(Err(msg.to_string()));
+                }
+                None => requeue.push(item),
+            }
+        }
+        if !requeue.is_empty() {
+            let mut inner = self.inner.lock().await;
+            requeue.append(&mut inner.items);
+            inner.items = requeue;
+        }
+    }
+}
+
+fn settle_ok(items: Vec<BulkItem>) {
+    for item in items {
+        if let Some(tx) = item.waiter {
+            let _ = tx.send(Ok(()));
+        }
     }
 }
 
@@ -303,13 +402,129 @@ mod tests {
             .push("idx", Some("1"), &json!({"a": 1}))
             .await
             .unwrap();
-        buffer.push_delete("idx", "2").await.unwrap();
+        buffer
+            .enqueue(vec![bulk_action_line("delete", "idx", Some("2"))])
+            .await
+            .unwrap();
         assert!(buffer.flush().await.is_err());
         // Both items are back in the buffer, not lost: the index item
         // keeps its document line, the delete item is action-only.
         let inner = buffer.inner.lock().await;
         assert_eq!(inner.items.len(), 2);
-        assert_eq!(inner.items[0].len(), 2);
-        assert_eq!(inner.items[1].len(), 1);
+        assert_eq!(inner.items[0].lines.len(), 2);
+        assert_eq!(inner.items[1].lines.len(), 1);
+    }
+
+    /// Minimal mock Elasticsearch: accepts one `_bulk` POST, optionally
+    /// delays, replies with `body`. Returns the base URL.
+    async fn mock_es(body: &'static str, delay_ms: u64) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read headers, then the Content-Length body.
+            let mut need = None;
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if need.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        need = Some(pos + 4 + len);
+                    }
+                }
+                if need.is_some_and(|need| buf.len() >= need) {
+                    break;
+                }
+            }
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn confirmed_push_waits_for_es_answer() {
+        // Regression: ack-before-flush loss window. The confirmed push
+        // must not resolve while Elasticsearch has not answered yet.
+        let url = mock_es(
+            r#"{"errors":false,"items":[{"index":{"status":201}}]}"#,
+            400,
+        )
+        .await;
+        let buffer = BulkBuffer::new(reqwest::Client::new(), url, 500);
+        let doc = json!({"a": 1});
+        let push = buffer.push_confirmed("idx", Some("1"), &doc);
+        tokio::pin!(push);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut push)
+                .await
+                .is_err(),
+            "confirmed push resolved before ES answered"
+        );
+        push.await.unwrap();
+        assert!(buffer.inner.lock().await.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_push_failure_is_reported_not_requeued() {
+        // Nothing listens: the caller must learn of the failure (and
+        // nack/redeliver); the item must not sit in memory as if the
+        // ack had been safe.
+        let buffer = BulkBuffer::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1:1".to_string(),
+            500,
+        );
+        assert!(buffer
+            .push_confirmed("idx", Some("1"), &json!({"a": 1}))
+            .await
+            .is_err());
+        assert!(buffer.inner.lock().await.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_per_item_failure_settles_only_failed_waiter() {
+        let url = mock_es(
+            r#"{"errors":true,"items":[{"index":{"status":201}},{"index":{"status":400,"error":{"reason":"bad field"}}}]}"#,
+            0,
+        )
+        .await;
+        let buffer = BulkBuffer::new(reqwest::Client::new(), url, 500);
+        let rx_ok = buffer
+            .queue_confirmed(vec![
+                bulk_action_line("index", "idx", Some("1")),
+                "{}".into(),
+            ])
+            .await;
+        let rx_bad = buffer
+            .queue_confirmed(vec![
+                bulk_action_line("index", "idx", Some("2")),
+                "{}".into(),
+            ])
+            .await;
+        assert!(buffer.flush().await.is_err());
+        assert!(rx_ok.await.unwrap().is_ok());
+        let err = rx_bad.await.unwrap().unwrap_err();
+        assert!(err.contains("bad field"), "{err}");
+        assert!(buffer.inner.lock().await.items.is_empty());
     }
 }

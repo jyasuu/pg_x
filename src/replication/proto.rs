@@ -321,4 +321,35 @@ mod tests {
             .unwrap()
             .is_none());
     }
+
+    #[test]
+    fn malformed_copy_data_and_boundary_never_panic() {
+        // Every truncation of valid XLogData / KeepAlive / Begin / Commit.
+        let mut xlog = vec![b'w'];
+        xlog.extend(0u64.to_be_bytes());
+        xlog.extend(1u64.to_be_bytes());
+        xlog.extend(100i64.to_be_bytes());
+        xlog.extend(b"Ipayload");
+        let mut keep = vec![b'k'];
+        keep.extend(1u64.to_be_bytes());
+        keep.extend(100i64.to_be_bytes());
+        keep.push(1);
+        let mut begin = vec![b'B'];
+        begin.extend(0u64.to_be_bytes());
+        begin.extend(1i64.to_be_bytes());
+        begin.extend(42i32.to_be_bytes());
+        let mut commit = vec![b'C', 0];
+        commit.extend(1u64.to_be_bytes());
+        commit.extend(2u64.to_be_bytes());
+        commit.extend(3i64.to_be_bytes());
+        for msg in [&xlog, &keep, &begin, &commit] {
+            for cut in 0..msg.len() {
+                let _ = parse_copy_data(Bytes::copy_from_slice(&msg[..cut]));
+                let _ = parse_pgoutput_boundary(&Bytes::copy_from_slice(&msg[..cut]));
+            }
+        }
+        // Truncated boundary messages must error, not read as None.
+        assert!(parse_pgoutput_boundary(&Bytes::copy_from_slice(&begin[..5])).is_err());
+        assert!(parse_pgoutput_boundary(&Bytes::copy_from_slice(&commit[..5])).is_err());
+    }
 }

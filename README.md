@@ -1,9 +1,31 @@
-# pgx — PostgreSQL Power CLI
+# pgx — PostgreSQL change streaming in one lightweight binary
 
-A feature-rich PostgreSQL CLI tool — beyond psql.
+`pgx replicate` streams PostgreSQL row changes (INSERT / UPDATE / DELETE /
+TRUNCATE) from the WAL to RabbitMQ, a webhook, Elasticsearch, Kafka, NATS,
+another PostgreSQL, or stdout/shell — as a single Rust binary, with no
+Kafka Connect cluster, no separate state database, and no application
+changes. Progress lives in the PostgreSQL replication slot; failed
+deliveries land in a local JSONL dead-letter file you can inspect and
+replay. The same binary also carries `listen` (NOTIFY forwarding),
+`consume` (broker → GraphQL → sink), `query` / `export` / `info`, a
+GraphQL runner, and an MCP server for AI assistants.
+
+Delivery is **at-least-once, not exactly-once**: every event carries a
+stable `event_id` idempotency key, and the
+[delivery-semantics table](#delivery-semantics-at-least-once--event_id)
+states per sink what a redelivery does and which test proves it.
+Effectively-once requires an idempotent sink or consumer-side dedupe —
+that condition is stated up front rather than buried.
+
+Measured footprint per build (binary size, startup, memory, dependency
+count) is in [docs/footprint.md](docs/footprint.md); reproducible pipeline
+benchmarks with their scope limits are in
+[docs/benchmarks.md](docs/benchmarks.md).
 
 > Not affiliated with [jackc/pgx](https://github.com/jackc/pgx), the Go
-> PostgreSQL driver of the same name. This `pgx` (repo `pg_x`) is a Rust CLI.
+> PostgreSQL driver of the same name. This `pgx` (repo `pg_x`) is a Rust
+> CLI; the name collision is known and a rename has not been decided —
+> see [Known limitations](#known-limitations).
 
 ## Features
 
@@ -18,25 +40,92 @@ A feature-rich PostgreSQL CLI tool — beyond psql.
 | `mcp`       | MCP server — expose pgx as tools for AI assistants (Claude, etc.) |
 | `dlq`       | Inspect, replay, or purge dead-lettered sink deliveries           |
 
+## Known limitations
+
+Stated plainly, so adoption decisions rest on evidence rather than
+discovery (details in [SECURITY.md](SECURITY.md),
+[docs/compatibility.md](docs/compatibility.md), and
+[docs/testing.md](docs/testing.md)):
+
+- **Pre-1.0**: version `0.1.0`, no tagged releases yet, only the latest
+  `main` is supported; the 0.x versioning policy is in
+  [CHANGELOG.md](CHANGELOG.md).
+- **At-least-once only**: there is no exactly-once mode; see the
+  per-sink redelivery table below.
+- **PostgreSQL version matrix not yet verified**: the wire protocol is
+  implemented in-tree and a 15–19 CI matrix job exists, but it has no
+  green run on record yet, and live managed-PostgreSQL
+  runs (RDS / Cloud SQL / Neon) have not been executed — the managed
+  setup steps in [docs/managed-postgres.md](docs/managed-postgres.md) come
+  from provider documentation, not a live instance.
+- **DDL is reported, not replicated**: schema changes surface as events
+  with a `schema_version`; applying DDL to a target remains your job.
+  There is no incremental snapshot; partial backfill with a resumable
+  cursor covers re-sending subsets instead.
+- **DLQ replay** has direct sinks for webhook, stdout, shell, RabbitMQ,
+  Kafka, NATS, Elasticsearch, and PostgreSQL; Parquet/Iceberg replay goes
+  through shell/stdout (batch file writes do not fit per-record replay).
+- **TLS coverage is partial**: the Postgres sink applier, snapshot copy,
+  and `dlq replay postgres` paths connect without TLS today; the metrics
+  endpoint (`--metrics-addr`) has no authentication. Bind both to trusted
+  networks only.
+- **Sequential ack ceiling**: delivery confirms before acknowledging, so a
+  slow synchronous sink bounds throughput (a 20 ms-RTT webhook is ~50
+  events/sec on one stream); use a broker sink for high volume.
+- **No scripting or conditional routing**: filtering/transforms are
+  declarative (`--where`, `--drop-cols`, `--rename`, `--mask-cols`);
+  shell/webhook are the extension points.
+- **Name collision**: `pgx` is also the well-known Go PostgreSQL driver
+  ([jackc/pgx](https://github.com/jackc/pgx)). This project is unrelated;
+  whether to rename is an open decision, not yet taken.
+
 ---
 
 ## Installation
 
 ```bash
-# Default build (Excel + RabbitMQ + Webhook enabled)
+# Default build (RabbitMQ + webhook + Elasticsearch + NATS + kv + embed;
+# Parquet/Excel are opt-in, see below)
 cargo build --release
 
 # With Kafka support (requires librdkafka system library)
 cargo build --release --features kafka
 
-# Minimal build (shell downstream only, no Excel)
+# Minimal build (shell/stdout downstream only)
 cargo build --release --no-default-features
 
-# Without Excel export
+# RabbitMQ + webhook only
 cargo build --release --no-default-features --features rabbitmq,webhook
 ```
 
-The binary is placed at `target/release/pgx`.
+The binary is placed at `target/release/pgx`. No tagged releases exist
+yet; when they do, prebuilt binaries per platform will be attached to
+GitHub Releases with SHA-256 checksums — the process (and its current
+gaps) is in [docs/releasing.md](docs/releasing.md).
+
+Parquet and Excel export are opt-in (they roughly double the binary):
+`cargo build --release --features parquet,excel`.
+For the lightweight CDC deployment (RabbitMQ / webhook / Elasticsearch /
+NATS, no parquet/excel), build the `core` feature set:
+`cargo build --release --no-default-features --features rabbitmq,webhook,elasticsearch,nats`.
+Measured binary size, startup time, memory, and dependency counts per
+build are in [docs/footprint.md](docs/footprint.md).
+What stays stable across versions (event JSON, DLQ file, config/CLI)
+and what is not yet verified (PostgreSQL version matrix) is in
+[docs/compatibility.md](docs/compatibility.md).
+Preparing a managed PostgreSQL source (RDS / Cloud SQL / Neon —
+parameter switches, replication role, slot/WAL limits; not yet
+verified against a live managed instance) is in
+[docs/managed-postgres.md](docs/managed-postgres.md).
+Reproducible pipeline benchmarks (methodology and scope limits included)
+are in [docs/benchmarks.md](docs/benchmarks.md) — run `scripts/bench.sh`.
+Security policy (reporting, dependency auditing, operator
+responsibilities and known limitations) is in
+[SECURITY.md](SECURITY.md); changes and the pre-1.0 versioning policy
+are in [CHANGELOG.md](CHANGELOG.md).
+What the test suite does and does not prove (including the env-gated
+real-service tests that skip silently when unset) is inventoried in
+[docs/testing.md](docs/testing.md).
 
 ---
 
@@ -120,21 +209,112 @@ What each sink does with the key, and the resulting guarantee:
 
 | Sink | Key propagation | Redelivery effect |
 | ---- | --------------- | ----------------- |
-| `stdout` | `event_id` in the JSON | Printed again; dedupe downstream |
+| `stdout` | `event_id` in the JSON | Each event is written and flushed before the slot is acked (no buffered-ack loss on kill -9); printed again after a crash in the ack window; dedupe downstream |
 | `shell` | `PGX_EVENT_ID` env var (+ JSON) | Command runs again; make it idempotent on `PGX_EVENT_ID` |
 | `webhook` | `Idempotency-Key: <event_id>` header (+ JSON) | POSTed again; effectively-once only if the receiver honors the header |
-| `rabbitmq` | AMQP `message_id` = `event_id`, `pgx-event-id` header | Published again (broker does not dedupe); `consume --idempotent` dedupes on `message_id` |
-| `kafka` | `pgx-event-id` header (record key stays the table name) | Appended again — producer idempotence is not enabled; `consume --idempotent` dedupes on the header |
+| `rabbitmq` | AMQP `message_id` = `event_id`, `pgx-event-id` header | Publisher confirms + `mandatory` + persistent (`delivery_mode = 2`): the slot is acked only after the broker confirms a routed message, and an unroutable publish (no queue bound) is an error, not a silent drop. Published again after a crash in the ack window (broker does not dedupe); `consume --idempotent` dedupes on `message_id` |
+| `kafka` | `pgx-event-id` header (record key stays the table name) | Producer idempotence is enabled (`enable.idempotence`, `acks=all`), so the producer's own retries after a lost ack are deduped by the broker; a redelivery after process restart is a new send and appends again — `consume --idempotent` dedupes on the header |
 | `nats` | `Nats-Msg-Id` = `event_id`, `pgx-event-id` header | JetStream drops duplicates inside the stream's duplicate window; `consume --idempotent` also dedupes |
 | `parquet` / `iceberg` | `_pgx_event_id` column | Appended again as another row; dedupe/merge on `_pgx_event_id` when reading |
-| `postgres` | — (applies SQL to the target) | UPDATE/DELETE re-apply harmlessly; INSERT is a plain `INSERT`, so redelivery after the target committed fails on the primary key instead of being skipped |
+| `postgres` | — (applies SQL to the target) | UPDATE/DELETE re-apply harmlessly; INSERT carries `ON CONFLICT DO NOTHING` (default `--on-conflict do-nothing`), so redelivery after the target committed is a no-op instead of failing on the primary key. `--on-conflict error` restores plain INSERTs that fail the target transaction on any unique conflict |
 
 The `listen` and `consume` Elasticsearch/KV sinks are covered under
-[Idempotent mode](#idempotent-mode) below; note in particular that
-Elasticsearch documents are buffered in memory (bulk flush every 500 docs
-or 5 s) and the message is acked once buffered, so a crash before flush
-can still lose a document — that path is at-most-once within the buffer
-window despite the idempotent `_id`.
+[Idempotent mode](#idempotent-mode) below. Elasticsearch delivery is
+ack-safe: a message is acked only after Elasticsearch confirms the bulk
+write containing it (concurrent messages still coalesce into one bulk
+request), and a failed bulk write nacks for redelivery instead of being
+requeued in memory — so a crash cannot lose an acked document, and the
+idempotent `_id` absorbs the redelivery.
+
+Evidence for the table above (test names, `cargo test --all-features`):
+
+- `event_id` stability/uniqueness: `derive_event_id_is_stable_and_unique`,
+  `event_ids_are_stable_across_redelivery_and_unique_per_change`,
+  `single_change_txn_redelivery_keeps_event_id`; snapshot ids:
+  `derive_snapshot_event_id_dedupes_resend_but_not_changed_row`.
+- `stdout`: `event_id_serializes_and_old_json_still_parses` (the key is in
+  the printed JSON), `stdout_sink_flushes_before_ack`,
+  `stdout_sink_broken_pipe_is_error_not_panic`. `shell`: `shell_sink_exposes_event_id_env`.
+- `webhook`: `webhook_headers_carry_idempotency_key`,
+  `webhook_user_idempotency_key_wins`,
+  `webhook_headers_omit_key_without_event_id`.
+- `rabbitmq`: `rabbitmq_props_carry_message_id_and_event_id_header`
+  (publish side, incl. persistent delivery mode),
+  `ack_without_return_is_delivered` / `nack_is_an_error` /
+  `not_requested_is_an_error_not_a_delivery` (confirm semantics),
+  `publish_confirm_against_real_broker_unroutable_fails` (env-gated,
+  CI-wired), `message_id_prefers_amqp_property` (consume side).
+- `kafka`: `kafka_headers_carry_pgx_event_id`,
+  `message_id_prefers_pgx_event_id_header_over_table_key`,
+  `producer_config_enables_idempotence_with_required_settings`,
+  `librdkafka_accepts_the_idempotent_producer_config`.
+- `nats`: `nats_headers_carry_msg_id_and_event_id`,
+  `message_id_prefers_nats_msg_id_header`.
+- `parquet`: `redelivery_appends_row_with_same_pgx_event_id` (write +
+  read-back). `iceberg`: `test_iceberg_sink_insert_read_back` asserts the
+  `_pgx_event_id` column exists; its values are not yet read back in a test.
+- `postgres`: `insert_defaults_to_on_conflict_do_nothing`,
+  `redelivered_txn_is_noop_with_do_nothing`,
+  `redelivered_txn_fails_in_error_mode`.
+- Elasticsearch ack-safety: `confirmed_push_waits_for_es_answer`,
+  `confirmed_push_failure_is_reported_not_requeued`,
+  `confirmed_per_item_failure_settles_only_failed_waiter`.
+- `consume --idempotent` dedupe: `successful_send_is_recorded_and_redelivery_is_deduped`,
+  `failed_send_is_not_recorded_so_redelivery_is_processed`.
+
+Crash recovery on the stdout sink is covered by
+`scripts/fault_kill9.sh` (CI `integration` job): SIGKILL mid-delivery,
+insert while down and immediately before a second SIGKILL, restart on
+the same persistent slot, assert no loss and a stable `event_id` on
+any redelivery. Connection-drop recovery is covered by
+`scripts/fault_pg_disconnect.sh` (same job): the walsender backend is
+terminated twice mid-stream and the same pgx process must reconnect
+on the same slot and deliver rows inserted during the outage. Both
+count as evidence only once CI has run them against real PostgreSQL.
+
+Sink-outage recovery is covered by `scripts/fault_sink_outage.sh`
+(same job): a webhook receiver returns 500 for two rows, which must
+be retried and dead-lettered without wedging the stream; after it
+recovers, live delivery resumes on the same process and
+`dlq replay webhook` delivers the outage rows under the same
+`Idempotency-Key`s as the failed attempts (after newer live rows —
+DLQ recovery is not in-order). Same caveat: evidence only once CI
+has run it.
+
+Event shapes for the pgoutput edge cases are asserted against real
+PostgreSQL by `scripts/semantics_pg.sh` (same CI job): no-PK DELETE
+(`"old": {}`), DEFAULT vs FULL replica identity, unchanged TOAST
+(`{"$unchanged": true}`), TRUNCATE cascade/restart flags, and
+ADD COLUMN mid-stream (`schema_version` change). Same caveat: evidence
+only once CI has run it.
+
+Large/long transaction behaviour is asserted by
+`scripts/large_txn_pg.sh` (same job): a concurrent commit is delivered
+while a long transaction is still open (its row must not leak before
+commit and arrives after, in commit order), and 100,000 rows in one
+transaction arrive complete, in order, with unique `event_id`s inside
+one BEGIN/COMMIT pair. Same caveat: evidence only once CI has run it.
+
+Snapshot+stream consistency under concurrent writes is asserted by
+`scripts/snapshot_stream_pg.sh` (same job): `--snapshot` over 50,000
+seeded rows while a writer concurrently inserts, updates, and deletes
+in batches; applying the delivered events in order must reconstruct
+the exact final state with no `(op, id)` delivered twice at the
+snapshot/stream seam, whichever side of the slot's consistent point
+each write landed on. Same caveat: evidence only once CI has run it.
+
+The same evidence organised by failure mode (kill -9, connection drop,
+sink outage, large transaction, snapshot seam, malformed input), with
+each claim graded by what backs it, is in
+[docs/failure-modes.md](docs/failure-modes.md).
+
+Not covered by the local suite (claims above rest on the mechanism, not a
+live run): per-sink kill -9 ack-loss windows, real-broker Kafka ack-loss retry dedupe and JetStream's
+duplicate window (env-gated `send_against_real_broker_when_configured`,
+`PGX_TEST_KAFKA_BROKERS`), real-PostgreSQL redelivery (env-gated
+`redelivery_against_real_postgres`, `PGX_TEST_TARGET_URL`), and a real
+Elasticsearch crash-injection run. Those need the corresponding service
+or CI environment.
 
 ### PostgreSQL prerequisites
 
@@ -194,6 +374,52 @@ sync).
 pgx -U $DATABASE_URL replicate --snapshot --publication my_pub stdout
 ```
 
+`--backfill` is the partial counterpart for an existing stream: before
+streaming resumes from the slot's confirmed position, it re-sends the
+matching rows of published tables as `insert` events marked
+`"snapshot": true`, with the same stable `event_id` a snapshot copy derives
+for the row. The slot is not created, reset, or advanced by the backfill.
+
+```bash
+# Re-send orders with id > 1000 (e.g. after a downstream outage), then stream
+pgx -U $DATABASE_URL replicate --publication my_pub \
+  --backfill "public.orders:id > 1000" stdout
+# Whole table (no WHERE), several tables by repeating the flag
+pgx -U $DATABASE_URL replicate --publication my_pub \
+  --backfill public.users --backfill "public.orders:status = 'pending'" stdout
+```
+
+The WHERE expression is raw SQL supplied by the operator (the same trust
+level as a publication row filter) and is ANDed with the publication's own
+row filter; a table the publication does not expose is an error, not a
+silent no-op. Unlike `--snapshot` there is no consistent point tying the
+copy to the stream: a row changed around the backfill can arrive both as a
+backfill row and as a WAL event, so downstream must dedupe on `event_id` /
+primary key (idempotent sinks — Elasticsearch `_id`, the Postgres
+applier's `ON CONFLICT DO NOTHING` — converge on their own). Backfill rows
+go through the same `--where` / drop / rename / mask rules, retry, and DLQ
+treatment as streamed events; a failed backfill aborts before streaming and
+a retry re-sends the same rows under the same `event_id`s. Progress is
+logged per table and as a rows/sec summary. `--backfill` cannot be combined
+with `--snapshot`, `--reset-slot`, `--temporary`, or `--start-lsn`. Config
+equivalent: `backfill = ["public.orders:id > 1000"]` under
+`[connections.<name>.replicate]`.
+
+For a subset large enough that restarting hurts, add
+`--backfill-state <path>` (env `PGX_BACKFILL_STATE`, config
+`backfill_state`): rows then copy in primary-key order and the last
+delivered key per table is recorded in that JSON file at chunk
+boundaries — only past rows whose sink delivery succeeded and whose
+Postgres-applier chunk committed, so a crash re-sends at most one chunk
+(deduplicated downstream). Re-running the same command resumes after
+the cursor; per-chunk progress logs rows done/total with an ETA. Tables
+must publish their primary key. The state file is deleted when the
+backfill completes; delete it manually to restart from the beginning,
+and do not change the `--backfill` / `--where` rules between resume
+runs (a changed WHERE is rejected rather than mixed). Without
+`--backfill-state`, an interrupted backfill restarts from the beginning
+(safe under dedupe, wasteful on very large subsets).
+
 While running, pgx polls slot health every 60s
 (`--slot-health-interval-secs`, `0` disables) and logs
 `confirmed_flush_lsn` / `restart_lsn` / retained WAL / lag.
@@ -205,7 +431,11 @@ startup error instead of silently skipping changes.
 Schema changes mid-stream are detected from `Relation` messages: every
 `insert`/`update`/`delete` event carries a `schema_version` content hash,
 and `--emit-schema` relation events include a `changes` list (column
-added/removed/type-changed; a rename appears as remove + add).
+added/removed/type-changed; a rename appears as remove + add). pgx does
+not replicate DDL itself (unlike pgstream): it reports the change so
+downstream consumers can react, and keeps streaming rows under the new
+schema. Applying DDL to a target database is the consumer's job — pair
+`--emit-schema` with a shell/webhook handler if you need it.
 
 Full semantics and trade-offs: [docs/replication-snapshot-health-schema.md](docs/replication-snapshot-health-schema.md).
 
@@ -264,6 +494,11 @@ pgx -U $DATABASE_URL replicate \
 AMQP headers `pgx-op`, `pgx-schema`, `pgx-table`, `pgx-lsn`, `pgx-event-id`
 are injected automatically, and the AMQP `message_id` property is set to the
 event's `event_id` (stable across redelivery, unlike a random UUID).
+Publishes use publisher confirms with the `mandatory` flag and persistent
+delivery mode: pgx only advances the slot after the broker confirms the
+message was routed to a queue, so **a queue must be bound to the exchange
+with a matching routing key** — otherwise every publish fails loudly
+(retry/DLQ) instead of being silently discarded by the broker.
 
 ### Downstream: Kafka
 
@@ -278,8 +513,14 @@ pgx -U $DATABASE_URL replicate \
 
 The Kafka message key is set to the table name so events naturally partition
 by table; the stable per-change `event_id` rides in the `pgx-event-id`
-header. Producer idempotence (`enable.idempotence`) is not enabled, so
-redelivered changes are appended again — dedupe on the header.
+header. The producer is idempotent (`enable.idempotence=true`, `acks=all`,
+`delivery.timeout.ms=120000`), so retries inside one producer session —
+e.g. after a lost ack or a broker restart — do not append duplicates.
+Idempotence is scoped to the producer session, though: a change redelivered
+after pgx itself restarts is a new send and appends again, so dedupe on the
+header (`consume --idempotent`) for effectively-once processing. Note the
+120s delivery budget: with the broker unreachable, a send errors only after
+up to 120s of internal retries (the slot lags meanwhile; nothing is lost).
 
 ### Downstream: NATS JetStream
 
@@ -347,6 +588,42 @@ pgx -U $DATABASE_URL replicate \
   stdout --pretty
 ```
 
+Row-level filtering and column transforms apply to both the live stream and
+`--snapshot` rows, before any sink sees the event:
+
+```bash
+pgx -U $DATABASE_URL replicate --publication my_pub \
+  --where "public.orders:status = 'active' AND amount > 100" \
+  --drop-cols "public.orders:internal_note" \
+  --rename "public.orders:customer_name=name" \
+  --mask-cols "public.users:email,ssn=redact" \
+  stdout
+```
+
+- `--where "[schema.table:]expr"` (repeatable): `= != <> > < >= <=`,
+  `IS [NOT] NULL`, `AND`/`OR`, parentheses. SQL three-valued logic: a
+  comparison against NULL (or a missing/unchanged column) never matches.
+  Numeric comparison when both sides parse as numbers, else string.
+- `--drop-cols "[schema.table:]col,..."` (repeatable): remove columns.
+- `--rename "[schema.table:]old=new,..."` (repeatable): rename columns
+  (swaps like `a=b,b=a` are safe).
+- `--mask-cols "[schema.table:]col[=hash|redact],..."` (repeatable):
+  anonymize values. `hash` (default) is deterministic SHA-256 hex — equal
+  values stay equal, so downstream joins on the column keep working;
+  `redact` replaces with `***`. NULL stays NULL. Note `hash` is unsalted:
+  low-entropy values (SSNs, phone numbers) are dictionary-attackable —
+  use `redact` or `--drop-cols` for those.
+
+Order is mask → drop → rename, and masks/renames refer to original column
+names. The same rules can live in config (`filters`, `drop_cols`, `rename`,
+`mask_cols` in the connection's `[connections.<name>.replicate]` config); config rules apply first, CLI rules add
+to them. There is no scripting/transform language by design — shell and
+webhook sinks are the extension points for anything richer. Cost is small
+(measured 2026-12-23, release build, 6-column row, 200k events:
+`--where` ≈ 0.56 µs/event, drop+rename+hash-mask ≈ 0.68 µs/event;
+reproduce with `cargo test --release -- --ignored --nocapture
+filter_transform_perf`).
+
 ### Slot management
 
 | Flag                 | Description                                                       |
@@ -382,6 +659,97 @@ reconnect_base_ms = 500
 reconnect_max_ms = 30000
 ```
 
+### Graceful shutdown
+
+`SIGINT` (Ctrl-C) and `SIGTERM` (container/systemd stop) shut `replicate`,
+`listen`, and `consume` down cooperatively, in whichever phase they arrive:
+
+- **Streaming**: the in-flight delivery finishes (including its bounded
+  retries), the sink is flushed, and the process exits `0`. The slot
+  resumes from the last confirmed LSN; anything delivered but not yet
+  acknowledged is redelivered under the same `event_id`.
+- **Initial snapshot copy**: the copy stops, the just-created slot is
+  dropped, and the process exits `0` — a plain rerun with `--snapshot`
+  redoes the initial sync instead of streaming past a partial copy.
+  Rows already delivered are re-sent under the same `event_id`s.
+- **Partial backfill**: the copy stops with the slot untouched. With
+  `--backfill-state` the cursor still points at the last fully delivered
+  chunk, so a rerun resumes; without it, a rerun re-sends the subset
+  under the same `event_id`s.
+- **Reconnect backoff**: the wait is cut short and the process exits `0`.
+
+One caveat: shutdown is only observed between deliveries, so a single
+slow send bounds the stop latency — e.g. a Kafka send against a dead
+broker can take up to its 120 s delivery timeout. Size your container
+stop grace period accordingly.
+
+### Backpressure
+
+Buffers are bounded and blocking by default: when a sink is slower than
+the WAL stream, `--buffer-events` (default 8192 events, env
+`PGX_BUFFER_EVENTS`, config `buffer_events`) fills, the streaming worker
+blocks, and slot lag grows — events are not dropped and memory does not
+grow without bound. The bound is an event count, not bytes, so lower it
+for large-row workloads. Per-path bounds (`listen` channel behavior,
+`consume` RabbitMQ prefetch default 100, sink batch limits) and the
+caveats are inventoried in [docs/backpressure.md](docs/backpressure.md).
+
+### Metrics & health probes
+
+`--metrics-addr 127.0.0.1:9464` (or `PGX_METRICS_ADDR`, or
+`metrics_addr` in the connection's `[connections.<name>.replicate]` config)
+serves a small ops endpoint — hand-rolled HTTP, no extra dependency, and
+nothing is bound when the flag is unset:
+
+| Endpoint   | Meaning                                                                 |
+| ---------- | ----------------------------------------------------------------------- |
+| `/metrics` | Prometheus text exposition (see below)                                  |
+| `/healthz` | Liveness: `200` while the process is up                                 |
+| `/readyz`  | Readiness: `200` only while a replication session is streaming; `503` during startup, snapshot copy, and reconnect waits |
+
+```bash
+pgx -U $DATABASE_URL replicate --publication my_pub \
+  --metrics-addr 127.0.0.1:9464 webhook --url https://hooks.example.com/orders
+curl -s localhost:9464/metrics
+```
+
+Exported series: `pgx_events_delivered_total` (snapshot rows included),
+`pgx_delivery_failures_total` (failed after all retries; the stream stops
+without acking, so the event is redelivered), `pgx_dlq_written_total`
+(this process's writes), `pgx_dlq_depth` (live records waiting for
+replay, across all writers — the file is re-scanned only when it
+changes), `pgx_dlq_corrupt_lines`, `pgx_dlq_oldest_age_seconds`
+(absent when the DLQ is empty; all three absent with `--disable-dlq`),
+`pgx_sessions_started_total` (1 + reconnects), `pgx_ready`,
+`pgx_uptime_seconds`, and — from the slot health monitor, so they appear
+once it has polled and are absent with `--slot-health-interval-secs 0` —
+`pgx_slot_active`, `pgx_slot_lag_bytes`, `pgx_slot_retained_wal_bytes`.
+
+A starter Grafana dashboard is in
+[docs/grafana-dashboard.json](docs/grafana-dashboard.json) (import it and
+point it at the Prometheus datasource scraping `/metrics`). Alerting
+starting points: `pgx_ready == 0` for >5m, `pgx_slot_retained_wal_bytes`
+approaching your disk budget, `increase(pgx_delivery_failures_total[5m]) > 0`,
+`pgx_dlq_depth > 0` (or `pgx_dlq_oldest_age_seconds` beyond your replay
+SLA).
+
+Delivery failures are classified for alert routing —
+`pgx_delivery_failures_by_class_total{class="..."}` in metrics, an
+`error_class` field in structured logs (`--log-json`), and `error_class`
+metadata on DLQ records:
+
+| Class           | Meaning                                             | Response                  |
+| --------------- | --------------------------------------------------- | ------------------------- |
+| `retryable`     | Transient: connection loss, timeout, HTTP 429/5xx, PG serialization/deadlock | Redelivery handles it; alert only if it persists |
+| `non_retryable` | The event itself is rejected: HTTP 400/404/409/422, ES mapping errors, row constraint/type errors | Fix or skip the event; retrying the same bytes will not help |
+| `operator`      | Credentials/permissions/config wrong: HTTP 401/403, auth failure, missing publication/table | Page a human; nothing recovers until something changes |
+
+Classification is advisory (it labels logs/metrics/DLQ records; retry
+behavior is unchanged) and conservative: unrecognized errors are
+`retryable`, so redelivery is never given up on a guess. Alert on
+`increase(pgx_delivery_failures_by_class_total{class="operator"}[5m]) > 0`
+immediately.
+
 ---
 
 ### Understanding column values in old rows
@@ -415,6 +783,11 @@ value, and `{"$unchanged": true}` will never appear.
 | INSERT `old` | absent                                                  | absent (there is no old row) |
 | UPDATE `old` | `null` when no key col changed; key cols only otherwise | all columns                  |
 | DELETE `old` | key cols only; rest are `{"$unchanged": true}`          | all columns                  |
+
+A table with **no primary key and no replica identity** sends no old tuple at
+all: UPDATE events carry `"old": null` and DELETE events carry `"old": {}`
+(the row cannot be identified). Set `REPLICA IDENTITY FULL` on such tables if
+consumers need to know which row was deleted.
 
 ---
 
@@ -1070,6 +1443,12 @@ pgx dlq list --json --limit 10
 pgx dlq replay                   # original sink, when its stored non-secret
                                  # target suffices (webhook/stdout only)
 pgx dlq replay webhook --url https://hooks.example.com/events
+pgx dlq replay rabbitmq          # AMQP_URL / --exchange / --routing-key
+pgx dlq replay kafka             # KAFKA_BROKERS / --topic (idempotent producer)
+pgx dlq replay nats              # NATS_URL / --subject (--create-stream to provision)
+pgx dlq replay elasticsearch     # ELASTICSEARCH_URL / --index, _id = event id
+pgx dlq replay postgres --target-url postgres://user:pass@replica/db
+                                 # apply WAL events via the replicate applier
 pgx dlq replay shell --command 'process-event'   # payload in $PGX_PAYLOAD
 pgx dlq replay stdout --id <record-id>
 pgx dlq purge --id <record-id>
@@ -1081,7 +1460,22 @@ Replay retries each record with backoff (`--max-retries` etc. on
 an incremented replay count and updated error. Because credentials are not
 stored, replaying to the original sink only works for webhook (URL without
 auth/query tokens) and stdout records; for other sinks name an explicit
-replay sink and supply credentials there. A shell command is only ever taken
+replay sink and supply credentials there (flags/env above, same defaults as
+`replicate`). The replay client connects once for the whole run. Every
+replay sink carries the event's stable id (WAL `event_id`, else the stored
+idempotency key, else the DLQ record id): webhook `Idempotency-Key`,
+RabbitMQ AMQP `message_id` + `pgx-event-id` header, Kafka `pgx-event-id`
+header, NATS `Nats-Msg-Id` (JetStream duplicate window), Elasticsearch
+`_id` — so a redelivered replay dedupes or overwrites instead of
+duplicating. `postgres` replay parses each payload as a WAL event and
+applies it through the same applier as `replicate postgres`
+(`--schema-map` and `--on-conflict` work the same; INSERTs default to
+`ON CONFLICT DO NOTHING`, so a redelivered replay is a no-op). Payloads
+that are not WAL events, and DML that cannot be applied (e.g. an
+UPDATE/DELETE without usable WHERE columns), fail and stay in the DLQ
+rather than being silently dropped; transaction-boundary records are a
+no-op. Parquet/iceberg targets have no direct replay sink yet; replay
+those records via `shell`/`webhook`/`stdout`. A shell command is only ever taken
 from your own command line, never from the DLQ file, and the payload is
 passed via environment variables, never interpolated into the command.
 
@@ -1215,6 +1609,17 @@ Add to `claude_desktop_config.json`:
 | `describe_table` | Show column info for a table                    | `table` (required), `schema` (opt) |
 | `db_info`        | Show PostgreSQL version and current database    | —                                  |
 | `list_profiles`  | List named connection profiles from config      | —                                  |
+| `slot_status`    | Replication slot health: active, `wal_status`, lag and retained WAL bytes | `slot_name` (optional; omit for all slots) |
+| `dlq_status`     | Dead-letter queue depth: live count, corrupt lines, oldest record age (counts only, no payloads) | `path` (optional; default `[dlq].path` config, else `~/.pgx/dlq.jsonl`) |
+
+**Operating `replicate` through MCP:** run the CDC pipeline and the MCP
+server side by side against the same database, and an assistant can check
+pipeline health without shell access — `slot_status` answers "is the slot
+active, how far behind is it (`lag_bytes`), and how much WAL is it pinning
+(`retained_wal_bytes`)?" and `dlq_status` answers "did anything
+dead-letter, and how old is the oldest failure?". Both are read-only;
+replaying the DLQ stays an operator action (`pgx dlq replay`), not an MCP
+tool.
 
 ### Transports
 
@@ -1319,14 +1724,14 @@ stdout / shell / webhook / rabbitmq / kafka / nats / parquet
 
 | Feature    | Default | Enables                                              |
 | ---------- | ------- | ---------------------------------------------------- |
-| `excel`    | ✅      | Excel (.xlsx) export via `rust_xlsxwriter`           |
+| `excel`    | ❌      | Excel (.xlsx) export via `rust_xlsxwriter`           |
 | `rabbitmq` | ✅      | RabbitMQ downstream via `lapin`                      |
 | `webhook`  | ✅      | HTTP webhook downstream via `reqwest`                |
 | `kafka`    | ❌      | Kafka downstream via `rdkafka` (requires librdkafka) |
 | `nats`     | ✅      | NATS JetStream source + sink via `async-nats`        |
 | `tls`      | ❌      | TLS for the tokio-postgres control-plane connection  |
 | `kv`       | ✅      | Redis / Memcached key-value store sink               |
-| `parquet`  | ✅      | Parquet file output via `arrow` + `parquet`           |
+| `parquet`  | ❌      | Parquet file output via `arrow` + `parquet`           |
 | `iceberg`  | ❌      | Apache Iceberg table output (export + replicate)      |
 | `mcp`      | ❌      | MCP (Model Context Protocol) server for AI assistants |
 

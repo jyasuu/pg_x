@@ -19,15 +19,15 @@ tokio-postgres = { version = "0.7", default-features = false, features = ["runti
 tokio = { version = "1", features = ["full"] }
 
 # TLS for the control-plane connection (optional)
-tokio-postgres-rustls = { version = "0.10", optional = true }
-rustls = { version = "0.21", optional = true }
-webpki-roots = { version = "0.25", optional = true }
+tokio-postgres-rustls = { version = "0.14", optional = true }
+rustls = { version = "0.23", optional = true }
+webpki-roots = { version = "1", optional = true }
 
 # TLS for the replication stream (optional, shares `tls` feature)
-tokio-rustls = { version = "0.24", optional = true }
+tokio-rustls = { version = "0.26", optional = true }
 
-# Excel output (optional, enabled by default)
-rust_xlsxwriter = { version = "0.64", optional = true }
+# Excel output (optional; not in default features)
+rust_xlsxwriter = { version = "0.107", optional = true }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -51,10 +51,10 @@ url = "2"
 csv = "1"
 
 # Template engine for embeddable-text interpolation (consume --embed-template)
-minijinja = "2.23"
+minijinja = { version = "2.23", optional = true }
 
 # TOON (Token-Oriented Object Notation) serialization for embed templates
-toon-format = "0.5"
+toon-format = { version = "0.5", optional = true }
 
 # Async utilities
 async-trait = "0.1"
@@ -98,19 +98,17 @@ jsonwebtoken = { version = "10", optional = true }
 rdkafka = { version = "0.36", optional = true }
 
 # NATS (JetStream) - feature-gated, pure Rust (no system deps)
-async-nats = { version = "0.50", default-features = false, features = ["jetstream", "server_2_10", "server_2_11", "server_2_12", "ring", "nkeys"], optional = true }
+async-nats = { version = "0.53", default-features = false, features = ["jetstream", "server_2_10", "server_2_11", "server_2_12", "ring", "nkeys"], optional = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 tracing = "0.1.44"
 
-# async-memcached uses UnixStream (Unix-only); also transitively pulls in openssl-sys
-# via toxiproxy_rust → reqwest → native-tls. Force vendored OpenSSL for cross-compilation.
+# async-memcached uses UnixStream (Unix-only).
 [target.'cfg(unix)'.dependencies]
-async-memcached = "0.6"
-openssl-sys = { version = "0.9", features = ["vendored"] }
+async-memcached = { version = "0.11", optional = true }
 
 
 [features]
-default = ["rabbitmq", "webhook", "excel", "elasticsearch", "kv", "parquet", "embed", "nats"]
+default = ["rabbitmq", "webhook", "elasticsearch", "kv", "embed", "nats"]
 excel = ["rust_xlsxwriter"]
 tls = ["tokio-postgres-rustls", "rustls", "tokio-rustls", "webpki-roots"]
 rabbitmq = ["lapin"]
@@ -118,8 +116,8 @@ kafka = ["rdkafka"]
 nats = ["dep:async-nats"]
 webhook = ["dep:reqwest"]
 elasticsearch = ["dep:reqwest"]
-embed = ["dep:reqwest"]
-kv = ["redis"]
+embed = ["dep:reqwest", "dep:minijinja", "dep:toon-format"]
+kv = ["redis", "dep:async-memcached"]
 parquet = ["dep:arrow", "dep:parquet"]
 iceberg = ["dep:iceberg", "parquet"]
 mcp = ["dep:rmcp", "dep:axum", "dep:reqwest", "dep:jsonwebtoken"]

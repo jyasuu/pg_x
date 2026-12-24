@@ -531,6 +531,7 @@ mod tests {
         let schema = batches[0].schema();
         let field_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         assert!(field_names.contains(&"_pgx_op"));
+        assert!(field_names.contains(&"_pgx_event_id"));
         assert!(field_names.contains(&"name"));
         assert!(field_names.contains(&"city"));
 

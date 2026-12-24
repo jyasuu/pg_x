@@ -102,12 +102,17 @@ impl<'a> Buf<'a> {
         self.pos += n;
         Ok(slice)
     }
+    fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
     fn ensure(&self, n: usize) -> Result<()> {
-        if self.pos + n > self.data.len() {
+        // Compare against remaining instead of pos + n: a wire-supplied
+        // length near usize::MAX must error, not overflow the addition.
+        if n > self.remaining() {
             bail!(
                 "buffer underrun: need {} bytes, have {}",
                 n,
-                self.data.len() - self.pos
+                self.remaining()
             );
         }
         Ok(())
@@ -178,6 +183,15 @@ fn decode_relation(buf: &mut Buf<'_>, rel_cache: &mut RelationCache) -> Result<O
     let table = buf.read_cstring()?;
     let _replica_identity = buf.read_u8()?;
     let ncols = buf.read_u16()?;
+    // Each column needs at least 10 bytes on the wire (flags + empty
+    // cstring NUL + type id + type modifier). Reject counts the buffer
+    // cannot possibly hold before allocating for them.
+    if ncols as usize > buf.remaining() / 10 {
+        bail!(
+            "relation {rel_id} claims {ncols} columns but only {} bytes remain",
+            buf.remaining()
+        );
+    }
 
     let mut columns = Vec::with_capacity(ncols as usize);
     for _ in 0..ncols {
@@ -329,7 +343,10 @@ fn relation_for<'a>(
 
 fn decode_insert(buf: &mut Buf<'_>, rel_cache: &RelationCache) -> Result<Option<WalEvent>> {
     let rel_id = buf.read_u32()?;
-    let _flag = buf.read_u8()?; // always b'N'
+    let flag = buf.read_u8()?;
+    if flag != b'N' {
+        bail!("unexpected insert tuple flag: 0x{flag:02X}");
+    }
     let info = relation_for(rel_cache, rel_id, "insert")?.clone();
     let new = decode_tuple(buf, &info.columns)?;
     Ok(Some(WalEvent::Insert {
@@ -357,7 +374,10 @@ fn decode_update(buf: &mut Buf<'_>, rel_cache: &RelationCache) -> Result<Option<
     let old = match flag {
         b'O' | b'K' => {
             let old_row = decode_old_tuple(buf, &info, flag == b'K')?;
-            let _new_flag = buf.read_u8()?; // consume the 'N' that follows
+            let new_flag = buf.read_u8()?;
+            if new_flag != b'N' {
+                bail!("unexpected update new-tuple flag: 0x{new_flag:02X}");
+            }
             Some(old_row)
         }
         b'N' => None, // 'N' IS the new-tuple flag; no old row present
@@ -380,9 +400,22 @@ fn decode_update(buf: &mut Buf<'_>, rel_cache: &RelationCache) -> Result<Option<
 
 fn decode_delete(buf: &mut Buf<'_>, rel_cache: &RelationCache) -> Result<Option<WalEvent>> {
     let rel_id = buf.read_u32()?;
-    let flag = buf.read_u8()?; // 'O' (full) or 'K' (key only)
     let info = relation_for(rel_cache, rel_id, "delete")?.clone();
-    let old = decode_old_tuple(buf, &info, flag == b'K')?;
+    // The old-tuple part is optional on the wire: a table with no replica
+    // identity (no PK, REPLICA IDENTITY DEFAULT) sends a bare Delete with
+    // no flag byte and no tuple. That decodes to an empty `old` row —
+    // consumers see that a delete happened but cannot identify the row,
+    // and the Postgres applier skips it (no usable WHERE) instead of the
+    // session erroring and redelivering the same transaction forever.
+    let old = if buf.remaining() == 0 {
+        Row::new()
+    } else {
+        let flag = buf.read_u8()?; // 'O' (full) or 'K' (key only)
+        if flag != b'O' && flag != b'K' {
+            bail!("unexpected delete tuple flag: 0x{flag:02X}");
+        }
+        decode_old_tuple(buf, &info, flag == b'K')?
+    };
     Ok(Some(WalEvent::Delete {
         event_id: None,
         rel_id,
@@ -398,6 +431,15 @@ fn decode_delete(buf: &mut Buf<'_>, rel_cache: &RelationCache) -> Result<Option<
 fn decode_truncate(buf: &mut Buf<'_>, rel_cache: &RelationCache) -> Result<Option<WalEvent>> {
     let nrels = buf.read_u32()?;
     let options = buf.read_u8()?;
+    // Each relation id is 4 bytes on the wire. A count the buffer cannot
+    // hold is malformed; checking first also keeps a hostile/corrupt count
+    // (e.g. u32::MAX) from driving a giant with_capacity allocation.
+    if nrels as usize > buf.remaining() / 4 {
+        bail!(
+            "truncate claims {nrels} relations but only {} bytes remain",
+            buf.remaining()
+        );
+    }
     let cascade = (options & 0x01) != 0;
     let restart_seqs = (options & 0x02) != 0;
 
@@ -775,6 +817,177 @@ mod tests {
                 assert_eq!(old["v"], ColVal::Null);
             }
             other => panic!("expected Delete, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delete_without_replica_identity_has_empty_old() {
+        // No PK + REPLICA IDENTITY DEFAULT: pgoutput sends a bare Delete
+        // (tag + rel_id, no flag byte, no tuple). This used to error with
+        // "unexpected end of buffer", wedging the stream on redelivery.
+        let mut cache = RelationCache::new();
+        decode_pgoutput(
+            &rel_msg(
+                10,
+                "public",
+                "nopk",
+                &[("a", false, 25, -1), ("b", false, 25, -1)],
+            ),
+            &mut cache,
+        )
+        .unwrap();
+        let mut b = vec![b'D'];
+        b.extend(10u32.to_be_bytes());
+        match decode_pgoutput(&b, &mut cache).unwrap().unwrap() {
+            WalEvent::Delete { table, old, .. } => {
+                assert_eq!(table, "nopk");
+                assert!(old.is_empty(), "old must be empty, got {old:?}");
+            }
+            other => panic!("expected Delete, got {other:?}"),
+        }
+        // A present-but-invalid flag byte is still a protocol error.
+        let mut b = vec![b'D'];
+        b.extend(10u32.to_be_bytes());
+        b.push(b'X');
+        assert!(decode_pgoutput(&b, &mut cache).is_err());
+    }
+
+    #[test]
+    fn huge_wire_counts_error_instead_of_allocating() {
+        let mut cache = RelationCache::new();
+        // Truncate claiming u32::MAX relations in a 6-byte message used to
+        // reach Vec::with_capacity(u32::MAX) and panic/abort.
+        let mut b = vec![b'T'];
+        b.extend(u32::MAX.to_be_bytes());
+        b.push(0);
+        assert!(decode_pgoutput(&b, &mut cache).is_err());
+        // Relation claiming 65535 columns with no column bytes.
+        let mut b = vec![b'R'];
+        b.extend(10u32.to_be_bytes());
+        b.extend(cstring("public"));
+        b.extend(cstring("t"));
+        b.push(b'd');
+        b.extend(u16::MAX.to_be_bytes());
+        assert!(decode_pgoutput(&b, &mut cache).is_err());
+        // Tuple text length u32::MAX with no payload.
+        decode_pgoutput(
+            &rel_msg(10, "public", "t", &[("v", false, 25, -1)]),
+            &mut cache,
+        )
+        .unwrap();
+        let mut b = vec![b'I'];
+        b.extend(10u32.to_be_bytes());
+        b.push(b'N');
+        b.extend(1u16.to_be_bytes());
+        b.push(b't');
+        b.extend(u32::MAX.to_be_bytes());
+        assert!(decode_pgoutput(&b, &mut cache).is_err());
+    }
+
+    #[test]
+    fn bad_tuple_flags_error() {
+        let mut cache = RelationCache::new();
+        decode_pgoutput(
+            &rel_msg(10, "public", "t", &[("id", true, 23, -1)]),
+            &mut cache,
+        )
+        .unwrap();
+        // Insert flag must be 'N'.
+        let mut b = insert_msg(10, &[Some("1")]);
+        b[5] = b'X';
+        assert!(decode_pgoutput(&b, &mut cache).is_err());
+        // Delete flag must be 'O' or 'K' (was silently treated as full).
+        let mut b = vec![b'D'];
+        b.extend(10u32.to_be_bytes());
+        b.push(b'X');
+        b.extend(tuple(&[Some("1")]));
+        assert!(decode_pgoutput(&b, &mut cache).is_err());
+        // Update: old tuple followed by non-'N' new-tuple flag.
+        let mut b = vec![b'U'];
+        b.extend(10u32.to_be_bytes());
+        b.push(b'K');
+        b.extend(tuple(&[Some("1")]));
+        b.push(b'X');
+        b.extend(tuple(&[Some("2")]));
+        assert!(decode_pgoutput(&b, &mut cache).is_err());
+    }
+
+    /// Deterministic mutation sweep (no fuzz dependency): every truncation
+    /// of valid messages and 20k seeded byte mutations must return Ok/Err,
+    /// never panic. This is the local, reproducible slice of M1 protocol
+    /// fuzzing; coverage-guided fuzzing remains future work.
+    #[test]
+    fn malformed_input_never_panics() {
+        let corpus: Vec<Vec<u8>> = vec![
+            rel_msg(
+                10,
+                "public",
+                "users",
+                &[("id", true, 23, -1), ("name", false, 25, -1)],
+            ),
+            insert_msg(10, &[Some("1"), Some("alice")]),
+            {
+                let mut b = vec![b'U'];
+                b.extend(10u32.to_be_bytes());
+                b.push(b'K');
+                b.extend(tuple(&[Some("1"), None]));
+                b.push(b'N');
+                b.extend(tuple(&[Some("1"), Some("bob")]));
+                b
+            },
+            {
+                let mut b = vec![b'D'];
+                b.extend(10u32.to_be_bytes());
+                b.push(b'O');
+                b.extend(tuple(&[Some("1"), None]));
+                b
+            },
+            {
+                let mut b = vec![b'T'];
+                b.extend(1u32.to_be_bytes());
+                b.push(3);
+                b.extend(10u32.to_be_bytes());
+                b
+            },
+        ];
+        let seeded_cache = || {
+            let mut cache = RelationCache::new();
+            decode_pgoutput(&corpus[0], &mut cache).unwrap();
+            cache
+        };
+        for msg in &corpus {
+            for cut in 0..msg.len() {
+                let mut cache = seeded_cache();
+                let _ = decode_pgoutput(&msg[..cut], &mut cache);
+            }
+        }
+        // xorshift64* PRNG, fixed seed: failures reproduce exactly.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        for _ in 0..20_000 {
+            let mut msg = corpus[(next() as usize) % corpus.len()].clone();
+            for _ in 0..1 + (next() % 4) {
+                let i = (next() as usize) % msg.len();
+                msg[i] = next() as u8;
+            }
+            if next() % 3 == 0 && msg.len() > 1 {
+                msg.truncate(1 + (next() as usize) % (msg.len() - 1));
+            }
+            let mut cache = seeded_cache();
+            let _ = decode_pgoutput(&msg, &mut cache);
+        }
+        // Pure garbage of assorted lengths.
+        for len in [0usize, 1, 2, 5, 17, 64, 256] {
+            for _ in 0..200 {
+                let msg: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                let mut cache = seeded_cache();
+                let _ = decode_pgoutput(&msg, &mut cache);
+            }
         }
     }
 }

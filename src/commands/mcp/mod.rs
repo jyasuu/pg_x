@@ -25,6 +25,8 @@ use rmcp::{
 };
 use serde::Deserialize;
 
+use crate::dlq::{default_dlq_path, DlqDepth, DlqStore};
+use crate::replication::slot::{slot_health, SlotHealth};
 use crate::utils::config::Config;
 use crate::utils::db;
 use crate::utils::format::pg_cell_to_string;
@@ -220,6 +222,55 @@ pub struct ListTablesParams {
 pub struct DescribeTableParams {
     pub table: String,
     pub schema: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SlotStatusParams {
+    /// Replication slot name; omit to report every slot on the server.
+    pub slot_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DlqStatusParams {
+    /// DLQ JSONL file; omit for [dlq].path from config, else ~/.pgx/dlq.jsonl.
+    pub path: Option<String>,
+}
+
+/// One slot's health as agent-readable text. `lag_bytes` is how far the
+/// consumer's acknowledged position trails the WAL head; `retained_wal_bytes`
+/// is the WAL the slot pins on the primary's disk.
+fn fmt_slot_health(h: &SlotHealth) -> String {
+    let opt = |v: Option<i64>| v.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+    format!(
+        "slot={} active={} wal_status={} lag_bytes={} retained_wal_bytes={} \
+         confirmed_flush_lsn={} restart_lsn={}",
+        h.name,
+        h.active,
+        h.wal_status.as_deref().unwrap_or("-"),
+        opt(h.lag_bytes),
+        opt(h.retained_wal_bytes),
+        h.confirmed_flush_lsn
+            .map(|l| l.to_string())
+            .unwrap_or_else(|| "-".into()),
+        h.restart_lsn
+            .map(|l| l.to_string())
+            .unwrap_or_else(|| "-".into()),
+    )
+}
+
+/// DLQ depth as agent-readable text; counts only, never record payloads.
+fn fmt_dlq_status(path: &std::path::Path, depth: &DlqDepth, now_epoch: i64) -> String {
+    let oldest_age = depth
+        .oldest_created_at_epoch
+        .map(|t| (now_epoch - t).max(0).to_string())
+        .unwrap_or_else(|| "-".into());
+    format!(
+        "path={} live={} corrupt_lines={} oldest_age_seconds={}",
+        path.display(),
+        depth.live,
+        depth.corrupt_lines,
+        oldest_age
+    )
 }
 
 #[derive(Clone)]
@@ -473,6 +524,106 @@ impl PgxMcpHandler {
 
         Ok(CallToolResult::success(vec![Content::text(result)]))
     }
+
+    #[tool(
+        description = "Replication slot health for pgx replicate: active, wal_status, lag_bytes (acknowledged position behind WAL head) and retained_wal_bytes (WAL pinned on disk). Omit slot_name to report every slot."
+    )]
+    async fn slot_status(
+        &self,
+        Parameters(params): Parameters<SlotStatusParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.connect().await?;
+        let names: Vec<String> = match &params.slot_name {
+            Some(name) => vec![name.clone()],
+            None => client
+                .query(
+                    "SELECT slot_name FROM pg_replication_slots ORDER BY slot_name",
+                    &[],
+                )
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(
+                        "query_failed",
+                        Some(serde_json::json!({ "error": e.to_string() })),
+                    )
+                })?
+                .iter()
+                .map(|r| r.get(0))
+                .collect(),
+        };
+        if names.is_empty() {
+            return Ok(CallToolResult::success(vec![Content::text(
+                "(no replication slots)",
+            )]));
+        }
+        let mut lines = Vec::new();
+        for name in &names {
+            match slot_health(&client, name).await {
+                Ok(Some(health)) => lines.push(fmt_slot_health(&health)),
+                Ok(None) => lines.push(format!("slot={name} (not found)")),
+                Err(e) => {
+                    return Err(McpError::internal_error(
+                        "query_failed",
+                        Some(serde_json::json!({ "error": e.to_string() })),
+                    ))
+                }
+            }
+        }
+        Ok(CallToolResult::success(vec![Content::text(
+            lines.join("\n"),
+        )]))
+    }
+
+    #[tool(
+        description = "Dead-letter queue depth for pgx replicate/listen/consume: live record count, corrupt lines, and age of the oldest record. Counts only; payloads are never returned. Omit path for [dlq].path from config, else ~/.pgx/dlq.jsonl."
+    )]
+    async fn dlq_status(
+        &self,
+        Parameters(params): Parameters<DlqStatusParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let expand = |p: &str| match p.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| std::path::PathBuf::from(p)),
+            None => std::path::PathBuf::from(p),
+        };
+        let path = match params.path {
+            Some(p) => expand(&p),
+            None => Config::load()
+                .ok()
+                .and_then(|c| c.dlq.and_then(|d| d.path))
+                .map(|p| expand(&p))
+                .or_else(default_dlq_path)
+                .ok_or_else(|| {
+                    McpError::internal_error(
+                        "dlq_path_unresolved",
+                        Some(serde_json::json!({
+                            "error": "no DLQ path given, none in config, and no home directory"
+                        })),
+                    )
+                })?,
+        };
+        // depth() streams the file; keep it off the runtime worker.
+        let store = DlqStore::new(path.clone());
+        let depth = tokio::task::spawn_blocking(move || store.depth())
+            .await
+            .map_err(|e| {
+                McpError::internal_error(
+                    "dlq_read_failed",
+                    Some(serde_json::json!({ "error": e.to_string() })),
+                )
+            })?
+            .map_err(|e| {
+                McpError::internal_error(
+                    "dlq_read_failed",
+                    Some(serde_json::json!({ "error": e.to_string() })),
+                )
+            })?;
+        let now = chrono::Utc::now().timestamp();
+        Ok(CallToolResult::success(vec![Content::text(
+            fmt_dlq_status(&path, &depth, now),
+        )]))
+    }
 }
 
 async fn static_token_middleware(
@@ -573,9 +724,7 @@ pub async fn run(url: String, args: McpArgs, use_tls: bool) -> Result<()> {
             );
 
             axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    tokio::signal::ctrl_c().await.ok();
-                })
+                .with_graceful_shutdown(crate::utils::signal::shutdown_signal())
                 .await?;
         }
         other => anyhow::bail!("Unsupported transport: {other}. Supported: stdio, sse"),
@@ -611,5 +760,58 @@ mod tests {
     fn only_asymmetric_algorithms_are_allowed() {
         assert!(ALLOWED_ALGS.contains(&Algorithm::RS256));
         assert!(!ALLOWED_ALGS.contains(&Algorithm::HS256));
+    }
+
+    #[test]
+    fn slot_health_format_reports_lag_and_retained() {
+        let health = SlotHealth {
+            name: "pgx_slot".into(),
+            active: true,
+            wal_status: Some("reserved".into()),
+            confirmed_flush_lsn: Some(crate::replication::lsn::Lsn::parse("0/16B3748").unwrap()),
+            restart_lsn: Some(crate::replication::lsn::Lsn::parse("0/16B3700").unwrap()),
+            retained_wal_bytes: Some(8192),
+            lag_bytes: Some(72),
+        };
+        let text = fmt_slot_health(&health);
+        assert!(text.contains("slot=pgx_slot active=true wal_status=reserved"));
+        assert!(text.contains("lag_bytes=72"));
+        assert!(text.contains("retained_wal_bytes=8192"));
+        assert!(text.contains("confirmed_flush_lsn=0/16B3748"));
+    }
+
+    #[test]
+    fn slot_health_format_marks_unknown_values() {
+        let health = SlotHealth {
+            name: "fresh".into(),
+            active: false,
+            wal_status: None,
+            confirmed_flush_lsn: None,
+            restart_lsn: None,
+            retained_wal_bytes: None,
+            lag_bytes: None,
+        };
+        let text = fmt_slot_health(&health);
+        assert!(text.contains("wal_status=- lag_bytes=- retained_wal_bytes=-"));
+    }
+
+    #[test]
+    fn dlq_status_format_counts_only() {
+        let depth = DlqDepth {
+            live: 3,
+            corrupt_lines: 1,
+            oldest_created_at_epoch: Some(1_000),
+        };
+        let text = fmt_dlq_status(std::path::Path::new("/tmp/dlq.jsonl"), &depth, 1_600);
+        assert_eq!(
+            text,
+            "path=/tmp/dlq.jsonl live=3 corrupt_lines=1 oldest_age_seconds=600"
+        );
+        let empty = fmt_dlq_status(
+            std::path::Path::new("/tmp/dlq.jsonl"),
+            &DlqDepth::default(),
+            1_600,
+        );
+        assert!(empty.contains("live=0 corrupt_lines=0 oldest_age_seconds=-"));
     }
 }

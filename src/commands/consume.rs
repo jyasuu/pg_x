@@ -47,9 +47,11 @@ pub struct ConsumeArgs {
     pub exchange: Option<String>,
     #[arg(long)]
     pub routing_key: Option<String>,
-    /// Max unacknowledged messages per consumer (0 = no limit). Limits how many
-    /// messages RabbitMQ delivers before awaiting an ack, preventing an
-    /// unbounded unacked backlog when processing is slower than publishing.
+    /// Max unacknowledged messages per consumer. Limits how many messages
+    /// RabbitMQ delivers before awaiting an ack, preventing an unbounded
+    /// unacked backlog when processing is slower than publishing.
+    /// Default: 100. Explicit 0 = no limit (opt-in; the broker may push
+    /// an unbounded backlog into this process).
     #[arg(long)]
     pub prefetch_count: Option<u16>,
 
@@ -1103,6 +1105,19 @@ async fn build_one_sink(
     }
 }
 
+/// Bounded default for RabbitMQ prefetch. Processing is sequential, so
+/// this only pipelines delivery; the point is that an unset value must
+/// not mean "unlimited" (AMQP `basic.qos` 0), which lets the broker push
+/// an unbounded unacked backlog into this process when the sink is slow.
+/// An explicit `--prefetch-count 0` still opts into no limit.
+#[cfg(feature = "rabbitmq")]
+pub(crate) const DEFAULT_PREFETCH_COUNT: u16 = 100;
+
+#[cfg(feature = "rabbitmq")]
+fn resolve_prefetch_count(configured: Option<u16>) -> u16 {
+    configured.unwrap_or(DEFAULT_PREFETCH_COUNT)
+}
+
 #[allow(unused_variables)]
 async fn build_consumer(args: &ConsumeArgs) -> Result<Arc<dyn Consumer>> {
     match args.source {
@@ -1120,7 +1135,7 @@ async fn build_consumer(args: &ConsumeArgs) -> Result<Arc<dyn Consumer>> {
                 queue,
                 exchange,
                 routing_key,
-                args.prefetch_count.unwrap_or(0),
+                resolve_prefetch_count(args.prefetch_count),
             )
             .await?;
             Ok(Arc::new(c))
@@ -1528,6 +1543,18 @@ impl std::str::FromStr for ConsumeErrorMode {
 #[cfg(test)]
 #[cfg(feature = "elasticsearch")]
 mod tests {
+    #[cfg(feature = "rabbitmq")]
+    #[test]
+    fn prefetch_defaults_to_bounded_not_unlimited() {
+        use super::{resolve_prefetch_count, DEFAULT_PREFETCH_COUNT};
+        // Unset must not resolve to AMQP 0 (= no limit); explicit 0 is
+        // the documented opt-in to unlimited.
+        assert_eq!(resolve_prefetch_count(None), DEFAULT_PREFETCH_COUNT);
+        assert_ne!(resolve_prefetch_count(None), 0);
+        assert_eq!(resolve_prefetch_count(Some(0)), 0);
+        assert_eq!(resolve_prefetch_count(Some(300)), 300);
+    }
+
     use crate::downstream::delivery::elasticsearch::Elasticsearch;
     use serde_json::json;
 

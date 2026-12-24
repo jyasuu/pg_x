@@ -2,6 +2,7 @@ pub mod backoff;
 pub mod config;
 pub mod csv;
 pub mod db;
+pub mod error_class;
 #[cfg(feature = "excel")]
 pub mod excel;
 pub mod format;

@@ -6,11 +6,14 @@
 //! enabled and the slot is inactive — drops the slot as a disk-protection
 //! last resort. See docs/replication-snapshot-health-schema.md §2.
 
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 use crate::replication::slot::{self, evaluate_health, HealthAction, SlotHealth};
 use crate::utils::tls;
+
+use super::metrics::Metrics;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SlotMonitorConfig {
@@ -27,7 +30,11 @@ async fn report(
     client: &tokio_postgres::Client,
     cfg: &SlotMonitorConfig,
     health: &SlotHealth,
+    metrics: &Option<Arc<Metrics>>,
 ) -> bool {
+    if let Some(m) = metrics {
+        m.observe_slot(health.active, health.lag_bytes, health.retained_wal_bytes);
+    }
     info!(
         slot = %health.name,
         active = health.active,
@@ -156,6 +163,7 @@ pub(crate) fn spawn(
     base_url: String,
     use_tls: bool,
     cfg: SlotMonitorConfig,
+    metrics: Option<Arc<Metrics>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut client: Option<tokio_postgres::Client> = None;
@@ -176,7 +184,7 @@ pub(crate) fn spawn(
             let c = client.as_ref().expect("client just ensured");
             match slot::slot_health(c, &cfg.slot_name).await {
                 Ok(Some(health)) => {
-                    if report(c, &cfg, &health).await {
+                    if report(c, &cfg, &health, &metrics).await {
                         info!(slot = %cfg.slot_name, "Slot dropped by health monitor; stopping monitor");
                         return;
                     }

@@ -4,7 +4,8 @@
 //! secrets, so replaying to the *original* sink only works when the stored
 //! non-secret target is sufficient (a webhook URL without auth/query
 //! tokens, stdout). For every other sink the operator names an explicit
-//! replay sink (`stdout`, `webhook --url …`, `shell --command …`) and
+//! replay sink (`stdout`, `webhook --url …`, `shell --command …`,
+//! `rabbitmq`, `kafka`, `nats`, `elasticsearch`, `postgres`) and
 //! supplies any credentials there. A shell command is only ever taken from
 //! the operator's own command line, never from the DLQ file; the payload is
 //! passed via environment variables, never interpolated into the command.
@@ -91,6 +92,91 @@ pub enum ReplaySink {
     /// $PGX_DLQ_ID / $PGX_SOURCE / $PGX_SINK_KIND (and $PGX_CHANNEL /
     /// $PGX_TOPIC / $PGX_LSN when recorded).
     Shell(ReplayShellArgs),
+    /// Publish each payload to RabbitMQ; AMQP `message_id` and the
+    /// `pgx-event-id` header carry the event's stable id.
+    #[cfg(feature = "rabbitmq")]
+    Rabbitmq(ReplayRabbitmqArgs),
+    /// Produce each payload to Kafka (idempotent producer); the
+    /// `pgx-event-id` header carries the event's stable id.
+    #[cfg(feature = "kafka")]
+    Kafka(ReplayKafkaArgs),
+    /// Publish each payload to NATS JetStream; `Nats-Msg-Id` carries the
+    /// event's stable id (JetStream duplicate window).
+    #[cfg(feature = "nats")]
+    Nats(ReplayNatsArgs),
+    /// Index each payload in Elasticsearch under the event's stable id
+    /// as `_id` (replay overwrites, never duplicates).
+    #[cfg(feature = "elasticsearch")]
+    Elasticsearch(ReplayElasticsearchArgs),
+    /// Apply each payload as a WAL event to a PostgreSQL target, through
+    /// the same applier as `replicate postgres` (INSERTs default to
+    /// ON CONFLICT DO NOTHING, so a redelivered replay is a no-op).
+    /// Payloads that are not WAL events fail and stay in the DLQ.
+    Postgres(ReplayPostgresArgs),
+}
+
+#[derive(Args, Clone)]
+pub struct ReplayPostgresArgs {
+    /// Target PostgreSQL connection URL.
+    #[arg(long = "target-url", env = "PGX_REPLICATE_TARGET_URL")]
+    pub target_url: String,
+    /// Schema/table mapping (src_schema.src_table=tgt_schema.tgt_table, repeatable).
+    #[arg(long = "schema-map")]
+    pub schema_map: Vec<String>,
+    /// INSERT conflict behaviour on the target (same as `replicate postgres`).
+    #[arg(long = "on-conflict", value_enum, default_value_t = crate::commands::replicate::OnConflict::DoNothing)]
+    pub on_conflict: crate::commands::replicate::OnConflict,
+}
+
+#[cfg(feature = "rabbitmq")]
+#[derive(Args, Clone)]
+pub struct ReplayRabbitmqArgs {
+    #[arg(
+        long,
+        env = "AMQP_URL",
+        default_value = "amqp://guest:guest@localhost:5672/%2F"
+    )]
+    pub amqp_url: String,
+    #[arg(long, default_value = "pgx")]
+    pub exchange: String,
+    #[arg(long, default_value = "pgx.wal")]
+    pub routing_key: String,
+}
+
+#[cfg(feature = "kafka")]
+#[derive(Args, Clone)]
+pub struct ReplayKafkaArgs {
+    #[arg(long, env = "KAFKA_BROKERS", default_value = "localhost:9092")]
+    pub brokers: String,
+    #[arg(long, default_value = "pgx-wal")]
+    pub topic: String,
+}
+
+#[cfg(feature = "nats")]
+#[derive(Args, Clone)]
+pub struct ReplayNatsArgs {
+    #[arg(long, env = "NATS_URL", default_value = "nats://localhost:4222")]
+    pub nats_url: String,
+    #[arg(long, default_value = "pgx.wal")]
+    pub subject: String,
+    /// Create the JetStream stream capturing the subject if missing.
+    #[arg(long)]
+    pub create_stream: bool,
+    #[arg(long, default_value = "pgx-events")]
+    pub stream: String,
+}
+
+#[cfg(feature = "elasticsearch")]
+#[derive(Args, Clone)]
+pub struct ReplayElasticsearchArgs {
+    #[arg(
+        long,
+        env = "ELASTICSEARCH_URL",
+        default_value = "http://localhost:9200"
+    )]
+    pub es_url: String,
+    #[arg(long, default_value = "pgx-events")]
+    pub index: String,
 }
 
 #[cfg(feature = "webhook")]
@@ -232,10 +318,10 @@ async fn replay(store: &Arc<DlqStore>, args: &ReplayArgs) -> Result<()> {
         return Ok(());
     }
 
-    let sink = args.sink.clone();
+    let sink = Arc::new(prepare_replay_sink(args.sink.as_ref()).await?);
     let summary = replay_records(store, &selected, &policy, |record| {
-        let sink = sink.clone();
-        async move { deliver_to_replay_sink(sink.as_ref(), &record).await }
+        let sink = Arc::clone(&sink);
+        async move { deliver_to_replay_sink(&sink, &record).await }
     })
     .await;
 
@@ -327,14 +413,126 @@ fn replay_body(record: &DlqRecord) -> Value {
     record.payload.clone()
 }
 
-async fn deliver_to_replay_sink(sink: Option<&ReplaySink>, record: &DlqRecord) -> Result<()> {
+/// A replay sink with its client connected once for the whole run
+/// (per-record reconnects would multiply connection setup by DLQ depth
+/// and, for Kafka, reset the idempotent-producer session per record).
+enum PreparedSink {
+    Original,
+    Stdout,
+    #[cfg(feature = "webhook")]
+    Webhook(ReplayWebhookArgs),
+    Shell(ReplayShellArgs),
+    #[cfg(feature = "rabbitmq")]
+    Rabbitmq {
+        client: crate::downstream::delivery::rabbitmq::Rabbitmq,
+        exchange: String,
+        routing_key: String,
+    },
+    #[cfg(feature = "kafka")]
+    Kafka {
+        client: crate::downstream::delivery::kafka::Kafka,
+        topic: String,
+    },
+    #[cfg(feature = "nats")]
+    Nats {
+        client: crate::downstream::delivery::nats::Nats,
+        subject: String,
+    },
+    #[cfg(feature = "elasticsearch")]
+    Elasticsearch {
+        client: crate::downstream::delivery::elasticsearch::Elasticsearch,
+        index: String,
+    },
+    Postgres(tokio::sync::Mutex<crate::commands::replicate::PostgresApplier>),
+}
+
+async fn prepare_replay_sink(sink: Option<&ReplaySink>) -> Result<PreparedSink> {
+    Ok(match sink {
+        None => PreparedSink::Original,
+        Some(ReplaySink::Stdout) => PreparedSink::Stdout,
+        #[cfg(feature = "webhook")]
+        Some(ReplaySink::Webhook(a)) => PreparedSink::Webhook(a.clone()),
+        Some(ReplaySink::Shell(a)) => PreparedSink::Shell(a.clone()),
+        #[cfg(feature = "rabbitmq")]
+        Some(ReplaySink::Rabbitmq(a)) => {
+            let client =
+                crate::downstream::delivery::rabbitmq::Rabbitmq::connect(&a.amqp_url).await?;
+            client.declare_exchange(&a.exchange).await?;
+            PreparedSink::Rabbitmq {
+                client,
+                exchange: a.exchange.clone(),
+                routing_key: a.routing_key.clone(),
+            }
+        }
+        #[cfg(feature = "kafka")]
+        Some(ReplaySink::Kafka(a)) => PreparedSink::Kafka {
+            client: crate::downstream::delivery::kafka::Kafka::connect(&a.brokers)?,
+            topic: a.topic.clone(),
+        },
+        #[cfg(feature = "nats")]
+        Some(ReplaySink::Nats(a)) => {
+            let client = crate::downstream::delivery::nats::Nats::connect(&a.nats_url).await?;
+            if a.create_stream {
+                client.ensure_stream(&a.stream, &a.subject).await?;
+            }
+            PreparedSink::Nats {
+                client,
+                subject: a.subject.clone(),
+            }
+        }
+        #[cfg(feature = "elasticsearch")]
+        Some(ReplaySink::Elasticsearch(a)) => PreparedSink::Elasticsearch {
+            client: crate::downstream::delivery::elasticsearch::Elasticsearch::new(&a.es_url)?,
+            index: a.index.clone(),
+        },
+        Some(ReplaySink::Postgres(a)) => {
+            let args = crate::commands::replicate::PostgresArgs {
+                target_url: Some(a.target_url.clone()),
+                schema_map: a.schema_map.clone(),
+                batch_size: 1,
+                on_conflict: a.on_conflict,
+            };
+            PreparedSink::Postgres(tokio::sync::Mutex::new(
+                crate::commands::replicate::PostgresApplier::connect(&args).await?,
+            ))
+        }
+    })
+}
+
+/// The stable per-event identity a replay carries so receivers dedupe a
+/// redelivered replay: the WAL `event_id` metadata wins, then the stored
+/// idempotency key, then the DLQ record id.
+fn replay_event_id(record: &DlqRecord) -> &str {
+    record
+        .metadata
+        .get("event_id")
+        .map(String::as_str)
+        .or(record.idempotency_key.as_deref())
+        .unwrap_or(&record.id)
+}
+
+/// Parse a DLQ record's payload as a WAL event for `postgres` replay.
+/// Only `replicate` records carry WAL-event payloads; anything else
+/// (consume/listen payloads, contract-unwrapped data) is an error so the
+/// record stays in the DLQ instead of being silently dropped.
+fn replay_wal_event(record: &DlqRecord) -> Result<crate::replication::event::WalEvent> {
+    serde_json::from_value(record.payload.clone()).with_context(|| {
+        format!(
+            "DLQ record {} payload is not a WAL event; postgres replay only \
+             applies replicate records",
+            record.id
+        )
+    })
+}
+
+async fn deliver_to_replay_sink(sink: &PreparedSink, record: &DlqRecord) -> Result<()> {
     match sink {
-        Some(ReplaySink::Stdout) => {
+        PreparedSink::Stdout => {
             println!("{}", serde_json::to_string(&replay_body(record))?);
             Ok(())
         }
         #[cfg(feature = "webhook")]
-        Some(ReplaySink::Webhook(a)) => {
+        PreparedSink::Webhook(a) => {
             let headers: HashMap<String, String> = a.headers.iter().cloned().collect();
             // Retries are handled by replay_records; one attempt here.
             let webhook = crate::downstream::delivery::webhook::Webhook::with_retries(0);
@@ -343,7 +541,7 @@ async fn deliver_to_replay_sink(sink: Option<&ReplaySink>, record: &DlqRecord) -
                 .post(&a.url, &headers, &replay_body(record), Some(key))
                 .await
         }
-        Some(ReplaySink::Shell(a)) => {
+        PreparedSink::Shell(a) => {
             let mut env: HashMap<String, String> = a.envs.iter().cloned().collect();
             let body = replay_body(record);
             env.insert(
@@ -375,7 +573,54 @@ async fn deliver_to_replay_sink(sink: Option<&ReplaySink>, record: &DlqRecord) -
                 .run(&env)
                 .await
         }
-        None => deliver_to_original_sink(record).await,
+        #[cfg(feature = "rabbitmq")]
+        PreparedSink::Rabbitmq {
+            client,
+            exchange,
+            routing_key,
+        } => {
+            let id = replay_event_id(record);
+            let headers = vec![("pgx-event-id".to_string(), id.to_string())];
+            let body = serde_json::to_string(&replay_body(record))?;
+            client
+                .publish_with_message_id(exchange, routing_key, &headers, body.as_bytes(), Some(id))
+                .await
+        }
+        #[cfg(feature = "kafka")]
+        PreparedSink::Kafka { client, topic } => {
+            let id = replay_event_id(record);
+            let headers = vec![("pgx-event-id".to_string(), id.to_string())];
+            let key = record.metadata.get("table").map(String::as_str);
+            let body = serde_json::to_string(&replay_body(record))?;
+            client.send(topic, key, &headers, &body).await
+        }
+        #[cfg(feature = "nats")]
+        PreparedSink::Nats { client, subject } => {
+            let id = replay_event_id(record);
+            let headers = vec![
+                ("pgx-event-id".to_string(), id.to_string()),
+                ("Nats-Msg-Id".to_string(), id.to_string()),
+            ];
+            let body = serde_json::to_string(&replay_body(record))?;
+            client.publish(subject, &headers, body).await
+        }
+        #[cfg(feature = "elasticsearch")]
+        PreparedSink::Elasticsearch { client, index } => {
+            let body = replay_body(record);
+            let doc = if body.is_object() {
+                body
+            } else {
+                serde_json::json!({ "payload": body })
+            };
+            client
+                .push(index, Some(replay_event_id(record)), &doc)
+                .await
+        }
+        PreparedSink::Postgres(applier) => {
+            let event = replay_wal_event(record)?;
+            applier.lock().await.apply_event(&event).await
+        }
+        PreparedSink::Original => deliver_to_original_sink(record).await,
     }
 }
 
@@ -406,7 +651,11 @@ async fn deliver_to_original_sink(record: &DlqRecord) -> Result<()> {
     anyhow::bail!(
         "Cannot replay DLQ record {} to its original '{}' sink: credentials are \
          not stored in the DLQ. Specify a replay sink, e.g. \
-         `pgx dlq replay webhook --url <url>`, `pgx dlq replay shell --command <cmd>`, \
+         `pgx dlq replay webhook --url <url>`, `pgx dlq replay rabbitmq`, \
+         `pgx dlq replay kafka`, `pgx dlq replay nats`, \
+         `pgx dlq replay elasticsearch`, \
+         `pgx dlq replay postgres --target-url <url>`, \
+         `pgx dlq replay shell --command <cmd>`, \
          or `pgx dlq replay stdout`",
         record.id,
         record.sink_kind
@@ -498,6 +747,375 @@ mod tests {
         assert_eq!(records[0].replay_attempts, 1);
         assert!(records[0].last_error.contains("still down"));
         assert_eq!(records[0].idempotency_key.as_deref(), Some("msg-42"));
+    }
+
+    #[test]
+    fn replay_event_id_prefers_wal_event_id_then_key_then_record() {
+        let with_meta = DlqRecord::new("replicate", "kafka", json!({}), 4, "down")
+            .with_idempotency_key(Some("replicate:0/1#0:kafka".to_string()))
+            .with_metadata("event_id", "0/1#0");
+        assert_eq!(replay_event_id(&with_meta), "0/1#0");
+        let key_only = DlqRecord::new("consume", "nats", json!({}), 4, "down")
+            .with_idempotency_key(Some("msg-42".to_string()));
+        assert_eq!(replay_event_id(&key_only), "msg-42");
+        let bare = DlqRecord::new("consume", "rabbitmq", json!({}), 4, "down");
+        assert_eq!(replay_event_id(&bare), bare.id);
+    }
+
+    /// ES replay indexes under the stable event id as `_id`, so replaying
+    /// twice overwrites instead of duplicating. Mock ES captures the
+    /// `_bulk` request body.
+    #[cfg(feature = "elasticsearch")]
+    #[tokio::test]
+    async fn elasticsearch_replay_uses_stable_doc_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut need = None;
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if need.is_none() {
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(pos) = text.find("\r\n\r\n") {
+                        let len: usize = text[..pos]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        need = Some(pos + 4 + len);
+                    }
+                }
+                if need.is_some_and(|need| buf.len() >= need) {
+                    break;
+                }
+            }
+            let body = r#"{"errors":false,"items":[{"index":{"status":201}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+        });
+
+        let sink = prepare_replay_sink(Some(&ReplaySink::Elasticsearch(ReplayElasticsearchArgs {
+            es_url: format!("http://{addr}"),
+            index: "pgx-events".to_string(),
+        })))
+        .await
+        .unwrap();
+        let record = DlqRecord::new("replicate", "elasticsearch", json!({"id": 7}), 4, "down")
+            .with_metadata("event_id", "0/1A2B#0");
+        deliver_to_replay_sink(&sink, &record).await.unwrap();
+        let request = rx.await.unwrap();
+        assert!(
+            request.contains(r#""_id":"0/1A2B#0""#),
+            "bulk request must carry stable _id: {request}"
+        );
+        assert!(request.contains(r#""_index":"pgx-events""#));
+    }
+
+    fn insert_record() -> DlqRecord {
+        DlqRecord::new(
+            "replicate",
+            "webhook",
+            json!({"op": "insert", "event_id": "0/1#0", "rel_id": 1,
+                   "schema": "public", "table": "orders",
+                   "new": {"id": "1", "status": "new"}}),
+            4,
+            "down",
+        )
+    }
+
+    /// Postgres replay goes through the applier SQL layer: INSERTs carry
+    /// ON CONFLICT DO NOTHING by default, so replaying the same record
+    /// twice (crash after apply, before DLQ removal) is a no-op.
+    #[test]
+    fn postgres_replay_insert_is_idempotent_by_default() {
+        use crate::commands::replicate::{statement_for, OnConflict, SchemaMap};
+        let event = replay_wal_event(&insert_record()).unwrap();
+        let sql = statement_for(&event, &SchemaMap::new(), OnConflict::DoNothing)
+            .unwrap()
+            .expect("insert must produce a statement");
+        assert!(sql.contains("ON CONFLICT DO NOTHING"), "sql: {sql}");
+        let strict = statement_for(&event, &SchemaMap::new(), OnConflict::Error)
+            .unwrap()
+            .unwrap();
+        assert!(!strict.contains("ON CONFLICT"), "sql: {strict}");
+    }
+
+    /// Non-WAL payloads and unapplicable DML fail loudly so the record
+    /// stays in the DLQ; boundary events are a no-op success.
+    #[test]
+    fn postgres_replay_rejects_non_wal_and_unapplicable() {
+        use crate::commands::replicate::{statement_for, OnConflict, SchemaMap};
+        let consume = DlqRecord::new("consume", "webhook", json!({"a": 1}), 4, "down");
+        assert!(replay_wal_event(&consume).is_err());
+
+        let update_no_old = DlqRecord::new(
+            "replicate",
+            "webhook",
+            json!({"op": "update", "rel_id": 1, "schema": "public",
+                   "table": "orders", "new": {"id": "1", "status": "paid"}}),
+            4,
+            "down",
+        );
+        let event = replay_wal_event(&update_no_old).unwrap();
+        let err = statement_for(&event, &SchemaMap::new(), OnConflict::DoNothing).unwrap_err();
+        assert!(err.to_string().contains("WHERE"), "err: {err}");
+
+        let begin = DlqRecord::new(
+            "replicate",
+            "webhook",
+            json!({"op": "begin", "lsn": "0/1", "commit_time": 0, "xid": 1}),
+            4,
+            "down",
+        );
+        let event = replay_wal_event(&begin).unwrap();
+        assert!(
+            statement_for(&event, &SchemaMap::new(), OnConflict::DoNothing)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Real-target proof, run when PGX_TEST_TARGET_URL points at a
+    /// throwaway PostgreSQL (CI service or local host process).
+    #[tokio::test]
+    async fn postgres_replay_against_real_postgres() {
+        let Ok(url) = std::env::var("PGX_TEST_TARGET_URL") else {
+            return;
+        };
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .expect("connect PGX_TEST_TARGET_URL");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS public.pgx_dlq_replay_test; \
+                 CREATE TABLE public.pgx_dlq_replay_test \
+                 (id int PRIMARY KEY, status text)",
+            )
+            .await
+            .unwrap();
+
+        let sink = prepare_replay_sink(Some(&ReplaySink::Postgres(ReplayPostgresArgs {
+            target_url: url,
+            schema_map: vec!["public.orders=public.pgx_dlq_replay_test".to_string()],
+            on_conflict: crate::commands::replicate::OnConflict::DoNothing,
+        })))
+        .await
+        .unwrap();
+        let record = insert_record();
+        deliver_to_replay_sink(&sink, &record).await.unwrap();
+        // Crash after apply, before DLQ removal: same record again.
+        deliver_to_replay_sink(&sink, &record).await.unwrap();
+
+        let row = client
+            .query_one("SELECT count(*) FROM public.pgx_dlq_replay_test", &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 1);
+        client
+            .batch_execute("DROP TABLE public.pgx_dlq_replay_test")
+            .await
+            .unwrap();
+    }
+
+    /// Real-broker proof, run when PGX_TEST_AMQP_URL points at a
+    /// throwaway RabbitMQ (CI service or local host process). Replaying
+    /// the same record twice (crash after publish, before DLQ removal)
+    /// must carry the same AMQP message_id and pgx-event-id header both
+    /// times, so `consume --idempotent` can dedupe the redelivery.
+    #[cfg(feature = "rabbitmq")]
+    #[tokio::test]
+    async fn rabbitmq_replay_against_real_broker() {
+        use lapin::{
+            options::{
+                BasicGetOptions, ExchangeDeclareOptions, QueueBindOptions, QueueDeclareOptions,
+            },
+            types::{AMQPValue, FieldTable, ShortString},
+            Connection, ConnectionProperties, ExchangeKind,
+        };
+        let Ok(url) = std::env::var("PGX_TEST_AMQP_URL") else {
+            return;
+        };
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let exchange = format!("pgx-test-{suffix}");
+        let queue = format!("pgx-test-q-{suffix}");
+        let routing_key = "pgx.wal".to_string();
+
+        let conn = Connection::connect(&url, ConnectionProperties::default())
+            .await
+            .expect("connect PGX_TEST_AMQP_URL");
+        let channel = conn.create_channel().await.unwrap();
+        channel
+            .exchange_declare(
+                &exchange,
+                ExchangeKind::Topic,
+                ExchangeDeclareOptions {
+                    durable: true,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .unwrap();
+        channel
+            .queue_declare(
+                &queue,
+                QueueDeclareOptions {
+                    auto_delete: true,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .unwrap();
+        channel
+            .queue_bind(
+                &queue,
+                &exchange,
+                &routing_key,
+                QueueBindOptions::default(),
+                FieldTable::default(),
+            )
+            .await
+            .unwrap();
+
+        let sink = prepare_replay_sink(Some(&ReplaySink::Rabbitmq(ReplayRabbitmqArgs {
+            amqp_url: url,
+            exchange: exchange.clone(),
+            routing_key,
+        })))
+        .await
+        .unwrap();
+        let record = DlqRecord::new("replicate", "rabbitmq", json!({"id": 7}), 4, "down")
+            .with_metadata("event_id", "0/1A2B#0");
+        deliver_to_replay_sink(&sink, &record).await.unwrap();
+        deliver_to_replay_sink(&sink, &record).await.unwrap();
+
+        for _ in 0..2 {
+            let msg = channel
+                .basic_get(&queue, BasicGetOptions { no_ack: true })
+                .await
+                .unwrap()
+                .expect("replayed message must be in the queue");
+            assert_eq!(
+                msg.delivery
+                    .properties
+                    .message_id()
+                    .as_ref()
+                    .map(|s| s.as_str()),
+                Some("0/1A2B#0")
+            );
+            let headers = msg.delivery.properties.headers().as_ref().expect("headers");
+            match headers.inner().get(&ShortString::from("pgx-event-id")) {
+                Some(AMQPValue::LongString(v)) => {
+                    assert_eq!(String::from_utf8_lossy(v.as_bytes()), "0/1A2B#0")
+                }
+                other => panic!("unexpected pgx-event-id header: {other:?}"),
+            }
+        }
+        channel
+            .queue_delete(&queue, Default::default())
+            .await
+            .unwrap();
+        channel
+            .exchange_delete(&exchange, Default::default())
+            .await
+            .unwrap();
+    }
+
+    /// Real-service proof, run when PGX_TEST_ES_URL points at a
+    /// throwaway Elasticsearch. Replaying the same record twice must
+    /// leave exactly one document: the stable event id is the `_id`.
+    #[cfg(feature = "elasticsearch")]
+    #[tokio::test]
+    async fn elasticsearch_replay_against_real_broker() {
+        let Ok(url) = std::env::var("PGX_TEST_ES_URL") else {
+            return;
+        };
+        let index = format!("pgx-test-{}", uuid::Uuid::new_v4().simple());
+        let sink = prepare_replay_sink(Some(&ReplaySink::Elasticsearch(ReplayElasticsearchArgs {
+            es_url: url.clone(),
+            index: index.clone(),
+        })))
+        .await
+        .unwrap();
+        let record = DlqRecord::new("replicate", "elasticsearch", json!({"id": 7}), 4, "down")
+            .with_metadata("event_id", "0/1A2B#0");
+        deliver_to_replay_sink(&sink, &record).await.unwrap();
+        deliver_to_replay_sink(&sink, &record).await.unwrap();
+
+        let http = reqwest::Client::new();
+        http.post(format!("{url}/{index}/_refresh"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let count: Value = http
+            .get(format!("{url}/{index}/_count"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(count["count"], json!(1), "count body: {count}");
+        let _ = http.delete(format!("{url}/{index}")).send().await;
+    }
+
+    /// Real-broker proof, run when PGX_TEST_NATS_URL points at a
+    /// throwaway NATS with JetStream. Replaying the same record twice
+    /// inside the duplicate window must store one message: the stable
+    /// event id rides in `Nats-Msg-Id`.
+    #[cfg(feature = "nats")]
+    #[tokio::test]
+    async fn nats_replay_against_real_broker() {
+        let Ok(url) = std::env::var("PGX_TEST_NATS_URL") else {
+            return;
+        };
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let stream = format!("pgx-test-{suffix}");
+        let subject = format!("pgx.test.{suffix}");
+        let sink = prepare_replay_sink(Some(&ReplaySink::Nats(ReplayNatsArgs {
+            nats_url: url.clone(),
+            subject,
+            create_stream: true,
+            stream: stream.clone(),
+        })))
+        .await
+        .unwrap();
+        let record = DlqRecord::new("replicate", "nats", json!({"id": 7}), 4, "down")
+            .with_metadata("event_id", "0/1A2B#0");
+        deliver_to_replay_sink(&sink, &record).await.unwrap();
+        deliver_to_replay_sink(&sink, &record).await.unwrap();
+
+        let client = async_nats::connect(&url).await.unwrap();
+        let jetstream = async_nats::jetstream::new(client);
+        let mut handle = jetstream.get_stream(&stream).await.unwrap();
+        let info = handle.info().await.unwrap();
+        assert_eq!(info.state.messages, 1, "duplicate window must dedupe");
+        jetstream.delete_stream(&stream).await.unwrap();
     }
 
     #[test]

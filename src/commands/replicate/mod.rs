@@ -67,9 +67,12 @@
 //! ```
 
 mod applier;
+#[cfg(test)]
+mod bench;
 mod filter;
 #[cfg(feature = "iceberg")]
 mod iceberg;
+mod metrics;
 #[cfg(feature = "parquet")]
 mod parquet;
 mod sinks;
@@ -116,10 +119,12 @@ use crate::utils::config::{
     merge_bool, merge_opt, merge_vec, Connection, DlqConfig, DownstreamSinkKind,
 };
 use crate::utils::session_loop::{self, ReconnectConfig, SessionExit};
-use crate::utils::signal::{parse_key_val, shutdown_signal};
+use crate::utils::signal::{parse_key_val, spawn_shutdown_watcher, until_shutdown};
 use crate::utils::tls;
 
-use self::applier::PostgresApplier;
+pub(crate) use self::applier::PostgresApplier;
+#[cfg(test)]
+pub(crate) use self::applier::{statement_for, SchemaMap};
 use self::filter::RowFilter;
 use self::replicate_session::{Applier, ReplicateSession, ReplicateSessionConfig};
 use self::sinks::build_fan_out_sink;
@@ -180,6 +185,34 @@ pub struct ReplicateArgs {
     #[arg(long)]
     pub snapshot: bool,
 
+    /// Partial backfill (repeatable): before streaming resumes from the
+    /// existing slot position, re-send the matching rows of one published
+    /// table as insert events marked "snapshot": true, with the same
+    /// stable event_id a snapshot copy would derive.
+    /// Format: [schema.]table[:WHERE-expression]
+    /// Examples: --backfill "public.orders:id > 1000"
+    ///           --backfill "public.users"
+    /// The WHERE expression is raw SQL (operator-supplied, like a
+    /// publication row filter) and is ANDed with the publication's own
+    /// row filter. The slot is not created, reset, or advanced by the
+    /// backfill; rows changed around it can also arrive via WAL, so
+    /// downstream must dedupe on event_id / primary key (idempotent
+    /// sinks converge). Cannot be combined with --snapshot,
+    /// --reset-slot, --temporary, or --start-lsn.
+    #[arg(long = "backfill")]
+    pub backfill: Vec<String>,
+
+    /// Resumable backfill cursor file (requires --backfill): rows copy in
+    /// primary-key order and the last delivered key per table is recorded
+    /// in this JSON file at chunk boundaries, so an interrupted backfill
+    /// resumes after the cursor instead of restarting. Tables must publish
+    /// their primary key. The file is deleted when the backfill completes;
+    /// delete it manually to restart from the beginning. Progress with an
+    /// ETA is logged per chunk. Do not change --backfill/--where rules
+    /// between resume runs.
+    #[arg(long = "backfill-state", env = "PGX_BACKFILL_STATE")]
+    pub backfill_state: Option<std::path::PathBuf>,
+
     /// Slot health poll interval in seconds (default 60, 0 disables).
     /// Logs confirmed_flush_lsn / restart_lsn / retained WAL / lag.
     #[arg(long)]
@@ -197,6 +230,13 @@ pub struct ReplicateArgs {
     #[arg(long)]
     pub slot_auto_drop: bool,
 
+    /// Serve Prometheus metrics + health probes on this address
+    /// (e.g. 127.0.0.1:9464): GET /metrics, /healthz (liveness),
+    /// /readyz (200 only while streaming). Unset = no endpoint.
+    /// Slot lag/retained-WAL gauges come from the slot health monitor.
+    #[arg(long = "metrics-addr", env = "PGX_METRICS_ADDR")]
+    pub metrics_addr: Option<std::net::SocketAddr>,
+
     /// Maximum consecutive reconnect attempts before giving up (0 = infinite, default 0).
     #[arg(long, env = "PGX_REPLICATE_MAX_RECONNECT_ATTEMPTS")]
     pub max_reconnect_attempts: Option<u32>,
@@ -208,6 +248,15 @@ pub struct ReplicateArgs {
     /// Maximum reconnect delay cap in milliseconds (default 60000).
     #[arg(long, env = "PGX_REPLICATE_RECONNECT_MAX_MS")]
     pub reconnect_max_ms: Option<u64>,
+
+    /// Capacity (events) of the bounded buffer between the WAL streaming
+    /// worker and the delivery loop (default 8192, minimum 1). When the
+    /// buffer is full the worker blocks, so a slow sink backpressures
+    /// PostgreSQL (slot lag grows) instead of dropping events or growing
+    /// memory. Bounds event count, not bytes. Lower it to cap memory with
+    /// large rows; raise it to absorb bursts. See docs/backpressure.md.
+    #[arg(long = "buffer-events", env = "PGX_BUFFER_EVENTS")]
+    pub buffer_events: Option<usize>,
 
     /// Row-level WHERE filters (repeatable).
     /// Format: [schema.table:]expression
@@ -231,6 +280,14 @@ pub struct ReplicateArgs {
     /// Example: --rename "public.orders:order_id=id,customer_name=name"
     #[arg(long = "rename")]
     pub rename: Vec<String>,
+
+    /// Column anonymization rules (repeatable).
+    /// Format: [schema.table:]col[=hash|redact],... (bare col = hash)
+    /// hash = deterministic SHA-256 hex (equal values stay equal);
+    /// redact = fixed "***". NULL values are left as NULL.
+    /// Example: --mask-cols "public.users:email,ssn=redact"
+    #[arg(long = "mask-cols")]
+    pub mask_cols: Vec<String>,
 
     /// Additional sinks for fan-out (repeatable).
     /// Format: type:key=val,key=val,...
@@ -390,6 +447,35 @@ pub struct NatsArgs {
     pub nats_create_stream: bool,
 }
 
+/// What the PostgreSQL applier does when an INSERT hits a unique-index
+/// conflict on the target.
+///
+/// Delivery is at-least-once: if pgx crashes (or the connection drops) after
+/// the target transaction committed but before the source LSN was
+/// acknowledged, the same source transaction is redelivered and its INSERTs
+/// collide with the rows already applied. `do-nothing` (the default) makes
+/// that redelivery a no-op via `ON CONFLICT DO NOTHING`, so the stream
+/// converges instead of wedging on the primary key. `error` restores strict
+/// plain-INSERT behaviour for targets that must surface every conflict —
+/// at the cost of a redelivered transaction failing (and retrying) forever.
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug, Default)]
+pub enum OnConflict {
+    #[default]
+    DoNothing,
+    Error,
+}
+
+impl OnConflict {
+    /// Parse the config-file spelling (`do-nothing` / `error`).
+    pub fn from_config_str(s: &str) -> Option<Self> {
+        match s {
+            "do-nothing" => Some(Self::DoNothing),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Args)]
 pub struct PostgresArgs {
     /// Target PostgreSQL connection URL.
@@ -406,6 +492,13 @@ pub struct PostgresArgs {
     /// only bounds memory, never splits a transaction.
     #[arg(long, default_value = "1000")]
     pub batch_size: u32,
+
+    /// INSERT conflict behaviour on the target. `do-nothing` (default)
+    /// appends ON CONFLICT DO NOTHING so at-least-once redelivery of an
+    /// already-applied transaction is a no-op; `error` uses plain INSERTs
+    /// and fails the target transaction on any unique conflict.
+    #[arg(long = "on-conflict", value_enum, default_value_t = OnConflict::DoNothing)]
+    pub on_conflict: OnConflict,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -440,6 +533,8 @@ pub async fn run(
     let mut config_filters: Vec<String> = Vec::new();
     let mut config_drop_cols: Vec<String> = Vec::new();
     let mut config_rename: Vec<String> = Vec::new();
+    let mut config_mask_cols: Vec<String> = Vec::new();
+    let mut config_backfill: Vec<String> = Vec::new();
     if let Some(cfg) = conn.and_then(|c| c.replicate.as_ref()) {
         merge_opt(&mut args.slot, &cfg.slot);
         merge_vec(&mut args.publications, &cfg.publications);
@@ -462,12 +557,20 @@ pub async fn run(
             &cfg.max_retained_wal_bytes,
         );
         merge_bool(&mut args.slot_auto_drop, cfg.slot_auto_drop);
+        if args.metrics_addr.is_none() {
+            if let Some(addr) = &cfg.metrics_addr {
+                args.metrics_addr = Some(addr.parse().with_context(|| {
+                    format!("Invalid metrics_addr '{addr}' in config (expected host:port)")
+                })?);
+            }
+        }
         merge_opt(
             &mut args.max_reconnect_attempts,
             &cfg.max_reconnect_attempts,
         );
         merge_opt(&mut args.reconnect_base_ms, &cfg.reconnect_base_ms);
         merge_opt(&mut args.reconnect_max_ms, &cfg.reconnect_max_ms);
+        merge_opt(&mut args.buffer_events, &cfg.buffer_events);
 
         // Merge downstream sink defaults from config into CLI subcommand args.
         if let Some(sink_cfg) = &cfg.sink {
@@ -533,7 +636,7 @@ pub async fn run(
                         target_url,
                         schema_map,
                         batch_size,
-                        ..
+                        on_conflict,
                     },
                 ) => {
                     merge_opt(&mut a.target_url, &Some(target_url.clone()));
@@ -545,6 +648,13 @@ pub async fn run(
                     if let Some(bs) = batch_size {
                         a.batch_size = *bs;
                     }
+                    if let Some(oc) = on_conflict {
+                        a.on_conflict = OnConflict::from_config_str(oc).with_context(|| {
+                            format!(
+                                "Invalid on_conflict '{oc}' in config (expected do-nothing|error)"
+                            )
+                        })?;
+                    }
                 }
                 _ => {}
             }
@@ -554,6 +664,17 @@ pub async fn run(
         config_filters = cfg.filters.clone();
         config_drop_cols = cfg.drop_cols.clone();
         config_rename = cfg.rename.clone();
+        config_mask_cols = cfg.mask_cols.clone();
+        config_backfill = cfg.backfill.clone();
+        if args.backfill_state.is_none() {
+            if let Some(path) = &cfg.backfill_state {
+                args.backfill_state = Some(std::path::PathBuf::from(path));
+            }
+        }
+    }
+
+    if args.buffer_events == Some(0) {
+        bail!("--buffer-events must be at least 1 (got 0)");
     }
 
     let row_filter = RowFilter::from_sources(&config_filters, &args.filters)?;
@@ -564,8 +685,10 @@ pub async fn run(
     let transforms = ColumnTransforms::from_sources(
         &config_drop_cols,
         &config_rename,
+        &config_mask_cols,
         &args.drop_cols,
         &args.rename,
+        &args.mask_cols,
     )?;
     if !transforms.is_empty() {
         info!("Column transforms active");
@@ -585,6 +708,43 @@ pub async fn run(
             "--snapshot cannot be combined with --start-lsn: the snapshot defines the ",
             "start position (the slot's consistent point)"
         ));
+    }
+    // CLI --backfill wins over config, like the other repeatable rules.
+    let backfill_specs = snapshot::parse_backfill_specs(if args.backfill.is_empty() {
+        &config_backfill
+    } else {
+        &args.backfill
+    })?;
+    if !backfill_specs.is_empty() {
+        if args.snapshot {
+            bail!(concat!(
+                "--backfill cannot be combined with --snapshot: the initial snapshot ",
+                "already copies every published row; backfill is for re-sending a ",
+                "subset of an existing stream"
+            ));
+        }
+        if args.reset_slot {
+            bail!(concat!(
+                "--backfill cannot be combined with --reset-slot: resetting loses the ",
+                "stream position the backfill is meant to leave untouched; redo the ",
+                "initial sync with --reset-slot --snapshot instead"
+            ));
+        }
+        if args.temporary {
+            bail!(concat!(
+                "--backfill cannot be combined with --temporary: a temporary slot has ",
+                "no durable stream position to resume after the backfill"
+            ));
+        }
+        if args.start_lsn.is_some() {
+            bail!(concat!(
+                "--backfill cannot be combined with --start-lsn: backfill resumes ",
+                "from the slot's confirmed position"
+            ));
+        }
+    }
+    if args.backfill_state.is_some() && backfill_specs.is_empty() {
+        bail!("--backfill-state requires --backfill");
     }
     if args.slot_auto_drop && args.max_retained_wal_bytes.is_none() {
         bail!("--slot-auto-drop requires --max-retained-wal-bytes");
@@ -606,6 +766,21 @@ pub async fn run(
     let reconnect_base_ms = args.reconnect_base_ms.unwrap_or(1000);
     let reconnect_max_ms = args.reconnect_max_ms.unwrap_or(60000);
     let sink = build_fan_out_sink(&args, &config_additional_sinks).await?;
+
+    // Ops endpoint (opt-in): bound before snapshot/streaming so liveness
+    // works during the initial copy; readiness flips when a session runs.
+    let metrics: Option<Arc<metrics::Metrics>> =
+        args.metrics_addr.map(|_| Arc::new(metrics::Metrics::new()));
+    let metrics_handle = match (args.metrics_addr, &metrics) {
+        (Some(addr), Some(m)) => Some(metrics::spawn_server(addr, m.clone()).await?.1),
+        _ => None,
+    };
+
+    // Shutdown handlers installed before the snapshot/backfill phases so a
+    // SIGTERM during the initial copy is handled cooperatively (slot
+    // dropped / backfill cursor kept) instead of killing the process
+    // mid-copy; the same watcher feeds the streaming session loop.
+    let shutdown_rx = spawn_shutdown_watcher();
 
     // ── Initialize PostgresApplier if Postgres sink is selected ─────────────
     let pg_applier: Option<PostgresApplier> = match &args.downstream {
@@ -667,6 +842,9 @@ pub async fn run(
         start_lsn: initial_lsn,
         temporary: args.temporary,
         use_tls,
+        buffer_events: args
+            .buffer_events
+            .unwrap_or(crate::replication::client::DEFAULT_BUFFER_EVENTS),
         ..Default::default()
     };
 
@@ -684,6 +862,9 @@ pub async fn run(
     // retry/dead-letter treatment as streamed events.
     let dlq = args.dlq.resolve(dlq_cfg);
     let dlq_store = dlq.store;
+    if let (Some(m), Some(store)) = (&metrics, &dlq_store) {
+        m.set_dlq_store(store.clone());
+    }
     let retry_policy = dlq.retry;
 
     // Slot lifecycle (once, before the retry loop).
@@ -726,8 +907,9 @@ pub async fn run(
             applier: &pg_applier,
             dlq: &dlq_store,
             retry: retry_policy,
+            metrics: &metrics,
         };
-        let copy_result = async {
+        let copy_result = until_shutdown(&shutdown_rx, async {
             let connector = tls::build_tls(use_tls)?;
             let (mut copy_client, copy_conn) = tokio_postgres::connect(&base_url, connector)
                 .await
@@ -739,22 +921,41 @@ pub async fn run(
             });
             snapshot::copy_snapshot(
                 &mut copy_client,
-                &snap_slot.snapshot_name,
-                snap_slot.consistent_point,
+                Some(&snap_slot.snapshot_name),
+                Some(snap_slot.consistent_point),
                 &args.publications,
+                None,
+                None,
                 &delivery,
             )
             .await
-        }
+        })
         .await;
         match copy_result {
-            Ok(rows) => {
+            None => {
+                // Stop requested mid-copy: same recovery as a copy failure.
+                // Dropping the slot lets a plain rerun redo the initial
+                // sync; keeping it would stream from the consistent point
+                // with only part of the snapshot delivered.
+                warn!(slot = %slot_name, "Shutdown during snapshot copy; dropping the new slot so a rerun redoes the initial sync");
+                if let Err(drop_err) = slot::drop_slot(&mgmt_client, &slot_name).await {
+                    warn!(error = %drop_err, "Failed to drop slot after interrupted snapshot");
+                }
+                if let Err(e) = sink.flush().await {
+                    warn!(error = %e, "Failed to flush sink on shutdown");
+                }
+                if let Some(handle) = &metrics_handle {
+                    handle.abort();
+                }
+                return Ok(());
+            }
+            Some(Ok(rows)) => {
                 info!(
                     rows,
                     "Snapshot copy complete; streaming from consistent point"
                 );
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 // The slot was created by this run and nothing has streamed
                 // yet; drop it so a plain retry can redo the initial sync.
                 warn!(slot = %slot_name, "Snapshot copy failed; dropping the new slot");
@@ -774,6 +975,80 @@ pub async fn run(
     }
     info!(slot = %slot_name, "Slot ready");
 
+    // Partial backfill: re-send the requested subsets, then stream from
+    // the slot's confirmed position as usual. The slot is neither created
+    // nor advanced here; on failure the run aborts before streaming, and
+    // a retry re-sends the same rows under the same stable event_ids.
+    if !backfill_specs.is_empty() {
+        snapshot::ensure_publications_exist(&mgmt_client, &args.publications).await?;
+        info!(
+            tables = backfill_specs.len(),
+            "Partial backfill: re-sending matching rows before streaming resumes"
+        );
+        let delivery = snapshot::SnapshotDelivery {
+            config: &session_config,
+            row_filter: &row_filter,
+            transforms: &transforms,
+            sink: &sink,
+            applier: &pg_applier,
+            dlq: &dlq_store,
+            retry: retry_policy,
+            metrics: &metrics,
+        };
+        let started = std::time::Instant::now();
+        let connector = tls::build_tls(use_tls)?;
+        let (mut copy_client, copy_conn) = tokio_postgres::connect(&base_url, connector)
+            .await
+            .context("Failed to connect for backfill copy")?;
+        tokio::spawn(async move {
+            if let Err(e) = copy_conn.await {
+                error!(error = %e, "Backfill copy connection error");
+            }
+        });
+        let copy_result = until_shutdown(
+            &shutdown_rx,
+            snapshot::copy_snapshot(
+                &mut copy_client,
+                None,
+                None,
+                &args.publications,
+                Some(&backfill_specs),
+                args.backfill_state.as_deref(),
+                &delivery,
+            ),
+        )
+        .await;
+        let Some(copy_result) = copy_result else {
+            // Stop requested mid-backfill: the slot was never touched and
+            // the --backfill-state cursor (if any) still points at the
+            // last fully delivered chunk, so a rerun resumes; without a
+            // state file the rerun re-sends under the same event_ids.
+            warn!("Shutdown during partial backfill; slot untouched, rerun to resume/re-send");
+            if let Err(e) = sink.flush().await {
+                warn!(error = %e, "Failed to flush sink on shutdown");
+            }
+            if let Some(handle) = &metrics_handle {
+                handle.abort();
+            }
+            return Ok(());
+        };
+        let rows = copy_result.context(
+            "backfill copy failed (slot untouched; rows already delivered will be \
+             re-sent on retry under the same event_ids)",
+        )?;
+        let elapsed = started.elapsed();
+        info!(
+            rows,
+            elapsed_secs = elapsed.as_secs_f64(),
+            rows_per_sec = if elapsed.as_secs_f64() > 0.0 {
+                rows as f64 / elapsed.as_secs_f64()
+            } else {
+                0.0
+            },
+            "Partial backfill complete; streaming from slot position"
+        );
+    }
+
     // Startup slot health check (lost = fatal, unreserved/over-ceiling =
     // warn) and the background monitor. Temporary slots do not exist yet at
     // this point; the monitor picks them up once streaming creates them.
@@ -781,7 +1056,12 @@ pub async fn run(
         slot_monitor::check_slot_at_startup(&mgmt_client, &monitor_cfg).await?;
     }
     let monitor_handle = if slot_health_interval_secs > 0 {
-        Some(slot_monitor::spawn(base_url.clone(), use_tls, monitor_cfg))
+        Some(slot_monitor::spawn(
+            base_url.clone(),
+            use_tls,
+            monitor_cfg,
+            metrics.clone(),
+        ))
     } else {
         None
     };
@@ -809,6 +1089,7 @@ pub async fn run(
             let resume_lsn = resume_lsn.clone();
             let pg_applier = pg_applier.clone();
             let dlq_store = dlq_store.clone();
+            let metrics = metrics.clone();
 
             async move {
                 let mut shutdown = shutdown;
@@ -840,16 +1121,27 @@ pub async fn run(
                     resume_lsn,
                     dlq_store,
                     retry_policy,
+                    metrics,
                 );
                 session.run(&mut repl_client, &mut shutdown).await
             }
         },
-        shutdown_signal(),
+        {
+            let mut rx = shutdown_rx.clone();
+            async move {
+                if !*rx.borrow() {
+                    let _ = rx.changed().await;
+                }
+            }
+        },
         &reconnect,
     )
     .await;
 
     if let Some(handle) = monitor_handle {
+        handle.abort();
+    }
+    if let Some(handle) = metrics_handle {
         handle.abort();
     }
     session_result?;

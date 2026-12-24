@@ -37,6 +37,13 @@ use super::{
 // Configuration
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Default capacity (events) of the bounded channel between the WAL
+/// streaming worker and the delivery loop. When full, the worker blocks
+/// on send, so backpressure propagates to PostgreSQL instead of dropping
+/// events or growing memory without bound. This bounds event *count*,
+/// not bytes: a few very large (TOAST) rows can still be large.
+pub const DEFAULT_BUFFER_EVENTS: usize = 8192;
+
 #[derive(Clone)]
 pub struct ReplicationConfig {
     pub host: String,
@@ -89,7 +96,7 @@ impl Default for ReplicationConfig {
             use_tls: false,
             status_interval_secs: 10,
             idle_wakeup_secs: 10,
-            buffer_events: 8192,
+            buffer_events: DEFAULT_BUFFER_EVENTS,
         }
     }
 }
@@ -174,6 +181,11 @@ pub struct ReplicationClient {
 impl ReplicationClient {
     /// Connect and start the background streaming worker.
     pub async fn connect(cfg: ReplicationConfig) -> anyhow::Result<Self> {
+        if cfg.buffer_events == 0 {
+            anyhow::bail!(
+                "buffer_events must be at least 1 (got 0); a zero-capacity                  channel would panic and can never make progress"
+            );
+        }
         let (tx, rx) = mpsc::channel(cfg.buffer_events);
         let progress = Arc::new(SharedProgress::new(cfg.start_lsn));
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -705,12 +717,24 @@ fn parse_data_row(payload: &[u8]) -> ReplResult<Vec<Option<String>>> {
         *pos += n;
         Ok(slice)
     };
-    let nfields = i16::from_be_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+    let nfields_raw = i16::from_be_bytes(take(&mut pos, 2)?.try_into().unwrap());
+    // Negative counts cast to usize would drive a giant with_capacity;
+    // each field also needs at least its 4-byte length on the wire.
+    if nfields_raw < 0 || nfields_raw as usize > (payload.len() - pos) / 4 {
+        return Err(ReplError::Protocol(format!(
+            "invalid DataRow field count: {nfields_raw}"
+        )));
+    }
+    let nfields = nfields_raw as usize;
     let mut fields = Vec::with_capacity(nfields);
     for _ in 0..nfields {
         let len = i32::from_be_bytes(take(&mut pos, 4)?.try_into().unwrap());
-        if len < 0 {
+        if len == -1 {
             fields.push(None);
+        } else if len < 0 {
+            return Err(ReplError::Protocol(format!(
+                "invalid DataRow column length: {len}"
+            )));
         } else {
             let bytes = take(&mut pos, len as usize)?;
             fields.push(Some(String::from_utf8_lossy(bytes).into_owned()));
@@ -754,13 +778,10 @@ async fn negotiate_tls(
         }
     }
 
-    let config = rustls::ClientConfig::builder()
-        .with_safe_defaults()
-        .with_root_certificates(crate::utils::tls::build_root_store())
-        .with_no_client_auth();
+    let config = crate::utils::tls::client_config();
 
     let connector = RustlsTlsConnector::from(Arc::new(config));
-    let domain = rustls::ServerName::try_from(cfg.host.as_str())
+    let domain = rustls::pki_types::ServerName::try_from(cfg.host.clone())
         .map_err(|e| ReplError::Protocol(format!("invalid TLS server name: {e}")))?;
 
     connector
@@ -785,11 +806,13 @@ pub struct SnapshotSlot {
 }
 
 // Held only to keep the exporting connection alive; never read.
+// Boxed: the TLS variant is ~856 bytes inline (clippy::large_enum_variant
+// under --all-features), and this is only ever held, never matched on.
 #[allow(dead_code)]
 enum SnapshotConn {
-    Plain(ReplicationProtocol<TcpStream>),
+    Plain(Box<ReplicationProtocol<TcpStream>>),
     #[cfg(feature = "tls")]
-    Tls(ReplicationProtocol<tokio_rustls::client::TlsStream<TcpStream>>),
+    Tls(Box<ReplicationProtocol<tokio_rustls::client::TlsStream<TcpStream>>>),
 }
 
 impl SnapshotSlot {
@@ -814,7 +837,7 @@ impl SnapshotSlot {
             return Ok(Self {
                 snapshot_name,
                 consistent_point,
-                _conn: SnapshotConn::Tls(proto),
+                _conn: SnapshotConn::Tls(Box::new(proto)),
                 _stop_tx: stop_tx,
             });
         }
@@ -833,7 +856,7 @@ impl SnapshotSlot {
         Ok(Self {
             snapshot_name,
             consistent_point,
-            _conn: SnapshotConn::Plain(proto),
+            _conn: SnapshotConn::Plain(Box::new(proto)),
             _stop_tx: stop_tx,
         })
     }
@@ -914,6 +937,27 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     type TestHmac = Hmac<Sha256>;
+
+    #[tokio::test]
+    async fn connect_rejects_zero_buffer_events() {
+        // mpsc::channel(0) panics; a configured 0 must fail fast with a
+        // diagnosable error instead (before any network attempt).
+        let cfg = ReplicationConfig {
+            buffer_events: 0,
+            ..ReplicationConfig::default()
+        };
+        let err = ReplicationClient::connect(cfg).await.err().unwrap();
+        assert!(err.to_string().contains("buffer_events"), "{err}");
+    }
+
+    #[test]
+    fn default_buffer_events_is_bounded() {
+        assert_eq!(
+            ReplicationConfig::default().buffer_events,
+            DEFAULT_BUFFER_EVENTS
+        );
+        assert_eq!(DEFAULT_BUFFER_EVENTS, 8192);
+    }
 
     fn duplex() -> (DuplexStream, DuplexStream) {
         tokio::io::duplex(64 * 1024)
@@ -1346,5 +1390,32 @@ mod tests {
         let mut mac = TestHmac::new_from_slice(key).expect("HMAC accepts any key length");
         mac.update(msg);
         mac.finalize().into_bytes().to_vec()
+    }
+
+    #[test]
+    fn parse_data_row_rejects_hostile_counts() {
+        // Negative field count used to cast to a huge usize capacity.
+        assert!(parse_data_row(&(-1i16).to_be_bytes()).is_err());
+        // Count larger than the payload can hold (4 bytes per field min).
+        let mut b = 100i16.to_be_bytes().to_vec();
+        b.extend(0i32.to_be_bytes());
+        assert!(parse_data_row(&b).is_err());
+        // Column length below -1 is malformed, not NULL.
+        let mut b = 1i16.to_be_bytes().to_vec();
+        b.extend((-2i32).to_be_bytes());
+        assert!(parse_data_row(&b).is_err());
+        // Well-formed row still parses (NULL + text).
+        let mut b = 2i16.to_be_bytes().to_vec();
+        b.extend((-1i32).to_be_bytes());
+        b.extend(2i32.to_be_bytes());
+        b.extend(b"hi");
+        assert_eq!(
+            parse_data_row(&b).unwrap(),
+            vec![None, Some("hi".to_string())]
+        );
+        // Every truncation of a valid row: Ok/Err, never panic.
+        for cut in 0..b.len() {
+            let _ = parse_data_row(&b[..cut]);
+        }
     }
 }

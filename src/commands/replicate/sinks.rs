@@ -29,6 +29,27 @@ struct StdoutSink {
     pretty: bool,
 }
 
+/// Write one event and flush before returning. `println!` is
+/// block-buffered when stdout is a pipe or file, so returning Ok after
+/// it would let the caller ack the replication slot for events still
+/// sitting in the buffer — a kill -9 then loses them. It also panics
+/// on a broken pipe instead of surfacing an error the retry/DLQ path
+/// can handle. Pretty mode falls back to the raw JSON rather than
+/// silently dropping an event it cannot reformat.
+fn write_stdout_event(out: &mut impl std::io::Write, event_json: &str, pretty: bool) -> Result<()> {
+    let line = if pretty {
+        serde_json::from_str::<serde_json::Value>(event_json)
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_else(|| event_json.to_string())
+    } else {
+        event_json.to_string()
+    };
+    writeln!(out, "{line}").context("Failed to write event to stdout")?;
+    out.flush().context("Failed to flush stdout")?;
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl WalSink for StdoutSink {
     fn name(&self) -> &str {
@@ -36,17 +57,9 @@ impl WalSink for StdoutSink {
     }
 
     async fn send_wal(&self, event_json: &str, _env: &HashMap<String, String>) -> Result<()> {
-        if self.pretty {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(event_json) {
-                if let Ok(s) = serde_json::to_string_pretty(&v) {
-                    println!("{s}");
-                    return Ok(());
-                }
-                return Ok(());
-            }
-        }
-        println!("{event_json}");
-        Ok(())
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        write_stdout_event(&mut lock, event_json, self.pretty)
     }
 }
 
@@ -99,25 +112,7 @@ impl WalSink for WebhookWalSink {
     }
 
     async fn send_wal(&self, event_json: &str, env: &HashMap<String, String>) -> Result<()> {
-        use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
-        use std::str::FromStr;
-
-        let mut hmap = HeaderMap::new();
-        hmap.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        for (k, v) in &self.default_headers {
-            if let (Ok(name), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
-                hmap.insert(name, val);
-            }
-        }
-        // Stable per-change key so the receiver can dedupe redeliveries.
-        // A user-supplied Idempotency-Key header wins.
-        if !hmap.contains_key("idempotency-key") {
-            if let Some(id) = env.get(PGX_EVENT_ID) {
-                if let Ok(val) = HeaderValue::from_str(id) {
-                    hmap.insert(HeaderName::from_static("idempotency-key"), val);
-                }
-            }
-        }
+        let hmap = webhook_headers(&self.default_headers, env);
         self.client
             .post(&self.url)
             .headers(hmap)
@@ -138,6 +133,51 @@ struct RabbitmqWalSink {
     routing_key: String,
 }
 
+/// Connect, enable publisher confirms, and declare the durable topic
+/// exchange. Shared by the CLI and config sink setup paths so the two
+/// cannot drift (confirm mode is what makes `send_wal`'s awaited
+/// confirmation mean the broker actually took the message).
+#[cfg(feature = "rabbitmq")]
+async fn connect_rabbitmq_sink(
+    amqp_url: &str,
+    exchange: &str,
+    routing_key: &str,
+) -> Result<RabbitmqWalSink> {
+    use lapin::{
+        options::{ConfirmSelectOptions, ExchangeDeclareOptions},
+        types::FieldTable,
+        Connection, ConnectionProperties, ExchangeKind,
+    };
+    let conn = Connection::connect(amqp_url, ConnectionProperties::default())
+        .await
+        .context("Failed to connect to RabbitMQ")?;
+    let channel = conn
+        .create_channel()
+        .await
+        .context("Failed to open AMQP channel")?;
+    channel
+        .confirm_select(ConfirmSelectOptions::default())
+        .await
+        .context("Failed to enable RabbitMQ publisher confirms")?;
+    channel
+        .exchange_declare(
+            exchange,
+            ExchangeKind::Topic,
+            ExchangeDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .context("Failed to declare exchange")?;
+    Ok(RabbitmqWalSink {
+        channel,
+        exchange: exchange.to_string(),
+        routing_key: routing_key.to_string(),
+    })
+}
+
 #[cfg(feature = "rabbitmq")]
 #[async_trait::async_trait]
 impl WalSink for RabbitmqWalSink {
@@ -146,34 +186,22 @@ impl WalSink for RabbitmqWalSink {
     }
 
     async fn send_wal(&self, event_json: &str, env: &HashMap<String, String>) -> Result<()> {
-        use lapin::{
-            options::BasicPublishOptions,
-            types::{AMQPValue, FieldTable, ShortString},
-            BasicProperties,
-        };
-        use std::collections::BTreeMap;
+        use lapin::options::BasicPublishOptions;
 
-        let mut headers: BTreeMap<ShortString, AMQPValue> = BTreeMap::new();
-        for key in [PGX_OP, PGX_SCHEMA, PGX_TABLE, PGX_LSN, PGX_EVENT_ID] {
-            if let Some(val) = env.get(key) {
-                let header_key = key.to_lowercase().replace('_', "-");
-                headers.insert(
-                    ShortString::from(header_key.as_str()),
-                    AMQPValue::LongString(val.as_str().into()),
-                );
-            }
-        }
-        let mut props = BasicProperties::default().with_headers(FieldTable::from(headers));
-        // Stable message_id: `consume --idempotent` dedupes on this
-        // property, so a redelivered WAL change is recognised downstream.
-        if let Some(id) = env.get(PGX_EVENT_ID) {
-            props = props.with_message_id(ShortString::from(id.as_str()));
-        }
-        self.channel
+        // Mandatory + publisher confirms (enabled at sink setup): only a
+        // broker ack for a routed message counts as delivered, so the
+        // caller never acks the replication slot past an event the broker
+        // dropped or never received.
+        let props = rabbitmq_props(env);
+        let confirmation = self
+            .channel
             .basic_publish(
                 &self.exchange,
                 &self.routing_key,
-                BasicPublishOptions::default(),
+                BasicPublishOptions {
+                    mandatory: true,
+                    ..Default::default()
+                },
                 event_json.as_bytes(),
                 props,
             )
@@ -181,7 +209,11 @@ impl WalSink for RabbitmqWalSink {
             .context("RabbitMQ publish failed")?
             .await
             .context("RabbitMQ confirm failed")?;
-        Ok(())
+        crate::downstream::delivery::rabbitmq::ensure_confirmed(
+            confirmation,
+            &self.exchange,
+            &self.routing_key,
+        )
     }
 }
 
@@ -199,7 +231,6 @@ impl WalSink for KafkaWalSink {
     }
 
     async fn send_wal(&self, event_json: &str, env: &HashMap<String, String>) -> Result<()> {
-        use rdkafka::message::{Header, OwnedHeaders};
         use rdkafka::producer::FutureRecord;
 
         let key = env.get(PGX_TABLE).map(|s| s.as_str()).unwrap_or("pgx-wal");
@@ -207,11 +238,8 @@ impl WalSink for KafkaWalSink {
         // The record key stays the table name (partitioning/ordering), so
         // the stable per-change key rides in a header; `consume
         // --idempotent` prefers it over the record key for dedupe.
-        if let Some(id) = env.get(PGX_EVENT_ID) {
-            record = record.headers(OwnedHeaders::new().insert(Header {
-                key: "pgx-event-id",
-                value: Some(id.as_bytes()),
-            }));
+        if let Some(headers) = kafka_event_headers(env) {
+            record = record.headers(headers);
         }
         self.producer
             .send(record, std::time::Duration::from_secs(5))
@@ -235,20 +263,104 @@ impl WalSink for NatsWalSink {
     }
 
     async fn send_wal(&self, event_json: &str, env: &HashMap<String, String>) -> Result<()> {
-        let mut headers: Vec<(String, String)> = Vec::new();
-        for key in [PGX_OP, PGX_SCHEMA, PGX_TABLE, PGX_LSN, PGX_EVENT_ID] {
-            if let Some(val) = env.get(key) {
-                let header_key = key.to_lowercase().replace('_', "-");
-                headers.push((header_key, val.clone()));
-            }
-        }
-        // Nats-Msg-Id engages JetStream's duplicate window and is the
-        // identity `consume --idempotent` dedupes on.
-        if let Some(id) = env.get(PGX_EVENT_ID) {
-            headers.push(("Nats-Msg-Id".to_string(), id.clone()));
-        }
+        let headers = nats_headers(env);
         self.nats.publish(&self.subject, &headers, event_json).await
     }
+}
+
+// Key-propagation builders, split out of the send paths so the README
+// delivery-guarantee table's per-sink claims have direct unit tests
+// (see `mod tests` below) instead of only end-to-end coverage.
+
+/// Webhook headers: JSON content type, user defaults, and the stable
+/// per-change `Idempotency-Key` (a user-supplied one wins).
+#[cfg(feature = "webhook")]
+fn webhook_headers(
+    default_headers: &HashMap<String, String>,
+    env: &HashMap<String, String>,
+) -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+    use std::str::FromStr;
+
+    let mut hmap = HeaderMap::new();
+    hmap.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    for (k, v) in default_headers {
+        if let (Ok(name), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+            hmap.insert(name, val);
+        }
+    }
+    if !hmap.contains_key("idempotency-key") {
+        if let Some(id) = env.get(PGX_EVENT_ID) {
+            if let Ok(val) = HeaderValue::from_str(id) {
+                hmap.insert(HeaderName::from_static("idempotency-key"), val);
+            }
+        }
+    }
+    hmap
+}
+
+/// RabbitMQ properties: persistent delivery (`delivery_mode = 2`, so a
+/// broker restart does not drop queued events), JSON content type,
+/// `pgx-*` headers, plus the stable AMQP `message_id` = event_id that
+/// `consume --idempotent` dedupes on.
+#[cfg(feature = "rabbitmq")]
+fn rabbitmq_props(env: &HashMap<String, String>) -> lapin::BasicProperties {
+    use lapin::{
+        types::{AMQPValue, FieldTable, ShortString},
+        BasicProperties,
+    };
+    use std::collections::BTreeMap;
+
+    let mut headers: BTreeMap<ShortString, AMQPValue> = BTreeMap::new();
+    for key in [PGX_OP, PGX_SCHEMA, PGX_TABLE, PGX_LSN, PGX_EVENT_ID] {
+        if let Some(val) = env.get(key) {
+            let header_key = key.to_lowercase().replace('_', "-");
+            headers.insert(
+                ShortString::from(header_key.as_str()),
+                AMQPValue::LongString(val.as_str().into()),
+            );
+        }
+    }
+    let mut props = BasicProperties::default()
+        .with_content_type("application/json".into())
+        .with_delivery_mode(2)
+        .with_headers(FieldTable::from(headers));
+    if let Some(id) = env.get(PGX_EVENT_ID) {
+        props = props.with_message_id(ShortString::from(id.as_str()));
+    }
+    props
+}
+
+/// Kafka record headers carrying the stable per-change key, or `None`
+/// when the event has no id (e.g. BEGIN/COMMIT markers).
+#[cfg(feature = "kafka")]
+fn kafka_event_headers(env: &HashMap<String, String>) -> Option<rdkafka::message::OwnedHeaders> {
+    use rdkafka::message::{Header, OwnedHeaders};
+
+    env.get(PGX_EVENT_ID).map(|id| {
+        OwnedHeaders::new().insert(Header {
+            key: "pgx-event-id",
+            value: Some(id.as_bytes()),
+        })
+    })
+}
+
+/// NATS headers: `pgx-*` metadata plus `Nats-Msg-Id` = event_id, which
+/// engages JetStream's duplicate window and is the identity
+/// `consume --idempotent` dedupes on.
+#[cfg(feature = "nats")]
+fn nats_headers(env: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for key in [PGX_OP, PGX_SCHEMA, PGX_TABLE, PGX_LSN, PGX_EVENT_ID] {
+        if let Some(val) = env.get(key) {
+            let header_key = key.to_lowercase().replace('_', "-");
+            headers.push((header_key, val.clone()));
+        }
+    }
+    if let Some(id) = env.get(PGX_EVENT_ID) {
+        headers.push(("Nats-Msg-Id".to_string(), id.clone()));
+    }
+    headers
 }
 
 struct NoopSink;
@@ -321,43 +433,13 @@ pub(crate) async fn build_wal_sink(cmd: &ReplicateDownstreamCommand) -> Result<A
         }
 
         #[cfg(feature = "rabbitmq")]
-        ReplicateDownstreamCommand::Rabbitmq(a) => {
-            use lapin::{
-                options::ExchangeDeclareOptions, types::FieldTable, Connection,
-                ConnectionProperties, ExchangeKind,
-            };
-            let conn = Connection::connect(&a.amqp_url, ConnectionProperties::default())
-                .await
-                .context("Failed to connect to RabbitMQ")?;
-            let channel = conn
-                .create_channel()
-                .await
-                .context("Failed to open AMQP channel")?;
-            channel
-                .exchange_declare(
-                    &a.exchange,
-                    ExchangeKind::Topic,
-                    ExchangeDeclareOptions {
-                        durable: true,
-                        ..Default::default()
-                    },
-                    FieldTable::default(),
-                )
-                .await
-                .context("Failed to declare exchange")?;
-            Ok(Arc::new(RabbitmqWalSink {
-                channel,
-                exchange: a.exchange.clone(),
-                routing_key: a.routing_key.clone(),
-            }))
-        }
+        ReplicateDownstreamCommand::Rabbitmq(a) => Ok(Arc::new(
+            connect_rabbitmq_sink(&a.amqp_url, &a.exchange, &a.routing_key).await?,
+        )),
 
         #[cfg(feature = "kafka")]
         ReplicateDownstreamCommand::Kafka(a) => {
-            use rdkafka::config::ClientConfig;
-            let producer = ClientConfig::new()
-                .set("bootstrap.servers", &a.brokers)
-                .set("message.timeout.ms", "5000")
+            let producer = crate::downstream::delivery::kafka::producer_config(&a.brokers)
                 .create()
                 .context("Failed to create Kafka producer")?;
             Ok(Arc::new(KafkaWalSink {
@@ -441,15 +523,11 @@ pub(crate) async fn build_sink_from_kind(kind: &DownstreamSinkKind) -> Result<Ar
         DownstreamSinkKind::Kafka { brokers, topic, .. } => {
             #[cfg(feature = "kafka")]
             {
-                use rdkafka::config::ClientConfig;
-                let producer = ClientConfig::new()
-                    .set(
-                        "bootstrap.servers",
-                        brokers.as_deref().unwrap_or("localhost:9092"),
-                    )
-                    .set("message.timeout.ms", "5000")
-                    .create()
-                    .context("Failed to create Kafka producer")?;
+                let producer = crate::downstream::delivery::kafka::producer_config(
+                    brokers.as_deref().unwrap_or("localhost:9092"),
+                )
+                .create()
+                .context("Failed to create Kafka producer")?;
                 Ok(Arc::new(KafkaWalSink {
                     producer,
                     topic: topic.clone().unwrap_or_else(|| "pgx-wal".to_string()),
@@ -469,38 +547,12 @@ pub(crate) async fn build_sink_from_kind(kind: &DownstreamSinkKind) -> Result<Ar
         } => {
             #[cfg(feature = "rabbitmq")]
             {
-                use lapin::{
-                    options::ExchangeDeclareOptions, types::FieldTable, Connection,
-                    ConnectionProperties, ExchangeKind,
-                };
                 let url = amqp_url
                     .clone()
                     .unwrap_or_else(|| "amqp://guest:guest@localhost:5672/%2F".to_string());
-                let conn = Connection::connect(&url, ConnectionProperties::default())
-                    .await
-                    .context("Failed to connect to RabbitMQ")?;
-                let channel = conn
-                    .create_channel()
-                    .await
-                    .context("Failed to open AMQP channel")?;
                 let exch = exchange.clone().unwrap_or_else(|| "pgx".to_string());
-                channel
-                    .exchange_declare(
-                        &exch,
-                        ExchangeKind::Topic,
-                        ExchangeDeclareOptions {
-                            durable: true,
-                            ..Default::default()
-                        },
-                        FieldTable::default(),
-                    )
-                    .await
-                    .context("Failed to declare exchange")?;
-                Ok(Arc::new(RabbitmqWalSink {
-                    channel,
-                    exchange: exch,
-                    routing_key: routing_key.clone().unwrap_or_else(|| "pgx.wal".to_string()),
-                }))
+                let key = routing_key.clone().unwrap_or_else(|| "pgx.wal".to_string());
+                Ok(Arc::new(connect_rabbitmq_sink(&url, &exch, &key).await?))
             }
             #[cfg(not(feature = "rabbitmq"))]
             {
@@ -666,5 +718,143 @@ fn parse_sink_string(s: &str) -> Result<DownstreamSinkKind> {
                 "Unknown sink type '{other}'. Supported: stdout, shell, webhook, kafka, rabbitmq, nats, parquet"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_with_id() -> HashMap<String, String> {
+        HashMap::from([
+            ("PGX_OP".to_string(), "insert".to_string()),
+            ("PGX_SCHEMA".to_string(), "public".to_string()),
+            ("PGX_TABLE".to_string(), "orders".to_string()),
+            ("PGX_LSN".to_string(), "0/1A2B3C".to_string()),
+            ("PGX_EVENT_ID".to_string(), "0/1A2B3C#0".to_string()),
+        ])
+    }
+
+    #[test]
+    fn stdout_sink_flushes_before_ack() {
+        // The slot is acked when send_wal returns Ok, so the event must
+        // have left the buffer by then: write + flush, in that order.
+        struct CountingWriter {
+            buf: Vec<u8>,
+            flushes: usize,
+        }
+        impl std::io::Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        let mut w = CountingWriter {
+            buf: Vec::new(),
+            flushes: 0,
+        };
+        write_stdout_event(&mut w, "{\"op\":\"insert\"}", false).unwrap();
+        assert_eq!(w.buf, b"{\"op\":\"insert\"}\n");
+        assert_eq!(w.flushes, 1);
+    }
+
+    #[test]
+    fn stdout_sink_broken_pipe_is_error_not_panic() {
+        struct BrokenPipe;
+        impl std::io::Write for BrokenPipe {
+            fn write(&mut self, _data: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_stdout_event(&mut BrokenPipe, "{}", false).is_err());
+    }
+
+    #[test]
+    fn stdout_sink_pretty_falls_back_to_raw_json() {
+        let mut buf: Vec<u8> = Vec::new();
+        write_stdout_event(&mut buf, "not json", true).unwrap();
+        assert_eq!(buf, b"not json\n");
+        let mut buf: Vec<u8> = Vec::new();
+        write_stdout_event(&mut buf, "{\"a\":1}", true).unwrap();
+        assert_eq!(buf, b"{\n  \"a\": 1\n}\n");
+    }
+
+    #[tokio::test]
+    async fn shell_sink_exposes_event_id_env() {
+        let sink = ShellWalSink {
+            command: "test \"$PGX_EVENT_ID\" = '0/1A2B3C#0'".to_string(),
+            base_env: HashMap::new(),
+        };
+        sink.send_wal("{}", &env_with_id()).await.unwrap();
+    }
+
+    #[cfg(feature = "webhook")]
+    #[test]
+    fn webhook_headers_carry_idempotency_key() {
+        let h = webhook_headers(&HashMap::new(), &env_with_id());
+        assert_eq!(h["idempotency-key"], "0/1A2B3C#0");
+        assert_eq!(h["content-type"], "application/json");
+    }
+
+    #[cfg(feature = "webhook")]
+    #[test]
+    fn webhook_user_idempotency_key_wins() {
+        let defaults = HashMap::from([("Idempotency-Key".to_string(), "mine".to_string())]);
+        let h = webhook_headers(&defaults, &env_with_id());
+        assert_eq!(h["idempotency-key"], "mine");
+    }
+
+    #[cfg(feature = "webhook")]
+    #[test]
+    fn webhook_headers_omit_key_without_event_id() {
+        let h = webhook_headers(&HashMap::new(), &HashMap::new());
+        assert!(!h.contains_key("idempotency-key"));
+    }
+
+    #[cfg(feature = "rabbitmq")]
+    #[test]
+    fn rabbitmq_props_carry_message_id_and_event_id_header() {
+        use lapin::types::{AMQPValue, ShortString};
+        let props = rabbitmq_props(&env_with_id());
+        assert_eq!(
+            props.message_id().as_ref().map(|s| s.as_str()),
+            Some("0/1A2B3C#0")
+        );
+        // Persistent delivery: a broker restart must not drop queued events.
+        assert_eq!(props.delivery_mode(), &Some(2));
+        let headers = props.headers().as_ref().expect("headers set");
+        match headers.inner().get(&ShortString::from("pgx-event-id")) {
+            Some(AMQPValue::LongString(v)) => {
+                assert_eq!(String::from_utf8_lossy(v.as_bytes()), "0/1A2B3C#0")
+            }
+            other => panic!("unexpected pgx-event-id header: {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "kafka")]
+    #[test]
+    fn kafka_headers_carry_pgx_event_id() {
+        use rdkafka::message::Headers;
+        let headers = kafka_event_headers(&env_with_id()).expect("headers");
+        let h = headers.get(0);
+        assert_eq!(h.key, "pgx-event-id");
+        assert_eq!(h.value, Some("0/1A2B3C#0".as_bytes()));
+        assert!(kafka_event_headers(&HashMap::new()).is_none());
+    }
+
+    #[cfg(feature = "nats")]
+    #[test]
+    fn nats_headers_carry_msg_id_and_event_id() {
+        let headers = nats_headers(&env_with_id());
+        assert!(headers.contains(&("Nats-Msg-Id".to_string(), "0/1A2B3C#0".to_string())));
+        assert!(headers.contains(&("pgx-event-id".to_string(), "0/1A2B3C#0".to_string())));
+        assert!(nats_headers(&HashMap::new()).is_empty());
     }
 }

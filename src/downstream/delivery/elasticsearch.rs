@@ -59,16 +59,19 @@ impl Elasticsearch {
         matches!(doc, Value::Null) || matches!(doc, Value::Array(a) if a.is_empty())
     }
 
-    /// Buffer `doc` for the bulk flush under `index`, optionally keyed by
-    /// `doc_id`. Flushes eagerly when the buffer reaches its threshold.
+    /// Index `doc` under `index`, optionally keyed by `doc_id`.
+    /// Ack-safe: returns only after Elasticsearch confirms the document,
+    /// so callers may ack their source message on `Ok` without a
+    /// crash-loss window. Concurrent pushes still batch into one
+    /// `_bulk` request while a flush is in flight.
     pub async fn push(&self, index: &str, doc_id: Option<&str>, doc: &Value) -> Result<()> {
-        self.bulk_buffer.push(index, doc_id, doc).await
+        self.bulk_buffer.push_confirmed(index, doc_id, doc).await
     }
 
-    /// Buffer a delete of document `doc_id` from `index` (idempotent:
-    /// deleting a missing document is not an error).
+    /// Delete document `doc_id` from `index`, ack-safe like `push`
+    /// (idempotent: deleting a missing document is not an error).
     pub async fn delete(&self, index: &str, doc_id: &str) -> Result<()> {
-        self.bulk_buffer.push_delete(index, doc_id).await
+        self.bulk_buffer.push_delete_confirmed(index, doc_id).await
     }
 }
 

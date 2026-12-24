@@ -24,8 +24,8 @@ use anyhow::{Context, Result};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::io::Write;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -249,6 +249,16 @@ enum DlqLine {
     Tombstone { id: String, at: String },
 }
 
+/// Live DLQ depth snapshot for metrics: how many records are waiting,
+/// how many lines could not be parsed, and when the oldest live record
+/// was first dead-lettered (epoch seconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DlqDepth {
+    pub live: u64,
+    pub corrupt_lines: u64,
+    pub oldest_created_at_epoch: Option<i64>,
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Store
 // ─────────────────────────────────────────────────────────────────────────────
@@ -326,6 +336,74 @@ impl DlqStore {
     pub fn list(&self) -> Result<(Vec<DlqRecord>, usize)> {
         let _guard = self.lock()?;
         self.list_locked()
+    }
+
+    /// Count live records without loading payloads: stream the JSONL
+    /// file parsing only `kind`/`id`/`created_at` per line and fold by
+    /// record id (same last-write-wins semantics as [`Self::list`]).
+    /// Deliberately takes no lock file: this feeds a metrics gauge, so
+    /// a torn final line mid-append may count as corrupt for one scrape
+    /// and self-correct on the next — preferable to a scrape blocking
+    /// (or being blocked by) a writer for up to the lock timeout.
+    /// A missing file is depth zero, not an error.
+    pub fn depth(&self) -> Result<DlqDepth> {
+        #[derive(Deserialize)]
+        struct DepthLine {
+            kind: String,
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
+            record: Option<DepthRecord>,
+        }
+        #[derive(Deserialize)]
+        struct DepthRecord {
+            id: String,
+            #[serde(default)]
+            created_at: Option<String>,
+        }
+
+        let file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DlqDepth::default()),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Cannot read DLQ file {}", self.path.display()))
+            }
+        };
+        let mut live: HashMap<String, Option<i64>> = HashMap::new();
+        let mut corrupt = 0u64;
+        for line in std::io::BufReader::new(file).lines() {
+            let line =
+                line.with_context(|| format!("Cannot read DLQ file {}", self.path.display()))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<DepthLine>(&line) {
+                Ok(DepthLine {
+                    kind,
+                    record: Some(record),
+                    ..
+                }) if kind == "record" => {
+                    let epoch = record
+                        .created_at
+                        .as_deref()
+                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                        .map(|t| t.timestamp());
+                    live.insert(record.id, epoch);
+                }
+                Ok(DepthLine {
+                    kind, id: Some(id), ..
+                }) if kind == "tombstone" => {
+                    live.remove(&id);
+                }
+                _ => corrupt += 1,
+            }
+        }
+        Ok(DlqDepth {
+            live: live.len() as u64,
+            corrupt_lines: corrupt,
+            oldest_created_at_epoch: live.values().filter_map(|e| *e).min(),
+        })
     }
 
     /// Remove every record by rewriting the file empty (compaction).
@@ -874,6 +952,48 @@ mod tests {
     }
 
     #[test]
+    fn depth_counts_live_records_without_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        // Missing file: depth zero, not an error, creates nothing.
+        assert_eq!(store.depth().unwrap(), DlqDepth::default());
+        assert!(!store.path().exists());
+
+        let mut a = record(json!({"big": "x".repeat(10_000)}));
+        a.created_at = "2026-01-02T00:00:00Z".to_string();
+        let mut b = record(json!(2));
+        b.created_at = "2026-01-01T00:00:00Z".to_string();
+        store.append(&a).unwrap();
+        store.append(&b).unwrap();
+        // Update of the same id must not double-count.
+        store.update(&b).unwrap();
+        let depth = store.depth().unwrap();
+        assert_eq!(depth.live, 2);
+        assert_eq!(depth.corrupt_lines, 0);
+        assert_eq!(
+            depth.oldest_created_at_epoch,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+                    .unwrap()
+                    .timestamp()
+            )
+        );
+
+        // Tombstone (replay/purge path) reduces depth; a torn line is
+        // counted corrupt, never as a live record.
+        store.remove(&b.id).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(store.path())
+            .unwrap();
+        writeln!(f, "{{\"kind\":\"record\",\"record\":{{\"id\":\"x\"").unwrap();
+        drop(f);
+        let depth = store.depth().unwrap();
+        assert_eq!(depth.live, 1);
+        assert_eq!(depth.corrupt_lines, 1);
+    }
+
+    #[test]
     fn append_if_absent_key_dedupes() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_in(&dir);
@@ -958,5 +1078,37 @@ mod tests {
             }
             DeliveryOutcome::Delivered { .. } => panic!("must fail"),
         }
+    }
+    #[test]
+    fn legacy_dlq_line_without_newer_fields_loads() {
+        // Frozen v1 shape before sink_target / idempotency_key /
+        // replay_attempts / metadata existed. Upgrading must not strand
+        // records already on disk. See docs/compatibility.md.
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let legacy = r#"{"kind":"record","record":{"id":"legacy-1","version":1,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","source":"replicate","sink_kind":"webhook","payload":{"op":"insert","rel_id":1,"schema":"public","table":"t","new":{"id":"1"}},"attempts":4,"last_error":"boom"}}"#;
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), format!("{legacy}\n")).unwrap();
+        let (records, corrupt) = store.list().unwrap();
+        assert_eq!(corrupt, 0);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "legacy-1");
+        assert_eq!(records[0].replay_attempts, 0);
+        assert!(records[0].metadata.is_empty());
+    }
+
+    #[test]
+    fn future_dlq_line_with_unknown_fields_loads() {
+        // A newer writer's extra fields must not make the whole line
+        // "corrupt" for an older reader.
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let future = r#"{"kind":"record","future_line_field":true,"record":{"id":"future-1","version":1,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","source":"replicate","sink_kind":"webhook","payload":{},"attempts":1,"last_error":"boom","future_record_field":[1,2]}}"#;
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), format!("{future}\n")).unwrap();
+        let (records, corrupt) = store.list().unwrap();
+        assert_eq!(corrupt, 0);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "future-1");
     }
 }

@@ -15,14 +15,23 @@ pub type TlsConnector = tokio_postgres::NoTls;
 #[cfg(feature = "tls")]
 pub fn build_root_store() -> rustls::RootCertStore {
     let mut root_store = rustls::RootCertStore::empty();
-    root_store.add_trust_anchors(webpki_roots::TLS_SERVER_ROOTS.iter().map(|ta| {
-        rustls::OwnedTrustAnchor::from_subject_spki_name_constraints(
-            ta.subject,
-            ta.spki,
-            ta.name_constraints,
-        )
-    }));
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     root_store
+}
+
+/// rustls client config with Mozilla roots. The ring provider is chosen
+/// deliberately over aws-lc-rs (lighter build, no extra C toolchain);
+/// ring has no post-quantum key exchange, hence the deprecation allow.
+#[cfg(feature = "tls")]
+#[allow(deprecated)]
+pub fn client_config() -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("ring provider supports safe default protocol versions")
+    .with_root_certificates(build_root_store())
+    .with_no_client_auth()
 }
 
 /// Build a TLS connector.
@@ -50,10 +59,8 @@ pub fn build_tls(use_tls: bool) -> anyhow::Result<TlsConnector> {
 
     #[cfg(feature = "tls")]
     {
-        let config = rustls::ClientConfig::builder()
-            .with_safe_defaults()
-            .with_root_certificates(build_root_store())
-            .with_no_client_auth();
-        Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
+        Ok(tokio_postgres_rustls::MakeRustlsConnect::new(
+            client_config(),
+        ))
     }
 }

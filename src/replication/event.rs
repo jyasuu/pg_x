@@ -243,9 +243,39 @@ pub fn diff_schema(
 // WAL event enum
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// How a masked column value is anonymized. `Null`/`Unchanged` values are
+/// never masked (there is no value to hide, and NULL-ness is not PII).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskStrategy {
+    /// Deterministic SHA-256 hex of the value: equal inputs stay equal, so
+    /// downstream joins/group-bys on the column keep working.
+    Hash,
+    /// Replace with a fixed `***`.
+    Redact,
+}
+
+impl MaskStrategy {
+    fn apply(&self, value: &str) -> String {
+        match self {
+            MaskStrategy::Hash => {
+                use sha2::{Digest, Sha256};
+                hex::encode(Sha256::digest(value.as_bytes()))
+            }
+            MaskStrategy::Redact => "***".to_string(),
+        }
+    }
+}
+
 /// A decoded WAL event from the pgoutput logical replication protocol.
+///
+/// Compatibility contract (see `docs/compatibility.md`): fields added after
+/// the first release (`event_id`, `schema_version`, `snapshot`, `changes`)
+/// are `#[serde(default)]`, so event JSON written by older versions still
+/// parses; unknown fields are ignored (no `deny_unknown_fields`), so JSON
+/// written by a newer version still parses here during a rolling upgrade or
+/// DLQ replay with an older binary. New fields must keep both properties.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum WalEvent {
     /// Marks the start of a transaction.
     Begin {
@@ -333,7 +363,9 @@ pub enum WalEvent {
         /// Old row at time of deletion.
         ///
         /// Under `REPLICA IDENTITY DEFAULT` only key columns are `Text`/`Null`;
-        /// all other columns will be `Unchanged`.
+        /// all other columns will be `Unchanged`. A table with no replica
+        /// identity at all (no PK) sends no old tuple: `old` is then an
+        /// empty map (`"old":{}`) and the deleted row cannot be identified.
         ///
         /// To always receive full old rows: `ALTER TABLE t REPLICA IDENTITY FULL`
         old: Row,
@@ -514,11 +546,16 @@ impl WalEvent {
         }
     }
 
-    /// Apply column transforms (drop columns, rename columns) in-place.
-    ///
-    /// Renames first remove all old keys, then insert under new names,
-    /// so `a→b, b→a` correctly swaps values without data loss.
-    pub fn apply_transforms(&mut self, drop_cols: &[String], renames: &[(String, String)]) {
+    /// Apply column transforms (mask, drop, rename) in-place, in that order:
+    /// masks see original column names and values, drops then remove columns
+    /// outright, renames last. Renames first remove all old keys, then insert
+    /// under new names, so `a→b, b→a` correctly swaps values without data loss.
+    pub fn apply_transforms(
+        &mut self,
+        drop_cols: &[String],
+        renames: &[(String, String)],
+        masks: &[(String, MaskStrategy)],
+    ) {
         let mut rows = match self {
             WalEvent::Insert { new, .. } => vec![new],
             WalEvent::Update { old, new, .. } => {
@@ -532,6 +569,11 @@ impl WalEvent {
             _ => return,
         };
         for row in &mut rows {
+            for (col, strategy) in masks {
+                if let Some(ColVal::Text(v)) = row.get_mut(col) {
+                    *v = strategy.apply(v);
+                }
+            }
             for col in drop_cols {
                 row.remove(col);
             }
@@ -776,7 +818,7 @@ mod tests {
                 r
             },
         };
-        event.apply_transforms(&["b".to_string()], &[]);
+        event.apply_transforms(&["b".to_string()], &[], &[]);
         let new = match &event {
             WalEvent::Insert { new, .. } => new,
             _ => panic!("expected Insert"),
@@ -800,7 +842,7 @@ mod tests {
                 r
             },
         };
-        event.apply_transforms(&[], &[("a".to_string(), "b".to_string())]);
+        event.apply_transforms(&[], &[("a".to_string(), "b".to_string())], &[]);
         let new = match &event {
             WalEvent::Insert { new, .. } => new,
             _ => panic!("expected Insert"),
@@ -832,6 +874,7 @@ mod tests {
                 ("a".to_string(), "b".to_string()),
                 ("b".to_string(), "a".to_string()),
             ],
+            &[],
         );
         let new = match &event {
             WalEvent::Insert { new, .. } => new,
@@ -860,7 +903,7 @@ mod tests {
                 r
             },
         };
-        event.apply_transforms(&[], &[("a".to_string(), "b".to_string())]);
+        event.apply_transforms(&[], &[("a".to_string(), "b".to_string())], &[]);
         match &event {
             WalEvent::Update { old, new, .. } => {
                 let old = old.as_ref().unwrap();
@@ -885,7 +928,7 @@ mod tests {
                 r
             },
         };
-        event.apply_transforms(&["a".to_string()], &[]);
+        event.apply_transforms(&["a".to_string()], &[], &[]);
         let old = match &event {
             WalEvent::Delete { old, .. } => old,
             _ => panic!("expected Delete"),
@@ -1013,7 +1056,85 @@ mod tests {
             xid: 1,
         };
         // Should not panic
-        event.apply_transforms(&["a".to_string()], &[]);
+        event.apply_transforms(&["a".to_string()], &[], &[]);
+    }
+
+    #[test]
+    fn apply_transforms_mask_hash_redact_and_null() {
+        let mk = |email: &str| WalEvent::Insert {
+            event_id: None,
+            rel_id: 1,
+            schema: "public".into(),
+            table: "users".into(),
+            schema_version: None,
+            snapshot: false,
+            new: {
+                let mut r = Row::new();
+                r.insert("email".into(), ColVal::Text(email.into()));
+                r.insert("ssn".into(), ColVal::Text("123-45".into()));
+                r.insert("note".into(), ColVal::Null);
+                r
+            },
+        };
+        let masks = vec![
+            ("email".to_string(), MaskStrategy::Hash),
+            ("ssn".to_string(), MaskStrategy::Redact),
+            ("note".to_string(), MaskStrategy::Hash),
+        ];
+        let mut e1 = mk("a@example.com");
+        e1.apply_transforms(&[], &[], &masks);
+        let mut e2 = mk("a@example.com");
+        e2.apply_transforms(&[], &[], &masks);
+        let mut e3 = mk("b@example.com");
+        e3.apply_transforms(&[], &[], &masks);
+        let get = |e: &WalEvent, c: &str| match e {
+            WalEvent::Insert { new, .. } => new.get(c).cloned(),
+            _ => panic!("expected Insert"),
+        };
+        // hash: deterministic, 64-hex, input-dependent, not the plaintext
+        assert_eq!(get(&e1, "email"), get(&e2, "email"));
+        assert_ne!(get(&e1, "email"), get(&e3, "email"));
+        match get(&e1, "email") {
+            Some(ColVal::Text(v)) => {
+                assert_eq!(v.len(), 64);
+                assert!(v.chars().all(|c| c.is_ascii_hexdigit()));
+            }
+            other => panic!("expected hashed text, got {other:?}"),
+        }
+        assert_eq!(get(&e1, "ssn"), Some(ColVal::Text("***".into())));
+        assert_eq!(get(&e1, "note"), Some(ColVal::Null), "NULL stays NULL");
+    }
+
+    #[test]
+    fn apply_transforms_mask_then_rename_uses_original_name() {
+        let mut event = WalEvent::Insert {
+            event_id: None,
+            rel_id: 1,
+            schema: "public".into(),
+            table: "users".into(),
+            schema_version: None,
+            snapshot: false,
+            new: {
+                let mut r = Row::new();
+                r.insert("email".into(), ColVal::Text("a@example.com".into()));
+                r
+            },
+        };
+        event.apply_transforms(
+            &[],
+            &[("email".to_string(), "email_hash".to_string())],
+            &[("email".to_string(), MaskStrategy::Hash)],
+        );
+        match &event {
+            WalEvent::Insert { new, .. } => {
+                assert!(new.get("email").is_none());
+                match new.get("email_hash") {
+                    Some(ColVal::Text(v)) => assert_eq!(v.len(), 64),
+                    other => panic!("expected hashed email_hash, got {other:?}"),
+                }
+            }
+            _ => panic!("expected Insert"),
+        }
     }
     // ── Schema version / diff ────────────────────────────────────────────
 
@@ -1137,5 +1258,37 @@ mod tests {
                 ..
             }
         ));
+    }
+    // ── Upgrade compatibility: golden fixtures ───────────────────────────
+    // These literals are frozen shapes from older releases. If a change
+    // breaks parsing them, it breaks DLQ replay / downstream consumers
+    // across an upgrade — fix the change, not the fixture.
+
+    #[test]
+    fn legacy_event_json_without_newer_fields_parses() {
+        // Pre-event_id / pre-schema_version / pre-snapshot shapes.
+        let cases = [
+            r#"{"op":"begin","lsn":"0/16B3748","commit_time":123,"xid":42}"#,
+            r#"{"op":"commit","lsn":"0/16B3748","end_lsn":"0/16B37A0","commit_time":124}"#,
+            r#"{"op":"relation","rel_id":16384,"schema":"public","table":"users","columns":[{"name":"id","is_key":true,"type_id":23,"type_modifier":-1}]}"#,
+            r#"{"op":"insert","rel_id":16384,"schema":"public","table":"users","new":{"id":"1","name":"ada"}}"#,
+            r#"{"op":"update","rel_id":16384,"schema":"public","table":"users","old":null,"new":{"id":"1","name":"ada2"}}"#,
+            r#"{"op":"delete","rel_id":16384,"schema":"public","table":"users","old":{"id":"1"}}"#,
+            r#"{"op":"truncate","rel_ids":[16384],"tables":["public.users"],"cascade":false,"restart_seqs":false}"#,
+        ];
+        for json in cases {
+            let ev: WalEvent = serde_json::from_str(json)
+                .unwrap_or_else(|e| panic!("legacy fixture must parse: {json}: {e}"));
+            assert!(ev.event_id().is_none(), "legacy event has no id: {json}");
+        }
+    }
+
+    #[test]
+    fn future_event_json_with_unknown_fields_parses() {
+        // A newer writer may add fields; an older reader must ignore them
+        // rather than fail the whole event (rolling upgrade / DLQ replay).
+        let json = r#"{"op":"insert","event_id":"0/1#0","rel_id":1,"schema":"public","table":"t","future_field":{"nested":true},"new":{"id":"1"}}"#;
+        let ev: WalEvent = serde_json::from_str(json).expect("unknown fields ignored");
+        assert_eq!(ev.event_id(), Some("0/1#0"));
     }
 }

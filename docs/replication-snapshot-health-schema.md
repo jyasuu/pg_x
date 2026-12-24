@@ -70,8 +70,12 @@ streamed changes. A row whose content changed between attempts gets a
 different hash and is not dropped as a duplicate. (The no-key sequence
 fallback assumes the retry reads rows in the same order; the copy query
 has no `ORDER BY`, so that case is best-effort.) The
-PostgreSQL applier issues plain `INSERT`s (no `ON CONFLICT`), and target
-tables must already exist — pgx does not create them.
+PostgreSQL applier issues `INSERT … ON CONFLICT DO NOTHING` by default
+(`--on-conflict do-nothing`), so a retried copy — or a redelivered stream
+transaction after a crash between target commit and source ack — skips
+rows already applied instead of failing on the primary key;
+`--on-conflict error` restores plain `INSERT`s. Target tables must
+already exist — pgx does not create them.
 
 Snapshot rows pass through the same `--table` / `--op` / `--where` filters
 and `--drop-cols` / `--rename` transforms as streamed rows. Publication

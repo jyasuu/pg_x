@@ -15,10 +15,12 @@ use crate::replication::client::{ReplicationClient, ReplicationEvent};
 use crate::replication::decoder::{decode_pgoutput, RelationCache};
 use crate::replication::event::{derive_event_id, qualified_name, WalEvent};
 use crate::replication::lsn::Lsn;
+use crate::utils::error_class::classify;
 use crate::utils::session_loop::{SessionExit, Shutdown};
 
 use super::applier::PostgresApplier;
 use super::filter::RowFilter;
+use super::metrics::Metrics;
 use super::sinks::WalSink;
 use super::transforms::ColumnTransforms;
 use super::OpFilter;
@@ -112,6 +114,7 @@ pub(crate) struct ReplicateSession {
     change_seq: u64,
     dlq: Option<Arc<DlqStore>>,
     retry: RetryPolicy,
+    metrics: Option<Arc<Metrics>>,
 }
 
 /// Deliver one event (streamed WAL change or snapshot row) to the sink
@@ -123,10 +126,12 @@ pub(crate) struct ReplicateSession {
 /// event: the WAL slot (streaming) or a fresh snapshot copy (initial
 /// sync) remains the source of truth for redelivery and ordering; the
 /// DLQ copy is for inspection/replay.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn deliver_to_sink(
     sink: &Arc<dyn WalSink>,
     dlq: &Option<Arc<DlqStore>>,
     retry: &RetryPolicy,
+    metrics: &Option<Arc<Metrics>>,
     event_json: &str,
     env: &HashMap<String, String>,
     lsn: &str,
@@ -134,10 +139,18 @@ pub(crate) async fn deliver_to_sink(
 ) -> std::result::Result<(), ()> {
     let outcome = deliver_with_retry(retry, sink.name(), || sink.send_wal(event_json, env)).await;
     let DeliveryOutcome::Failed { attempts, error } = outcome else {
+        if let Some(m) = metrics {
+            m.inc_delivered();
+        }
         return Ok(());
     };
+    let error_class = classify(&error);
+    if let Some(m) = metrics {
+        m.inc_delivery_failure(error_class);
+    }
     error!(
         sink = sink.name(), attempts, error = %error,
+        error_class = error_class.as_str(),
         "Downstream send failed ({what})"
     );
     if let Some(store) = dlq {
@@ -159,7 +172,8 @@ pub(crate) async fn deliver_to_sink(
             env.get(PGX_EVENT_ID).map_or(lsn, String::as_str),
             sink.name()
         )))
-        .with_metadata("lsn", lsn);
+        .with_metadata("lsn", lsn)
+        .with_metadata("error_class", error_class.as_str());
         for (env_key, meta_key) in [
             (PGX_OP, "op"),
             (PGX_SCHEMA, "schema"),
@@ -172,10 +186,15 @@ pub(crate) async fn deliver_to_sink(
             }
         }
         match store.append_if_absent_key_async(record).await {
-            Ok(true) => warn!(
+            Ok(true) => {
+                if let Some(m) = metrics {
+                    m.inc_dlq_written();
+                }
+                warn!(
                 lsn, dlq_path = %store.path().display(),
                 "Dead-lettered a copy of the undelivered event (it will be redelivered/re-sent; the DLQ copy is for inspection/replay)"
-            ),
+                )
+            }
             Ok(false) => debug!(lsn, "DLQ already holds this event; not duplicating"),
             Err(e) => error!(lsn, dlq_error = %e, "DLQ write failed for event"),
         }
@@ -194,6 +213,7 @@ impl ReplicateSession {
         resume_lsn: Arc<tokio::sync::Mutex<Lsn>>,
         dlq: Option<Arc<DlqStore>>,
         retry: RetryPolicy,
+        metrics: Option<Arc<Metrics>>,
     ) -> Self {
         Self {
             config,
@@ -207,6 +227,7 @@ impl ReplicateSession {
             change_seq: 0,
             dlq,
             retry,
+            metrics,
         }
     }
 
@@ -231,6 +252,7 @@ impl ReplicateSession {
             &self.sink,
             &self.dlq,
             &self.retry,
+            &self.metrics,
             event_json,
             env,
             lsn,
@@ -248,6 +270,10 @@ impl ReplicateSession {
         source: &mut (impl EventSource + ?Sized),
         shutdown: &mut Shutdown,
     ) -> SessionExit {
+        if let Some(m) = &self.metrics {
+            m.inc_sessions_started();
+            m.set_ready(true);
+        }
         let start_lsn = *self.resume_lsn.lock().await;
 
         let mut clean_exit = false;
@@ -277,7 +303,7 @@ impl ReplicateSession {
                         break;
                     }
                     Err(e) => {
-                        error!(error = %e, "Replication error");
+                        error!(error = %e, error_class = classify(&e).as_str(), "Replication error");
                         break;
                     }
                     Ok(Some(ev)) => ev,
@@ -456,6 +482,9 @@ impl ReplicateSession {
         }
 
         drop(applier_guard);
+        if let Some(m) = &self.metrics {
+            m.set_ready(false);
+        }
 
         let last_applied = source.last_applied_lsn();
         *self.resume_lsn.lock().await = last_applied;
@@ -871,6 +900,7 @@ mod tests {
                     base_ms: 1,
                     max_ms: 1,
                 },
+                None,
             );
 
             Self {

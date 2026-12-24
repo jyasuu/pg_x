@@ -66,18 +66,20 @@ pub mod kafka {
                 }
             }
 
+            let message_id = Self::kafka_message_id(
+                headers.get("pgx-event-id").map(String::as_str),
+                msg.key()
+                    .map(|k| String::from_utf8_lossy(k).into_owned())
+                    .as_deref(),
+                msg.partition(),
+                msg.offset(),
+            );
+
             BrokerMessage {
                 topic: self.topic.clone(),
                 payload,
                 headers,
-                message_id: Some(Self::kafka_message_id(
-                    headers.get("pgx-event-id").map(String::as_str),
-                    msg.key()
-                        .map(|k| String::from_utf8_lossy(k).into_owned())
-                        .as_deref(),
-                    msg.partition(),
-                    msg.offset(),
-                )),
+                message_id: Some(message_id),
                 delivery_tag: DeliveryTag::kafka(msg.partition(), msg.offset()),
             }
         }

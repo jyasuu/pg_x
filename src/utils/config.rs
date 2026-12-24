@@ -54,7 +54,7 @@ pub enum ChannelFullBehavior {
     /// Drop the oldest notification in the channel (current default).
     #[default]
     DropOldest,
-    /// Grow the channel capacity (unbounded — use with caution).
+    /// Grow the channel capacity to a large bounded buffer (100,000).
     Grow,
 }
 
@@ -212,6 +212,10 @@ pub struct ReplicateSinkConfig {
     #[serde(default)]
     pub rename: Vec<String>,
 
+    /// Column anonymization rules (see --mask-cols).
+    #[serde(default)]
+    pub mask_cols: Vec<String>,
+
     /// Use a temporary slot.
     pub temporary: Option<bool>,
 
@@ -225,6 +229,15 @@ pub struct ReplicateSinkConfig {
     /// the slot must not already exist). Default: false.
     #[serde(default)]
     pub snapshot: Option<bool>,
+
+    /// Partial backfill specs (see --backfill):
+    /// "[schema.]table[:WHERE-expression]" per entry.
+    #[serde(default)]
+    pub backfill: Vec<String>,
+
+    /// Resumable backfill cursor file path (see --backfill-state).
+    #[serde(default)]
+    pub backfill_state: Option<String>,
 
     /// Slot health poll interval in seconds (0 disables). Default: 60.
     #[serde(default)]
@@ -240,6 +253,11 @@ pub struct ReplicateSinkConfig {
     #[serde(default)]
     pub slot_auto_drop: Option<bool>,
 
+    /// Prometheus metrics / health endpoint bind address for replicate
+    /// (e.g. "127.0.0.1:9464"). Unset = no endpoint.
+    #[serde(default)]
+    pub metrics_addr: Option<String>,
+
     /// Maximum reconnect attempts (0 = infinite). Default: 10.
     pub max_reconnect_attempts: Option<u32>,
 
@@ -248,6 +266,12 @@ pub struct ReplicateSinkConfig {
 
     /// Maximum reconnect delay cap in milliseconds. Default: 60000.
     pub reconnect_max_ms: Option<u64>,
+
+    /// Capacity (events) of the bounded channel between the WAL worker
+    /// and the delivery loop; full = worker blocks (backpressure to
+    /// PostgreSQL, never a drop). Default: 8192. Must be at least 1.
+    #[serde(default)]
+    pub buffer_events: Option<usize>,
 
     /// Primary downstream sink kind and its options.
     pub sink: Option<DownstreamSinkKind>,
@@ -336,6 +360,9 @@ pub enum DownstreamSinkKind {
         schema_map: Option<Vec<String>>,
         /// Maximum statements per transaction batch.
         batch_size: Option<u32>,
+        /// INSERT conflict behaviour: "do-nothing" (default, redelivery-safe)
+        /// or "error" (plain INSERT, fail on unique conflict).
+        on_conflict: Option<String>,
     },
 
     /// Write WAL events to Apache Parquet files.
@@ -394,7 +421,8 @@ pub enum ConsumeSourceKind {
         queue: Option<String>,
         exchange: Option<String>,
         routing_key: Option<String>,
-        /// Per-consumer prefetch: max unacknowledged messages (0 = no limit).
+        /// Per-consumer prefetch: max unacknowledged messages.
+        /// Unset = bounded default (100); explicit 0 = no limit (opt-in).
         prefetch_count: Option<u16>,
     },
     Kafka {

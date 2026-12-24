@@ -294,3 +294,80 @@ fn flush_table(
         anyhow::bail!("Parquet sink requires 'parquet' feature");
     }
 }
+
+#[cfg(all(test, feature = "parquet"))]
+mod tests {
+    use super::*;
+    use crate::replication::event::Row;
+
+    fn insert_json(event_id: &str) -> String {
+        let mut row = Row::new();
+        row.insert("id".to_string(), ColVal::Text("1".to_string()));
+        WalEvent::Insert {
+            event_id: Some(event_id.to_string()),
+            rel_id: 1,
+            schema: "public".to_string(),
+            table: "orders".to_string(),
+            schema_version: None,
+            snapshot: false,
+            new: row,
+        }
+        .to_json()
+    }
+
+    fn find_parquet(dir: &Path) -> PathBuf {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                let found = find_parquet(&path);
+                if !found.as_os_str().is_empty() {
+                    return found;
+                }
+            } else if path.extension().is_some_and(|e| e == "parquet") {
+                return path;
+            }
+        }
+        PathBuf::new()
+    }
+
+    /// README guarantee table: parquet rows carry `_pgx_event_id`, and a
+    /// redelivery appends another row with the same id (dedupe on read).
+    #[tokio::test]
+    async fn redelivery_appends_row_with_same_pgx_event_id() {
+        use arrow::array::{Array, StringArray};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sink = ParquetSink::new(&ParquetArgs {
+            output_dir: dir.path().to_string_lossy().into_owned(),
+            max_rows: 100,
+            flush_interval: 3600,
+            compression: "none".to_string(),
+        });
+        let env = HashMap::from([(PGX_LSN.to_string(), "0/1A2B3C".to_string())]);
+        let json = insert_json("0/1A2B3C#0");
+        sink.send_wal(&json, &env).await.unwrap();
+        sink.send_wal(&json, &env).await.unwrap(); // redelivery
+        sink.flush().await.unwrap();
+
+        let file = std::fs::File::open(find_parquet(dir.path())).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut ids = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let col = batch
+                .column_by_name("_pgx_event_id")
+                .expect("_pgx_event_id column")
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..col.len() {
+                ids.push(col.value(i).to_string());
+            }
+        }
+        assert_eq!(ids, ["0/1A2B3C#0", "0/1A2B3C#0"]);
+    }
+}
