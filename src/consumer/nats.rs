@@ -35,7 +35,7 @@ pub mod nats {
             durable: &str,
             create_stream: bool,
         ) -> Result<Self> {
-            let client = async_nats::connect(url)
+            let client = crate::downstream::delivery::nats::connect_nats(url)
                 .await
                 .with_context(|| format!("Failed to connect to NATS at {url}"))?;
             let jetstream = async_nats::jetstream::new(client.clone());

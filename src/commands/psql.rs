@@ -1,6 +1,6 @@
+use crate::utils::pretty::Colorize;
 use anyhow::{Context, Result};
 use clap::Args;
-use colored::Colorize;
 use std::process::Command;
 
 /// Open an interactive PostgreSQL session via psql

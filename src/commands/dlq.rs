@@ -5,7 +5,8 @@
 //! non-secret target is sufficient (a webhook URL without auth/query
 //! tokens, stdout). For every other sink the operator names an explicit
 //! replay sink (`stdout`, `webhook --url …`, `shell --command …`,
-//! `rabbitmq`, `kafka`, `nats`, `elasticsearch`, `postgres`) and
+//! `rabbitmq`, `kafka`, `nats`, `elasticsearch`, `postgres`, `parquet`,
+//! `iceberg`) and
 //! supplies any credentials there. A shell command is only ever taken from
 //! the operator's own command line, never from the DLQ file; the payload is
 //! passed via environment variables, never interpolated into the command.
@@ -113,6 +114,41 @@ pub enum ReplaySink {
     /// ON CONFLICT DO NOTHING, so a redelivered replay is a no-op).
     /// Payloads that are not WAL events fail and stay in the DLQ.
     Postgres(ReplayPostgresArgs),
+    /// Write all selected records as one batch of Parquet files (grouped
+    /// by table, `_pgx_event_id` column carried). Records are removed
+    /// only after the batch flush succeeds; a failed flush keeps every
+    /// record. Payloads that are not WAL events fail and stay in the DLQ.
+    #[cfg(feature = "parquet")]
+    Parquet(ReplayParquetArgs),
+    /// Write all selected records as one Iceberg batch (in-memory
+    /// catalog, same as `replicate iceberg`: data files are written,
+    /// table metadata does not survive the process). Records are
+    /// removed only after the batch flush succeeds.
+    #[cfg(feature = "iceberg")]
+    Iceberg(ReplayIcebergArgs),
+}
+
+#[cfg(feature = "parquet")]
+#[derive(Args, Clone)]
+pub struct ReplayParquetArgs {
+    /// Output directory for the Parquet files (same layout as
+    /// `replicate parquet`).
+    #[arg(long, default_value = "./parquet_output")]
+    pub output_dir: String,
+    #[arg(long, default_value = "snappy")]
+    pub compression: String,
+}
+
+#[cfg(feature = "iceberg")]
+#[derive(Args, Clone)]
+pub struct ReplayIcebergArgs {
+    /// Warehouse path for the Iceberg data files.
+    #[arg(long, default_value = "./iceberg_warehouse")]
+    pub warehouse_path: String,
+    #[arg(long, default_value = "default")]
+    pub namespace: String,
+    #[arg(long, default_value = "snappy")]
+    pub compression: String,
 }
 
 #[derive(Args, Clone)]
@@ -319,6 +355,24 @@ async fn replay(store: &Arc<DlqStore>, args: &ReplayArgs) -> Result<()> {
         return Ok(());
     }
 
+    // Parquet/iceberg are batch sinks: one flush for the whole selection,
+    // records removed only after it succeeds (per-record removal would
+    // either write a file per record or remove records still buffered).
+    #[cfg(any(feature = "parquet", feature = "iceberg"))]
+    if let Some(batch_sink) = prepare_batch_replay_sink(args.sink.as_ref()).await? {
+        let summary = replay_batch(store, &selected, &policy, batch_sink).await;
+        println!(
+            "Replayed {} record(s): {} delivered, {} failed (kept in DLQ)",
+            selected.len(),
+            summary.delivered,
+            summary.failed
+        );
+        if summary.failed > 0 {
+            anyhow::bail!("{} DLQ record(s) failed to replay", summary.failed);
+        }
+        return Ok(());
+    }
+
     let sink = Arc::new(prepare_replay_sink(args.sink.as_ref()).await?);
     let summary = replay_records(store, &selected, &policy, |record| {
         let sink = Arc::clone(&sink);
@@ -392,6 +446,131 @@ where
                 warn!(id = %record.id, error = %error, "DLQ replay failed; record kept");
                 summary.failed += 1;
             }
+        }
+    }
+    summary
+}
+
+/// Build the batch sink for `parquet`/`iceberg` replay, or `None` for
+/// per-record sinks. `max_rows`/`flush_interval` are set so nothing
+/// flushes early: the whole selection lands in one flush.
+#[cfg(any(feature = "parquet", feature = "iceberg"))]
+async fn prepare_batch_replay_sink(
+    sink: Option<&ReplaySink>,
+) -> Result<Option<Arc<dyn crate::commands::replicate::WalSink>>> {
+    Ok(match sink {
+        #[cfg(feature = "parquet")]
+        Some(ReplaySink::Parquet(a)) => Some(
+            Arc::new(crate::commands::replicate::ParquetSink::new(
+                &crate::commands::replicate::ParquetArgs {
+                    output_dir: a.output_dir.clone(),
+                    max_rows: usize::MAX,
+                    flush_interval: 3600,
+                    compression: a.compression.clone(),
+                },
+            )) as Arc<dyn crate::commands::replicate::WalSink>,
+        ),
+        #[cfg(feature = "iceberg")]
+        Some(ReplaySink::Iceberg(a)) => {
+            // The memory catalog does not create the warehouse directory.
+            std::fs::create_dir_all(&a.warehouse_path)?;
+            Some(Arc::new(
+                crate::commands::replicate::IcebergSink::new(
+                    &crate::commands::replicate::IcebergArgs {
+                        warehouse_path: a.warehouse_path.clone(),
+                        namespace: a.namespace.clone(),
+                        max_rows: usize::MAX,
+                        flush_interval: 3600,
+                        compression: a.compression.clone(),
+                    },
+                )
+                .await?,
+            )
+                as Arc<dyn crate::commands::replicate::WalSink>)
+        }
+        _ => None,
+    })
+}
+
+/// Batch replay for parquet/iceberg: parse every selected record as a WAL
+/// event first (non-WAL payloads fail individually and stay), then write
+/// the rest in one flush. Records are removed only after the flush
+/// succeeds; a failed flush (after retries) keeps every record with
+/// `replay_attempts` incremented. A retry after a partially written flush
+/// can rewrite a table — rows carry `_pgx_event_id`, dedupe on read, the
+/// same contract as streaming redelivery.
+#[cfg(any(feature = "parquet", feature = "iceberg"))]
+async fn replay_batch(
+    store: &Arc<DlqStore>,
+    records: &[DlqRecord],
+    policy: &RetryPolicy,
+    sink: Arc<dyn crate::commands::replicate::WalSink>,
+) -> ReplaySummary {
+    let mut summary = ReplaySummary {
+        delivered: 0,
+        failed: 0,
+    };
+    let mut valid: Vec<DlqRecord> = Vec::new();
+    for record in records {
+        match replay_wal_event(record) {
+            Ok(_) => valid.push(record.clone()),
+            Err(e) => {
+                let mut updated = record.clone();
+                updated.replay_attempts += 1;
+                updated.last_error = crate::dlq::redact_secrets(&format!("{e:#}"));
+                if let Err(err) = store.update(&updated) {
+                    warn!(id = %record.id, error = %err,
+                        "Failed to update DLQ record after failed replay");
+                }
+                warn!(id = %record.id, error = %e, "DLQ replay failed; record kept");
+                summary.failed += 1;
+            }
+        }
+    }
+    if valid.is_empty() {
+        return summary;
+    }
+    let outcome = deliver_with_retry(policy, sink.name(), || {
+        let sink = Arc::clone(&sink);
+        let valid = valid.clone();
+        async move {
+            for record in &valid {
+                let mut env = HashMap::new();
+                if let Some(lsn) = record.metadata.get("lsn") {
+                    env.insert(crate::commands::replicate::PGX_LSN.to_string(), lsn.clone());
+                }
+                sink.send_wal(&serde_json::to_string(&record.payload)?, &env)
+                    .await?;
+            }
+            sink.flush().await
+        }
+    })
+    .await;
+    match outcome {
+        DeliveryOutcome::Delivered { .. } => {
+            for record in &valid {
+                match store.remove(&record.id) {
+                    Ok(()) => summary.delivered += 1,
+                    Err(e) => {
+                        warn!(id = %record.id, error = %e,
+                            "Replay delivered but DLQ removal failed; record kept and may redeliver");
+                        summary.failed += 1;
+                    }
+                }
+            }
+        }
+        DeliveryOutcome::Failed { error, .. } => {
+            for record in &valid {
+                let mut updated = record.clone();
+                updated.replay_attempts += 1;
+                updated.last_error = crate::dlq::redact_secrets(&format!("{error:#}"));
+                if let Err(e) = store.update(&updated) {
+                    warn!(id = %record.id, error = %e,
+                        "Failed to update DLQ record after failed replay");
+                }
+                summary.failed += 1;
+            }
+            warn!(error = %error, "DLQ batch replay failed; records kept");
         }
     }
     summary
@@ -486,6 +665,14 @@ async fn prepare_replay_sink(sink: Option<&ReplaySink>) -> Result<PreparedSink> 
             client: crate::downstream::delivery::elasticsearch::Elasticsearch::new(&a.es_url)?,
             index: a.index.clone(),
         },
+        #[cfg(feature = "parquet")]
+        Some(ReplaySink::Parquet(_)) => {
+            anyhow::bail!("parquet replay is a batch sink; handled in replay()")
+        }
+        #[cfg(feature = "iceberg")]
+        Some(ReplaySink::Iceberg(_)) => {
+            anyhow::bail!("iceberg replay is a batch sink; handled in replay()")
+        }
         Some(ReplaySink::Postgres(a)) => {
             let args = crate::commands::replicate::PostgresArgs {
                 target_url: Some(a.target_url.clone()),
@@ -665,6 +852,7 @@ async fn deliver_to_original_sink(record: &DlqRecord) -> Result<()> {
          `pgx dlq replay kafka`, `pgx dlq replay nats`, \
          `pgx dlq replay elasticsearch`, \
          `pgx dlq replay postgres --target-url <url>`, \
+         `pgx dlq replay parquet --output-dir <dir>`, \
          `pgx dlq replay shell --command <cmd>`, \
          or `pgx dlq replay stdout`",
         record.id,
@@ -1143,5 +1331,145 @@ mod tests {
         )
         .with_metadata("mode", "contract");
         assert_eq!(replay_body(&record), json!({"id": 7}));
+    }
+
+    #[cfg(feature = "parquet")]
+    fn wal_insert_record(event_id: &str, id: &str) -> DlqRecord {
+        use crate::replication::event::{ColVal, Row, WalEvent};
+        let mut row = Row::new();
+        row.insert("id".to_string(), ColVal::Text(id.to_string()));
+        let event = WalEvent::Insert {
+            event_id: Some(event_id.to_string()),
+            rel_id: 1,
+            schema: "public".to_string(),
+            table: "orders".to_string(),
+            schema_version: None,
+            snapshot: false,
+            new: row,
+        };
+        DlqRecord::new(
+            "replicate",
+            "parquet",
+            serde_json::from_str(&event.to_json()).unwrap(),
+            4,
+            "disk full",
+        )
+        .with_metadata("event_id", event_id)
+        .with_metadata("lsn", "0/1A2B")
+    }
+
+    #[cfg(feature = "parquet")]
+    fn count_parquet_files(dir: &std::path::Path) -> usize {
+        let mut n = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                n += count_parquet_files(&path);
+            } else if path.extension().is_some_and(|e| e == "parquet") {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Parquet replay writes the whole selection in one batch flush and
+    /// removes records only after it succeeds; a non-WAL record fails
+    /// individually and stays.
+    #[cfg(feature = "parquet")]
+    #[tokio::test]
+    async fn parquet_batch_replay_writes_once_and_keeps_non_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DlqStore::new(dir.path().join("dlq.jsonl")));
+        store.append(&wal_insert_record("0/1A2B#0", "1")).unwrap();
+        store.append(&wal_insert_record("0/1A2B#1", "2")).unwrap();
+        store
+            .append(&DlqRecord::new(
+                "consume",
+                "webhook",
+                json!({"a": 1}),
+                4,
+                "down",
+            ))
+            .unwrap();
+        let records = store.list().unwrap().0;
+        let out = dir.path().join("out");
+        let sink = prepare_batch_replay_sink(Some(&ReplaySink::Parquet(ReplayParquetArgs {
+            output_dir: out.to_string_lossy().into_owned(),
+            compression: "none".to_string(),
+        })))
+        .await
+        .unwrap()
+        .unwrap();
+        let summary = replay_batch(&store, &records, &fast_policy(), sink).await;
+        assert_eq!(summary.delivered, 2);
+        assert_eq!(summary.failed, 1, "non-WAL record stays");
+        assert_eq!(count_parquet_files(&out), 1, "one batch file for one table");
+        let (remaining, _) = store.list().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].replay_attempts, 1);
+    }
+
+    /// A failed batch flush keeps every record (nothing removed for a
+    /// write that did not land).
+    #[cfg(feature = "parquet")]
+    #[tokio::test]
+    async fn parquet_batch_replay_failure_keeps_all_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DlqStore::new(dir.path().join("dlq.jsonl")));
+        store.append(&wal_insert_record("0/1A2B#0", "1")).unwrap();
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let records = store.list().unwrap().0;
+        let sink = prepare_batch_replay_sink(Some(&ReplaySink::Parquet(ReplayParquetArgs {
+            output_dir: blocker.to_string_lossy().into_owned(),
+            compression: "none".to_string(),
+        })))
+        .await
+        .unwrap()
+        .unwrap();
+        let summary = replay_batch(&store, &records, &fast_policy(), sink).await;
+        assert_eq!(summary.delivered, 0);
+        assert_eq!(summary.failed, 1);
+        let (remaining, _) = store.list().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].replay_attempts, 1);
+    }
+
+    /// Iceberg replay writes data files under the warehouse and clears
+    /// the DLQ (catalog is in-memory, same as replicate).
+    #[cfg(feature = "iceberg")]
+    #[tokio::test]
+    async fn iceberg_batch_replay_clears_dlq() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DlqStore::new(dir.path().join("dlq.jsonl")));
+        store.append(&wal_insert_record("0/1A2B#0", "1")).unwrap();
+        let records = store.list().unwrap().0;
+        let warehouse = dir.path().to_path_buf();
+        let sink = prepare_batch_replay_sink(Some(&ReplaySink::Iceberg(ReplayIcebergArgs {
+            warehouse_path: warehouse.to_string_lossy().into_owned(),
+            namespace: "default".to_string(),
+            compression: "none".to_string(),
+        })))
+        .await
+        .unwrap()
+        .unwrap();
+        let summary = replay_batch(&store, &records, &fast_policy(), sink).await;
+        assert_eq!(summary.delivered, 1);
+        assert_eq!(summary.failed, 0);
+        assert!(store.list().unwrap().0.is_empty());
+        fn count_files(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .map(|e| e.unwrap().path())
+                        .map(|path| if path.is_dir() { count_files(&path) } else { 1 })
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+        assert!(
+            count_files(&warehouse) > 1,
+            "iceberg data file written besides dlq.jsonl"
+        );
     }
 }

@@ -7,7 +7,8 @@ use std::time::Duration;
     feature = "rabbitmq",
     feature = "nats",
     feature = "kafka",
-    feature = "webhook"
+    feature = "webhook",
+    feature = "elasticsearch"
 ))]
 use super::PGX_EVENT_ID;
 #[cfg(any(feature = "rabbitmq", feature = "nats", feature = "kafka"))]
@@ -86,7 +87,7 @@ impl WalSink for StdoutSink {
 }
 
 struct ShellWalSink {
-    command: String,
+    shell: crate::downstream::delivery::shell::Shell,
     base_env: HashMap<String, String>,
 }
 
@@ -100,22 +101,10 @@ impl WalSink for ShellWalSink {
         let mut env = self.base_env.clone();
         env.extend(extra_env.clone());
         env.insert(PGX_PAYLOAD.to_string(), event_json.to_string());
-
-        let status = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(&self.command)
-            .envs(&env)
-            .status()
-            .await
-            .context("Failed to spawn shell command")?;
-
-        if !status.success() {
-            anyhow::bail!(
-                "Shell command exited with status: {}",
-                status.code().unwrap_or(-1)
-            );
-        }
-        Ok(())
+        // Shared handle: 30s per-attempt timeout, child killed on expiry,
+        // so a hanging command errors into retry/DLQ instead of wedging
+        // the stream with the slot held.
+        self.shell.run(&env).await
     }
 }
 
@@ -150,7 +139,7 @@ impl WalSink for WebhookWalSink {
 
 #[cfg(feature = "rabbitmq")]
 struct RabbitmqWalSink {
-    channel: lapin::Channel,
+    client: crate::downstream::delivery::rabbitmq::Rabbitmq,
     exchange: String,
     routing_key: String,
 }
@@ -165,36 +154,14 @@ async fn connect_rabbitmq_sink(
     exchange: &str,
     routing_key: &str,
 ) -> Result<RabbitmqWalSink> {
-    use lapin::{
-        options::{ConfirmSelectOptions, ExchangeDeclareOptions},
-        types::FieldTable,
-        Connection, ConnectionProperties, ExchangeKind,
-    };
-    let conn = Connection::connect(amqp_url, ConnectionProperties::default())
-        .await
-        .context("Failed to connect to RabbitMQ")?;
-    let channel = conn
-        .create_channel()
-        .await
-        .context("Failed to open AMQP channel")?;
-    channel
-        .confirm_select(ConfirmSelectOptions::default())
-        .await
-        .context("Failed to enable RabbitMQ publisher confirms")?;
-    channel
-        .exchange_declare(
-            exchange,
-            ExchangeKind::Topic,
-            ExchangeDeclareOptions {
-                durable: true,
-                ..Default::default()
-            },
-            FieldTable::default(),
-        )
-        .await
-        .context("Failed to declare exchange")?;
+    // The shared delivery handle owns confirm mode, publish timeouts,
+    // and reconnect-after-broker-outage; this sink used to hold a raw
+    // lapin channel, so a broker restart wedged it on a dead channel
+    // for the life of the process.
+    let client = crate::downstream::delivery::rabbitmq::Rabbitmq::connect(amqp_url).await?;
+    client.declare_exchange(exchange).await?;
     Ok(RabbitmqWalSink {
-        channel,
+        client,
         exchange: exchange.to_string(),
         routing_key: routing_key.to_string(),
     })
@@ -208,34 +175,21 @@ impl WalSink for RabbitmqWalSink {
     }
 
     async fn send_wal(&self, event_json: &str, env: &HashMap<String, String>) -> Result<()> {
-        use lapin::options::BasicPublishOptions;
-
-        // Mandatory + publisher confirms (enabled at sink setup): only a
+        // Mandatory + publisher confirms (in the shared handle): only a
         // broker ack for a routed message counts as delivered, so the
-        // caller never acks the replication slot past an event the broker
-        // dropped or never received.
-        let props = rabbitmq_props(env);
-        let confirmation = self
-            .channel
-            .basic_publish(
+        // caller never acks the replication slot past an event the
+        // broker dropped or never received. The AMQP message_id is the
+        // stable event_id downstream dedupes on; marker events without
+        // one send no message_id, as before.
+        self.client
+            .publish_with_optional_message_id(
                 &self.exchange,
                 &self.routing_key,
-                BasicPublishOptions {
-                    mandatory: true,
-                    ..Default::default()
-                },
+                &rabbitmq_headers(env),
                 event_json.as_bytes(),
-                props,
+                env.get(PGX_EVENT_ID).map(|s| s.as_str()),
             )
             .await
-            .context("RabbitMQ publish failed")?
-            .await
-            .context("RabbitMQ confirm failed")?;
-        crate::downstream::delivery::rabbitmq::ensure_confirmed(
-            confirmation,
-            &self.exchange,
-            &self.routing_key,
-        )
     }
 }
 
@@ -290,6 +244,48 @@ impl WalSink for NatsWalSink {
     }
 }
 
+#[cfg(feature = "elasticsearch")]
+struct ElasticsearchWalSink {
+    es: crate::downstream::delivery::elasticsearch::Elasticsearch,
+    index: String,
+    id_field: Option<String>,
+}
+
+/// Document `_id` for a WAL event: an explicit config `id_field` wins,
+/// else the stable `event_id` (redelivery overwrites the same document
+/// instead of appending a copy), else `None` for marker events without
+/// an id (BEGIN/COMMIT/RELATION), which Elasticsearch auto-ids.
+#[cfg(feature = "elasticsearch")]
+fn es_doc_id(
+    id_field: Option<&str>,
+    doc: &serde_json::Value,
+    env: &HashMap<String, String>,
+) -> Option<String> {
+    crate::downstream::delivery::elasticsearch::Elasticsearch::doc_id(
+        id_field,
+        doc,
+        env.get(PGX_EVENT_ID).map(|s| s.as_str()),
+    )
+}
+
+#[cfg(feature = "elasticsearch")]
+#[async_trait::async_trait]
+impl WalSink for ElasticsearchWalSink {
+    fn name(&self) -> &str {
+        "elasticsearch"
+    }
+
+    async fn send_wal(&self, event_json: &str, env: &HashMap<String, String>) -> Result<()> {
+        let doc: serde_json::Value =
+            serde_json::from_str(event_json).context("WAL event is not valid JSON")?;
+        let doc_id = es_doc_id(self.id_field.as_deref(), &doc, env);
+        // Ack-safe: push returns only after Elasticsearch confirms the
+        // bulk write, so the slot is never acked past an event that
+        // exists only in this process's memory.
+        self.es.push(&self.index, doc_id.as_deref(), &doc).await
+    }
+}
+
 // Key-propagation builders, split out of the send paths so the README
 // delivery-guarantee table's per-sink claims have direct unit tests
 // (see `mod tests` below) instead of only end-to-end coverage.
@@ -321,36 +317,19 @@ fn webhook_headers(
     hmap
 }
 
-/// RabbitMQ properties: persistent delivery (`delivery_mode = 2`, so a
-/// broker restart does not drop queued events), JSON content type,
-/// `pgx-*` headers, plus the stable AMQP `message_id` = event_id that
-/// `consume --idempotent` dedupes on.
+/// RabbitMQ headers: `pgx-*` metadata mirroring the env the shell sink
+/// sees. Persistent delivery (`delivery_mode = 2`), JSON content type,
+/// and the stable AMQP `message_id` = event_id are set by the shared
+/// delivery handle.
 #[cfg(feature = "rabbitmq")]
-fn rabbitmq_props(env: &HashMap<String, String>) -> lapin::BasicProperties {
-    use lapin::{
-        types::{AMQPValue, FieldTable, ShortString},
-        BasicProperties,
-    };
-    use std::collections::BTreeMap;
-
-    let mut headers: BTreeMap<ShortString, AMQPValue> = BTreeMap::new();
+fn rabbitmq_headers(env: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = Vec::new();
     for key in [PGX_OP, PGX_SCHEMA, PGX_TABLE, PGX_LSN, PGX_EVENT_ID] {
         if let Some(val) = env.get(key) {
-            let header_key = key.to_lowercase().replace('_', "-");
-            headers.insert(
-                ShortString::from(header_key.as_str()),
-                AMQPValue::LongString(val.as_str().into()),
-            );
+            headers.push((key.to_lowercase().replace('_', "-"), val.clone()));
         }
     }
-    let mut props = BasicProperties::default()
-        .with_content_type("application/json".into())
-        .with_delivery_mode(2)
-        .with_headers(FieldTable::from(headers));
-    if let Some(id) = env.get(PGX_EVENT_ID) {
-        props = props.with_message_id(ShortString::from(id.as_str()));
-    }
-    props
+    headers
 }
 
 /// Kafka record headers carrying the stable per-change key, or `None`
@@ -481,7 +460,7 @@ pub(crate) async fn build_wal_sink(cmd: &ReplicateDownstreamCommand) -> Result<A
                 );
             }
             Ok(Arc::new(ShellWalSink {
-                command: command.to_string(),
+                shell: crate::downstream::delivery::shell::Shell::new(command),
                 base_env: a.envs.iter().cloned().collect(),
             }))
         }
@@ -493,7 +472,7 @@ pub(crate) async fn build_wal_sink(cmd: &ReplicateDownstreamCommand) -> Result<A
                 anyhow::bail!("Webhook URL is required — provide --url, set WEBHOOK_URL env, or add sink.url in config");
             }
             Ok(Arc::new(WebhookWalSink {
-                client: reqwest::Client::new(),
+                client: crate::downstream::delivery::webhook::webhook_client(),
                 url: url.to_string(),
                 default_headers: a.headers.iter().cloned().collect(),
             }))
@@ -506,7 +485,7 @@ pub(crate) async fn build_wal_sink(cmd: &ReplicateDownstreamCommand) -> Result<A
 
         #[cfg(feature = "kafka")]
         ReplicateDownstreamCommand::Kafka(a) => {
-            let producer = crate::downstream::delivery::kafka::producer_config(&a.brokers)
+            let producer = crate::downstream::delivery::kafka::producer_config(&a.brokers)?
                 .create()
                 .context("Failed to create Kafka producer")?;
             Ok(Arc::new(KafkaWalSink {
@@ -526,6 +505,13 @@ pub(crate) async fn build_wal_sink(cmd: &ReplicateDownstreamCommand) -> Result<A
                 subject: a.nats_subject.clone(),
             }))
         }
+
+        #[cfg(feature = "elasticsearch")]
+        ReplicateDownstreamCommand::Elasticsearch(a) => Ok(Arc::new(ElasticsearchWalSink {
+            es: crate::downstream::delivery::elasticsearch::Elasticsearch::new(&a.es_url)?,
+            index: a.index.clone(),
+            id_field: None,
+        })),
 
         ReplicateDownstreamCommand::Postgres(_) => Ok(Arc::new(NoopSink)),
 
@@ -557,7 +543,7 @@ pub(crate) async fn build_sink_from_kind(kind: &DownstreamSinkKind) -> Result<Ar
                 }
             }
             Ok(Arc::new(ShellWalSink {
-                command: command.clone(),
+                shell: crate::downstream::delivery::shell::Shell::new(command.clone()),
                 base_env,
             }))
         }
@@ -576,7 +562,7 @@ pub(crate) async fn build_sink_from_kind(kind: &DownstreamSinkKind) -> Result<Ar
             {
                 let url = _url;
                 Ok(Arc::new(WebhookWalSink {
-                    client: reqwest::Client::new(),
+                    client: crate::downstream::delivery::webhook::webhook_client(),
                     url: url.clone(),
                     default_headers: h.into_iter().collect(),
                 }))
@@ -592,7 +578,7 @@ pub(crate) async fn build_sink_from_kind(kind: &DownstreamSinkKind) -> Result<Ar
             {
                 let producer = crate::downstream::delivery::kafka::producer_config(
                     brokers.as_deref().unwrap_or("localhost:9092"),
-                )
+                )?
                 .create()
                 .context("Failed to create Kafka producer")?;
                 Ok(Arc::new(KafkaWalSink {
@@ -653,8 +639,25 @@ pub(crate) async fn build_sink_from_kind(kind: &DownstreamSinkKind) -> Result<Ar
                 anyhow::bail!("NATS sink requires 'nats' feature (async-nats)");
             }
         }
-        DownstreamSinkKind::Elasticsearch { .. } => {
-            anyhow::bail!("Elasticsearch sink is not supported for replication; use 'listen elasticsearch' instead");
+        DownstreamSinkKind::Elasticsearch {
+            url,
+            index,
+            id_field,
+            ..
+        } => {
+            #[cfg(feature = "elasticsearch")]
+            {
+                Ok(Arc::new(ElasticsearchWalSink {
+                    es: crate::downstream::delivery::elasticsearch::Elasticsearch::new(url)?,
+                    index: index.clone(),
+                    id_field: id_field.clone(),
+                }))
+            }
+            #[cfg(not(feature = "elasticsearch"))]
+            {
+                let _ = (url, index, id_field);
+                anyhow::bail!("Elasticsearch sink requires 'elasticsearch' feature (reqwest)");
+            }
         }
         DownstreamSinkKind::Postgres { .. } => Ok(Arc::new(NoopSink)),
         DownstreamSinkKind::Parquet {
@@ -774,6 +777,18 @@ fn parse_sink_string(s: &str) -> Result<DownstreamSinkKind> {
             create_stream: params.get("create_stream").map(|v| v != "false"),
             mode: None,
         }),
+        "elasticsearch" => Ok(DownstreamSinkKind::Elasticsearch {
+            url: params
+                .get("url")
+                .cloned()
+                .unwrap_or_else(|| "http://localhost:9200".to_string()),
+            index: params
+                .get("index")
+                .cloned()
+                .unwrap_or_else(|| "pgx-wal".to_string()),
+            id_field: params.get("id_field").cloned(),
+            schema_dir: None,
+        }),
         "parquet" => Ok(DownstreamSinkKind::Parquet {
             output_dir: params.get("output_dir").cloned(),
             max_rows: params.get("max_rows").and_then(|v| v.parse().ok()),
@@ -782,7 +797,7 @@ fn parse_sink_string(s: &str) -> Result<DownstreamSinkKind> {
         }),
         other => {
             anyhow::bail!(
-                "Unknown sink type '{other}'. Supported: stdout, shell, webhook, kafka, rabbitmq, nats, parquet"
+                "Unknown sink type '{other}'. Supported: stdout, shell, webhook, kafka, rabbitmq, nats, elasticsearch, parquet"
             );
         }
     }
@@ -856,7 +871,9 @@ mod tests {
     #[tokio::test]
     async fn shell_sink_exposes_event_id_env() {
         let sink = ShellWalSink {
-            command: "test \"$PGX_EVENT_ID\" = '0/1A2B3C#0'".to_string(),
+            shell: crate::downstream::delivery::shell::Shell::new(
+                "test \"$PGX_EVENT_ID\" = '0/1A2B3C#0'",
+            ),
             base_env: HashMap::new(),
         };
         sink.send_wal("{}", &env_with_id()).await.unwrap();
@@ -868,6 +885,37 @@ mod tests {
         let h = webhook_headers(&HashMap::new(), &env_with_id());
         assert_eq!(h["idempotency-key"], "0/1A2B3C#0");
         assert_eq!(h["content-type"], "application/json");
+    }
+
+    /// The replicate webhook sink must not wedge the stream on an
+    /// endpoint that accepts and never answers: the shared client
+    /// carries a per-attempt timeout, so send_wal errors (retry/DLQ)
+    /// instead of hanging with the slot held.
+    #[cfg(feature = "webhook")]
+    #[tokio::test]
+    async fn webhook_sink_blackhole_endpoint_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept() {
+                held.push(sock);
+            }
+        });
+        let sink = WebhookWalSink {
+            client: crate::downstream::delivery::webhook::webhook_client_with_timeout(
+                std::time::Duration::from_millis(200),
+            ),
+            url: format!("http://{addr}"),
+            default_headers: HashMap::new(),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sink.send_wal("{}", &env_with_id()),
+        )
+        .await
+        .expect("send_wal must return, not hang on a blackhole endpoint");
+        assert!(result.is_err(), "blackhole send must error: {result:?}");
     }
 
     #[cfg(feature = "webhook")]
@@ -887,22 +935,10 @@ mod tests {
 
     #[cfg(feature = "rabbitmq")]
     #[test]
-    fn rabbitmq_props_carry_message_id_and_event_id_header() {
-        use lapin::types::{AMQPValue, ShortString};
-        let props = rabbitmq_props(&env_with_id());
-        assert_eq!(
-            props.message_id().as_ref().map(|s| s.as_str()),
-            Some("0/1A2B3C#0")
-        );
-        // Persistent delivery: a broker restart must not drop queued events.
-        assert_eq!(props.delivery_mode(), &Some(2));
-        let headers = props.headers().as_ref().expect("headers set");
-        match headers.inner().get(&ShortString::from("pgx-event-id")) {
-            Some(AMQPValue::LongString(v)) => {
-                assert_eq!(String::from_utf8_lossy(v.as_bytes()), "0/1A2B3C#0")
-            }
-            other => panic!("unexpected pgx-event-id header: {other:?}"),
-        }
+    fn rabbitmq_headers_carry_event_id_header() {
+        let headers = rabbitmq_headers(&env_with_id());
+        assert!(headers.contains(&("pgx-event-id".to_string(), "0/1A2B3C#0".to_string())));
+        assert!(rabbitmq_headers(&HashMap::new()).is_empty());
     }
 
     #[cfg(feature = "kafka")]
@@ -923,5 +959,35 @@ mod tests {
         assert!(headers.contains(&("Nats-Msg-Id".to_string(), "0/1A2B3C#0".to_string())));
         assert!(headers.contains(&("pgx-event-id".to_string(), "0/1A2B3C#0".to_string())));
         assert!(nats_headers(&HashMap::new()).is_empty());
+    }
+
+    #[cfg(feature = "elasticsearch")]
+    #[test]
+    fn es_doc_id_defaults_to_event_id() {
+        let doc = serde_json::json!({"op": "insert", "event_id": "0/1A2B3C#0"});
+        assert_eq!(
+            es_doc_id(None, &doc, &env_with_id()).as_deref(),
+            Some("0/1A2B3C#0")
+        );
+        // Marker events carry no event_id: auto-id, not an error.
+        assert_eq!(es_doc_id(None, &doc, &HashMap::new()), None);
+        // Explicit id_field wins over the event_id.
+        let doc = serde_json::json!({"id": 42});
+        assert_eq!(
+            es_doc_id(Some("id"), &doc, &env_with_id()).as_deref(),
+            Some("42")
+        );
+    }
+
+    #[cfg(feature = "elasticsearch")]
+    #[test]
+    fn parse_sink_string_elasticsearch() {
+        match parse_sink_string("elasticsearch:url=http://es:9200,index=events").unwrap() {
+            DownstreamSinkKind::Elasticsearch { url, index, .. } => {
+                assert_eq!(url, "http://es:9200");
+                assert_eq!(index, "events");
+            }
+            other => panic!("expected elasticsearch kind, got {other:?}"),
+        }
     }
 }

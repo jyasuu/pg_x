@@ -124,9 +124,7 @@ pub struct EmbedClient {
 impl EmbedClient {
     /// Build a client for `api` at `url`, embedding with `model`.
     pub fn new(url: &str, api: EmbedApi, model: &str) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()?;
+        let client = crate::utils::tls::http_client(std::time::Duration::from_secs(60))?;
         Ok(Self {
             url: url.trim_end_matches('/').to_string(),
             api,

@@ -1,6 +1,6 @@
+use crate::utils::pretty::Colorize;
 use anyhow::Result;
 use clap::Args;
-use colored::Colorize;
 
 use crate::replication::slot::list_slots;
 use crate::utils::db::connect;

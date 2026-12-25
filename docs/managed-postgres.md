@@ -34,8 +34,12 @@ managed instance, `pgx doctor` checks connectivity and
   (PgBouncer transaction pooling, Neon `-pooler` hostnames,
   RDS Proxy) do not carry the replication protocol; point pgx at
   the instance endpoint, not the pooler.
-- TLS if the provider requires it: use a connection URL with
-  `sslmode=require` (pgx builds with rustls; see README).
+- TLS if the provider requires it: build with `--features tls`, pass
+  `--tls`, and point `PGX_TLS_CA` (or libpq's `PGSSLROOTCERT`) at the
+  provider CA bundle (e.g. the RDS global bundle) — provider CAs are
+  not in the Mozilla root store pgx verifies against by default. An
+  unreadable or malformed bundle fails startup loudly rather than
+  falling back to Mozilla-only roots.
 
 ## Slot and WAL risks that managed providers amplify
 

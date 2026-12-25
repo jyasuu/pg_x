@@ -22,8 +22,72 @@ use std::time::Duration;
 /// redelivery — a new sequence, i.e. a duplicate. The cost is that a dead
 /// broker surfaces as a send error after up to 120s instead of 5s; the
 /// replication slot simply lags meanwhile, nothing is lost.
-pub fn producer_config(brokers: &str) -> ClientConfig {
+/// librdkafka properties pgx owns: letting an operator override them via
+/// `PGX_KAFKA_PROPERTIES` would silently weaken the delivery guarantee
+/// (or redirect the client), so they are rejected loudly instead.
+const PROTECTED_PROPERTIES: &[&str] = &[
+    "bootstrap.servers",
+    "enable.idempotence",
+    "acks",
+    "max.in.flight.requests.per.connection",
+    "retries",
+    "delivery.timeout.ms",
+    "group.id",
+    "enable.auto.commit",
+    "auto.offset.reset",
+];
+
+/// Parse `PGX_KAFKA_PROPERTIES`: semicolon-separated librdkafka
+/// `key=value` pairs. This is the only way to reach a secured broker
+/// (managed Kafka is SASL_SSL-only): e.g.
+/// `security.protocol=SASL_SSL;sasl.mechanisms=PLAIN;sasl.username=…;sasl.password=…`
+/// or `security.protocol=SSL;ssl.ca.location=/path/ca.pem`.
+/// Values may contain `=` but not `;`. Applied to producer and consumer.
+pub fn parse_kafka_properties(raw: &str) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for segment in raw.split(';') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let (key, value) = segment.split_once('=').ok_or_else(|| {
+            anyhow::anyhow!("PGX_KAFKA_PROPERTIES: expected key=value, got {segment:?}")
+        })?;
+        let key = key.trim();
+        if key.is_empty() {
+            anyhow::bail!("PGX_KAFKA_PROPERTIES: empty key in {segment:?}");
+        }
+        if PROTECTED_PROPERTIES.contains(&key) {
+            anyhow::bail!(
+                "PGX_KAFKA_PROPERTIES: {key} is managed by pgx (delivery guarantee) and cannot be overridden"
+            );
+        }
+        out.push((key.to_string(), value.trim().to_string()));
+    }
+    Ok(out)
+}
+
+/// Apply operator properties from `PGX_KAFKA_PROPERTIES` (if set) to a
+/// client config. Unknown property names are rejected by librdkafka at
+/// client creation, so a typo fails loudly rather than silently
+/// downgrading to plaintext.
+pub fn apply_kafka_properties(config: &mut ClientConfig) -> Result<()> {
+    if let Ok(raw) = std::env::var("PGX_KAFKA_PROPERTIES") {
+        apply_kafka_properties_str(config, &raw)?;
+    }
+    Ok(())
+}
+
+fn apply_kafka_properties_str(config: &mut ClientConfig, raw: &str) -> Result<()> {
+    for (key, value) in parse_kafka_properties(raw)? {
+        config.set(&key, &value);
+    }
+    Ok(())
+}
+
+pub fn producer_config(brokers: &str) -> Result<ClientConfig> {
     let mut config = ClientConfig::new();
+    apply_kafka_properties(&mut config)?;
     config
         .set("bootstrap.servers", brokers)
         .set("enable.idempotence", "true")
@@ -34,7 +98,7 @@ pub fn producer_config(brokers: &str) -> ClientConfig {
         .set("max.in.flight.requests.per.connection", "5")
         .set("retries", "2147483647")
         .set("delivery.timeout.ms", "120000");
-    config
+    Ok(config)
 }
 
 /// Kafka producer handle shared by the sink seams.
@@ -47,7 +111,7 @@ pub struct Kafka {
 
 impl Kafka {
     pub fn connect(brokers: &str) -> Result<Self> {
-        let producer: FutureProducer = producer_config(brokers)
+        let producer: FutureProducer = producer_config(brokers)?
             .create()
             .context("Failed to create Kafka producer")?;
 
@@ -95,7 +159,7 @@ mod tests {
 
     #[test]
     fn producer_config_enables_idempotence_with_required_settings() {
-        let config = producer_config("broker1:9092,broker2:9092");
+        let config = producer_config("broker1:9092,broker2:9092").unwrap();
         assert_eq!(
             config.get("bootstrap.servers"),
             Some("broker1:9092,broker2:9092")
@@ -117,7 +181,7 @@ mod tests {
         // constructing against an unreachable broker proves librdkafka
         // accepts these settings; connecting happens in the background.
         let producer: std::result::Result<FutureProducer, _> =
-            producer_config("127.0.0.1:1").create();
+            producer_config("127.0.0.1:1").unwrap().create();
         assert!(producer.is_ok(), "config rejected: {:?}", producer.err());
     }
 
@@ -140,5 +204,61 @@ mod tests {
             )
             .await
             .expect("idempotent send should be acked by the broker");
+    }
+
+    #[test]
+    fn kafka_properties_parse_security_settings() {
+        let props = parse_kafka_properties(
+            "security.protocol=SASL_SSL; sasl.mechanisms=PLAIN;sasl.username=u;sasl.password=p=a=s;",
+        )
+        .unwrap();
+        assert_eq!(
+            props,
+            vec![
+                ("security.protocol".into(), "SASL_SSL".into()),
+                ("sasl.mechanisms".into(), "PLAIN".into()),
+                ("sasl.username".into(), "u".into()),
+                ("sasl.password".into(), "p=a=s".into()),
+            ]
+        );
+        assert!(parse_kafka_properties("").unwrap().is_empty());
+        assert!(parse_kafka_properties("security.protocol").is_err());
+        assert!(parse_kafka_properties("=SSL").is_err());
+    }
+
+    #[test]
+    fn kafka_properties_cannot_weaken_delivery_guarantee() {
+        for raw in [
+            "enable.idempotence=false",
+            "acks=0",
+            "delivery.timeout.ms=5000",
+            "bootstrap.servers=evil:9092",
+            "enable.auto.commit=true",
+        ] {
+            assert!(parse_kafka_properties(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn librdkafka_accepts_sasl_ssl_properties_and_rejects_typos() {
+        let mut config = ClientConfig::new();
+        config.set("bootstrap.servers", "127.0.0.1:1");
+        apply_kafka_properties_str(
+            &mut config,
+            "security.protocol=SASL_SSL;sasl.mechanisms=PLAIN;sasl.username=u;sasl.password=p",
+        )
+        .unwrap();
+        let producer: std::result::Result<FutureProducer, _> = config.create();
+        assert!(
+            producer.is_ok(),
+            "SASL_SSL config rejected: {:?}",
+            producer.err()
+        );
+
+        let mut config = ClientConfig::new();
+        config.set("bootstrap.servers", "127.0.0.1:1");
+        apply_kafka_properties_str(&mut config, "security.protoco=SASL_SSL").unwrap();
+        let producer: std::result::Result<FutureProducer, _> = config.create();
+        assert!(producer.is_err(), "typo property must fail loudly");
     }
 }

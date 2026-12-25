@@ -58,6 +58,21 @@ pub struct ReplicationConfig {
     pub use_tls: bool,
     pub status_interval_secs: u64,
     pub idle_wakeup_secs: u64,
+    /// Silence budget after a reply-requested status update: if the
+    /// server sends nothing (not even the keepalive it owes in reply)
+    /// for this long, the peer is declared dead and the session errors
+    /// so the caller reconnects. Without this, a blackholed connection
+    /// (partition, dead host, no FIN) wedges the stream forever: reads
+    /// time out into the idle loop and status writes disappear into
+    /// the kernel buffer while slot lag grows silently.
+    pub dead_peer_timeout_secs: u64,
+    /// Deadline for connection establishment: TCP connect, TLS
+    /// negotiation, and the startup/auth/slot/START_REPLICATION
+    /// handshake as a whole. Without it a blackholed source (SYN
+    /// dropped, or accepts TCP and never speaks) wedges startup and
+    /// every reconnect attempt forever — the streaming dead-peer
+    /// detection never gets a chance to run.
+    pub connect_timeout_secs: u64,
     pub buffer_events: usize,
 }
 
@@ -76,6 +91,8 @@ impl std::fmt::Debug for ReplicationConfig {
             .field("use_tls", &self.use_tls)
             .field("status_interval_secs", &self.status_interval_secs)
             .field("idle_wakeup_secs", &self.idle_wakeup_secs)
+            .field("dead_peer_timeout_secs", &self.dead_peer_timeout_secs)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
             .field("buffer_events", &self.buffer_events)
             .finish()
     }
@@ -96,6 +113,8 @@ impl Default for ReplicationConfig {
             use_tls: false,
             status_interval_secs: 10,
             idle_wakeup_secs: 10,
+            dead_peer_timeout_secs: 60,
+            connect_timeout_secs: 30,
             buffer_events: DEFAULT_BUFFER_EVENTS,
         }
     }
@@ -315,13 +334,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
     /// Run the full session: startup, auth, optional temporary slot,
     /// START_REPLICATION, then the streaming loop until shutdown or error.
     pub async fn run(&mut self) -> ReplResult<()> {
-        self.startup().await?;
-        self.authenticate().await?;
-        if self.cfg.temporary {
-            self.create_temp_slot().await?;
-        }
-        self.start_replication().await?;
+        self.establish().await?;
         self.stream_loop().await
+    }
+
+    /// Startup + auth + optional temporary slot + START_REPLICATION,
+    /// under one establishment deadline (see `connect_timeout_secs`).
+    async fn establish(&mut self) -> ReplResult<()> {
+        let bound = std::time::Duration::from_secs(self.cfg.connect_timeout_secs.max(1));
+        tokio::time::timeout(bound, async {
+            self.startup().await?;
+            self.authenticate().await?;
+            if self.cfg.temporary {
+                self.create_temp_slot().await?;
+            }
+            self.start_replication().await
+        })
+        .await
+        .map_err(|_| handshake_timeout(bound))?
+    }
+
+    /// Startup + auth + CREATE_REPLICATION_SLOT ... EXPORT_SNAPSHOT
+    /// under the same establishment deadline.
+    pub async fn establish_snapshot(&mut self) -> ReplResult<(String, Lsn)> {
+        let bound = std::time::Duration::from_secs(self.cfg.connect_timeout_secs.max(1));
+        tokio::time::timeout(bound, async {
+            self.startup().await?;
+            self.authenticate().await?;
+            self.create_slot_export_snapshot().await
+        })
+        .await
+        .map_err(|_| handshake_timeout(bound))?
     }
 
     // ── Startup ───────────────────────────────────────────────────────────────
@@ -519,8 +562,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
     async fn stream_loop(&mut self) -> ReplResult<()> {
         let status_interval = std::time::Duration::from_secs(self.cfg.status_interval_secs);
         let idle_wakeup = std::time::Duration::from_secs(self.cfg.idle_wakeup_secs);
+        let dead_peer_timeout =
+            std::time::Duration::from_secs(self.cfg.dead_peer_timeout_secs.max(1));
 
         let mut last_status = Instant::now() - status_interval;
+        // Set when an idle status update requested a reply and nothing
+        // has arrived since; cleared by any inbound message. Only this
+        // clock declares the peer dead, so a long downstream-backpressure
+        // stall (loop not reading, peer alive but idle) cannot false-fire:
+        // the clock starts only once the loop is idle and has asked.
+        let mut awaiting_reply_since: Option<Instant> = None;
         let mut last_applied = self.progress.load_applied();
 
         const DRAIN_BATCH: usize = 256;
@@ -541,7 +592,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
             // ── Drain phase: tight loop while BufReader has buffered data ─────
             let mut drained = 0;
             while self.stream.buffer().len() >= 5 && drained < DRAIN_BATCH {
-                let msg = self.read_message().await?;
+                // A partial message followed by silence must not hang the
+                // loop (it also ignores the stop signal): bound the wait
+                // for the rest of the message by the dead-peer budget.
+                let msg = match tokio::time::timeout(dead_peer_timeout, self.read_message()).await {
+                    Ok(inner) => inner?,
+                    Err(_) => {
+                        return Err(ReplError::Io(std::sync::Arc::new(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "no complete message from PostgreSQL for {}s                                  (dead peer?); reconnecting",
+                                dead_peer_timeout.as_secs()
+                            ),
+                        ))));
+                    }
+                };
+                awaiting_reply_since = None;
                 drained += 1;
                 match msg.tag {
                     b'd' => {
@@ -584,10 +650,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
                     match res {
                         Ok(inner) => inner?,
                         Err(_) => {
-                            // Idle timeout — send status update and continue
+                            // Idle timeout. Request a reply: a live
+                            // walsender answers with a keepalive even
+                            // when wal_sender_timeout=0, so continued
+                            // silence means a blackholed connection,
+                            // not an idle database. Declare it dead
+                            // after the budget so the session reconnects
+                            // instead of holding the slot forever.
+                            if let Some(since) = awaiting_reply_since {
+                                if since.elapsed() >= dead_peer_timeout {
+                                    return Err(ReplError::Io(std::sync::Arc::new(
+                                        std::io::Error::new(
+                                            std::io::ErrorKind::TimedOut,
+                                            format!(
+                                                "no message from PostgreSQL for {}s                                                  despite reply-requested status updates                                                  (dead peer?); reconnecting",
+                                                dead_peer_timeout.as_secs()
+                                            ),
+                                        ),
+                                    )));
+                                }
+                            } else {
+                                awaiting_reply_since = Some(Instant::now());
+                            }
                             let applied = self.progress.load_applied();
                             last_applied = applied;
-                            self.send_feedback(applied, false).await?;
+                            self.send_feedback(applied, true).await?;
                             last_status = Instant::now();
                             continue;
                         }
@@ -595,6 +682,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
                 }
             };
 
+            awaiting_reply_since = None;
             match msg.tag {
                 b'd' => {
                     if self
@@ -747,8 +835,45 @@ fn parse_data_row(payload: &[u8]) -> ReplResult<Vec<Option<String>>> {
 /// 1. Send SSLRequest (Int32 8, Int32 80877103)
 /// 2. Read the server's one-byte response ('S' = proceed, 'N' = reject)
 /// 3. Wrap the TCP stream in a rustls TLS session
+fn handshake_timeout(bound: std::time::Duration) -> ReplError {
+    ReplError::Protocol(format!(
+        "replication handshake timed out after {}s (source accepted \
+         the connection but never completed startup/auth)",
+        bound.as_secs()
+    ))
+}
+
+/// TCP connect under the establishment deadline: a dropped SYN
+/// otherwise waits out the OS retransmit budget (minutes) per
+/// reconnect attempt.
+async fn connect_tcp(cfg: &ReplicationConfig) -> ReplResult<TcpStream> {
+    let bound = std::time::Duration::from_secs(cfg.connect_timeout_secs.max(1));
+    tokio::time::timeout(bound, TcpStream::connect((cfg.host.as_str(), cfg.port)))
+        .await
+        .map_err(|_| {
+            ReplError::Protocol(format!(
+                "TCP connect to {}:{} timed out after {}s",
+                cfg.host,
+                cfg.port,
+                bound.as_secs()
+            ))
+        })?
+        .map_err(ReplError::from)
+}
+
 #[cfg(feature = "tls")]
 async fn negotiate_tls(
+    cfg: &ReplicationConfig,
+    tcp: TcpStream,
+) -> ReplResult<tokio_rustls::client::TlsStream<TcpStream>> {
+    let bound = std::time::Duration::from_secs(cfg.connect_timeout_secs.max(1));
+    tokio::time::timeout(bound, negotiate_tls_inner(cfg, tcp))
+        .await
+        .map_err(|_| handshake_timeout(bound))?
+}
+
+#[cfg(feature = "tls")]
+async fn negotiate_tls_inner(
     cfg: &ReplicationConfig,
     mut tcp: TcpStream,
 ) -> ReplResult<tokio_rustls::client::TlsStream<TcpStream>> {
@@ -778,7 +903,8 @@ async fn negotiate_tls(
         }
     }
 
-    let config = crate::utils::tls::client_config();
+    let config = crate::utils::tls::client_config()
+        .map_err(|e| ReplError::Protocol(format!("TLS client config: {e}")))?;
 
     let connector = RustlsTlsConnector::from(Arc::new(config));
     let domain = rustls::pki_types::ServerName::try_from(cfg.host.clone())
@@ -819,7 +945,7 @@ impl SnapshotSlot {
     /// Connect (replication mode), authenticate, and create `cfg.slot` with
     /// `EXPORT_SNAPSHOT`. Fails if the slot already exists.
     pub async fn create(cfg: &ReplicationConfig) -> anyhow::Result<Self> {
-        let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port)).await?;
+        let tcp = connect_tcp(cfg).await?;
         tcp.set_nodelay(true)?;
 
         let (tx, _rx) = mpsc::channel(1);
@@ -831,9 +957,7 @@ impl SnapshotSlot {
             let tls_stream = negotiate_tls(cfg, tcp).await?;
             let mut proto =
                 ReplicationProtocol::new(tls_stream, cfg.clone(), progress, stop_rx, tx);
-            proto.startup().await?;
-            proto.authenticate().await?;
-            let (snapshot_name, consistent_point) = proto.create_slot_export_snapshot().await?;
+            let (snapshot_name, consistent_point) = proto.establish_snapshot().await?;
             return Ok(Self {
                 snapshot_name,
                 consistent_point,
@@ -850,9 +974,7 @@ impl SnapshotSlot {
         }
 
         let mut proto = ReplicationProtocol::new(tcp, cfg.clone(), progress, stop_rx, tx);
-        proto.startup().await?;
-        proto.authenticate().await?;
-        let (snapshot_name, consistent_point) = proto.create_slot_export_snapshot().await?;
+        let (snapshot_name, consistent_point) = proto.establish_snapshot().await?;
         Ok(Self {
             snapshot_name,
             consistent_point,
@@ -889,7 +1011,7 @@ impl Worker {
     }
 
     async fn run(&mut self) -> ReplResult<()> {
-        let tcp = TcpStream::connect((self.cfg.host.as_str(), self.cfg.port)).await?;
+        let tcp = connect_tcp(&self.cfg).await?;
         tcp.set_nodelay(true)?;
 
         #[cfg(feature = "tls")]
@@ -1271,6 +1393,74 @@ mod tests {
         // Graceful shutdown via stop signal
         stop_tx.send(true).unwrap();
         assert!(handle.await.unwrap().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn establish_times_out_on_silent_peer() {
+        // Blackhole at establishment: TCP accepted, startup sent, then
+        // silence. Without the deadline this wedges startup/reconnect
+        // forever and dead-peer detection never runs.
+        let (client, _server) = duplex();
+        let (mut proto, _rx, _stop) = test_proto(client, "");
+        proto.cfg.connect_timeout_secs = 2;
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(60), proto.establish())
+            .await
+            .expect("establish must not hang on a silent peer");
+        let err = res.expect_err("silent peer must time out");
+        assert!(
+            err.to_string().contains("handshake timed out"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_loop_declares_silent_peer_dead() {
+        // Blackhole shape: the peer accepts status updates but never
+        // sends anything back — not even the keepalive owed in reply to
+        // a reply-requested update. The loop must error (so the session
+        // reconnects) instead of idling forever holding the slot.
+        let (client, _server) = duplex();
+        let (mut proto, _rx, _stop) = test_proto(client, "");
+        proto.cfg.idle_wakeup_secs = 1;
+        proto.cfg.dead_peer_timeout_secs = 3;
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(60), proto.stream_loop())
+            .await
+            .expect("stream_loop must not hang on a silent peer");
+        let err = res.expect_err("silent peer must be declared dead");
+        assert!(
+            err.to_string().contains("dead peer"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_loop_bounds_partial_message_silence() {
+        // Header promises a payload that never fully arrives: the drain
+        // phase must not wait forever (it would also ignore stop).
+        let (client, mut server) = duplex();
+        let (mut proto, _rx, _stop) = test_proto(client, "");
+        proto.cfg.dead_peer_timeout_secs = 3;
+
+        let handle = tokio::spawn(async move { proto.stream_loop().await });
+        // 'd' + length 104 (100 payload bytes), then only 10 bytes.
+        let mut partial = vec![b'd'];
+        partial.extend_from_slice(&104i32.to_be_bytes());
+        partial.extend_from_slice(&[0u8; 10]);
+        use tokio::io::AsyncWriteExt;
+        server.write_all(&partial).await.unwrap();
+        server.flush().await.unwrap();
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(60), handle)
+            .await
+            .expect("stream_loop must not hang on a partial message")
+            .unwrap();
+        let err = res.expect_err("partial message silence must error");
+        assert!(
+            err.to_string().contains("dead peer"),
+            "unexpected error: {err}"
+        );
     }
 
     // ── Full session ──────────────────────────────────────────────────────────

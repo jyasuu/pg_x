@@ -51,19 +51,9 @@ struct IcebergSinkInner {
 
 impl IcebergSink {
     pub(crate) async fn new(args: &IcebergArgs) -> Result<Self> {
-        use iceberg::memory::{MemoryCatalogBuilder, MEMORY_CATALOG_WAREHOUSE};
-        use iceberg::CatalogBuilder;
-
-        let catalog = MemoryCatalogBuilder::default()
-            .load(
-                "pgx",
-                HashMap::from([(
-                    MEMORY_CATALOG_WAREHOUSE.to_string(),
-                    format!("file://{}", args.warehouse_path),
-                )]),
-            )
-            .await
-            .context("Failed to create memory catalog")?;
+        // Shared builder: guarantees files land on disk (see
+        // utils::iceberg_catalog for the in-memory-storage trap).
+        let catalog = crate::utils::iceberg_catalog::local_catalog(&args.warehouse_path).await?;
 
         Ok(IcebergSink {
             catalog,

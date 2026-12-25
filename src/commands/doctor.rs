@@ -1,6 +1,6 @@
+use crate::utils::pretty::Colorize;
 use anyhow::Result;
 use clap::Args;
-use colored::Colorize;
 use std::process::Command;
 
 use crate::utils::config::Config;

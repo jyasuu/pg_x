@@ -119,8 +119,15 @@ struct OAuthValidator {
 }
 
 async fn fetch_jwks(uri: &str) -> Result<JwkSet> {
+    let client = crate::utils::tls::http_client(JWKS_FETCH_TIMEOUT)?;
     let body = tokio::time::timeout(JWKS_FETCH_TIMEOUT, async {
-        reqwest::get(uri).await?.error_for_status()?.text().await
+        client
+            .get(uri)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await
     })
     .await
     .map_err(|_| anyhow::anyhow!("JWKS fetch timed out"))??;
@@ -131,7 +138,20 @@ impl OAuthValidator {
     async fn discover(issuer: &str, audience: Option<String>) -> Result<Self> {
         let issuer = issuer.trim_end_matches('/').to_string();
         let config_url = format!("{}/.well-known/openid-configuration", issuer);
-        let oidc: OidcConfig = reqwest::get(&config_url).await?.json().await?;
+        // Same bound as the JWKS fetch: a blackholed issuer must not
+        // wedge MCP startup forever (reqwest::get has no timeout).
+        let client = crate::utils::tls::http_client(JWKS_FETCH_TIMEOUT)?;
+        let oidc: OidcConfig = tokio::time::timeout(JWKS_FETCH_TIMEOUT, async {
+            client
+                .get(&config_url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("OIDC discovery fetch timed out"))??;
         if oidc.issuer.trim_end_matches('/') != issuer {
             anyhow::bail!(
                 "OIDC issuer mismatch: provider reports '{}', expected '{}'",

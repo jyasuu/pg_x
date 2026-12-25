@@ -1,0 +1,119 @@
+# Prometheus alert rules for pgx replicate (starter set).
+#
+# Load with Prometheus `rule_files:` and scrape the pgx /metrics
+# endpoint (--metrics-addr). Thresholds are starting points, not
+# guarantees: lag/retained-WAL limits depend on your source disk and
+# write rate, DLQ age on your replay SLA. Tune before paging anyone.
+#
+# Notes on the series used here:
+# - The slot gauges come from the slot health monitor (default poll
+#   60s); they are absent with --slot-health-interval-secs 0, in which
+#   case the slot rules below never fire — PgxMetricsAbsent is the
+#   guard for a missing scrape, not for a disabled monitor.
+# - pgx_dlq_oldest_age_seconds is absent when the DLQ is empty; that
+#   is the healthy state, so its rule needs no absent() guard.
+# - pgx_delivery_failures_total counts events that failed after all
+#   retries; the stream then stops without acking and the event is
+#   redelivered, so a single failure is not data loss — persistence
+#   is the signal.
+
+groups:
+  - name: pgx
+    rules:
+      - alert: PgxMetricsAbsent
+        expr: absent(pgx_ready)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "pgx metrics are not being scraped (process down or --metrics-addr unset)"
+
+      - alert: PgxNotReady
+        expr: pgx_ready == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "pgx has not been streaming for 5m (startup, snapshot copy, or reconnect loop)"
+
+      - alert: PgxSlotInactive
+        expr: pgx_slot_active == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "pgx replication slot is inactive; WAL is accumulating on the source"
+
+      # Lag = acknowledged position behind the WAL head. A large but
+      # shrinking lag after a restart is normal catch-up; lag that
+      # stays large means the sink cannot keep up.
+      - alert: PgxSlotLagHigh
+        expr: pgx_slot_lag_bytes > 1073741824
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "pgx slot lag above 1 GiB for 10m (sink slower than the write rate)"
+
+      # Retained WAL is pinned on the source disk. This is the
+      # disk-exhaustion bound: set the threshold to a fraction of the
+      # WAL volume you can afford, well below free disk.
+      - alert: PgxRetainedWalHigh
+        expr: pgx_slot_retained_wal_bytes > 10737418240
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "pgx slot retains over 10 GiB of WAL; source disk is at risk"
+
+      - alert: PgxDeliveryFailures
+        expr: increase(pgx_delivery_failures_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "pgx delivery failures in the last 5m (events redeliver; check the sink)"
+
+      # Operator-class failures (auth/config) never recover on their
+      # own; page immediately instead of waiting out redelivery.
+      - alert: PgxOperatorFailures
+        expr: increase(pgx_delivery_failures_by_class_total{class="operator"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "pgx operator-class delivery failure (credentials/permissions/config)"
+
+      - alert: PgxDlqNotEmpty
+        expr: pgx_dlq_depth > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "pgx DLQ has records waiting for replay for 15m"
+
+      - alert: PgxDlqOldestTooOld
+        expr: pgx_dlq_oldest_age_seconds > 3600
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "oldest pgx DLQ record is over 1h old (tune to your replay SLA)"
+
+      - alert: PgxDlqCorruptLines
+        expr: pgx_dlq_corrupt_lines > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "pgx DLQ file has corrupt lines (a torn final line self-heals; persistence does not)"
+
+      # One session is normal; repeated new sessions mean the source
+      # connection or the sink keeps dropping.
+      - alert: PgxReconnectChurn
+        expr: increase(pgx_sessions_started_total[15m]) > 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "pgx started more than 3 replication sessions in 15m"

@@ -120,14 +120,20 @@ use crate::utils::config::{
 };
 use crate::utils::session_loop::{self, ReconnectConfig, SessionExit};
 use crate::utils::signal::{parse_key_val, spawn_shutdown_watcher, until_shutdown};
-use crate::utils::tls;
+use crate::utils::{db, tls};
 
 pub(crate) use self::applier::PostgresApplier;
 #[cfg(test)]
 pub(crate) use self::applier::{statement_for, SchemaMap};
 use self::filter::RowFilter;
+#[cfg(feature = "iceberg")]
+pub(crate) use self::iceberg::{IcebergArgs, IcebergSink};
+#[cfg(feature = "parquet")]
+pub(crate) use self::parquet::{ParquetArgs, ParquetSink};
 use self::replicate_session::{Applier, ReplicateSession, ReplicateSessionConfig};
 use self::sinks::build_fan_out_sink;
+#[cfg(any(feature = "parquet", feature = "iceberg"))]
+pub(crate) use self::sinks::WalSink;
 use self::transforms::ColumnTransforms;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -291,7 +297,7 @@ pub struct ReplicateArgs {
 
     /// Additional sinks for fan-out (repeatable).
     /// Format: type:key=val,key=val,...
-    /// Types: stdout, shell, webhook, kafka, rabbitmq
+    /// Types: stdout, shell, webhook, kafka, rabbitmq, nats, elasticsearch, parquet
     /// Example: --sink "webhook:url=https://hooks.example.com/events"
     ///          --sink "kafka:brokers=localhost:9092,topic=pgx-wal"
     #[arg(long = "sink")]
@@ -354,6 +360,10 @@ pub enum ReplicateDownstreamCommand {
     /// Forward events to NATS JetStream.
     #[cfg(feature = "nats")]
     Nats(NatsArgs),
+
+    /// Index WAL events into Elasticsearch (document _id = event_id).
+    #[cfg(feature = "elasticsearch")]
+    Elasticsearch(ElasticsearchArgs),
 
     /// Apply WAL changes directly to a PostgreSQL target database.
     Postgres(PostgresArgs),
@@ -448,6 +458,16 @@ pub struct NatsArgs {
     /// Create the stream if it does not exist.
     #[arg(long)]
     pub nats_create_stream: bool,
+}
+
+#[cfg(feature = "elasticsearch")]
+#[derive(Args)]
+pub struct ElasticsearchArgs {
+    #[arg(long, env = "ES_URL", default_value = "http://localhost:9200")]
+    pub es_url: String,
+    /// Index the WAL event documents land in.
+    #[arg(long, default_value = "pgx-wal")]
+    pub index: String,
 }
 
 /// What the PostgreSQL applier does when an INSERT hits a unique-index
@@ -633,6 +653,14 @@ pub async fn run(
                         a.topic = t.clone();
                     }
                 }
+                #[cfg(feature = "elasticsearch")]
+                (
+                    ReplicateDownstreamCommand::Elasticsearch(a),
+                    DownstreamSinkKind::Elasticsearch { url, index, .. },
+                ) => {
+                    a.es_url = url.clone();
+                    a.index = index.clone();
+                }
                 (
                     ReplicateDownstreamCommand::Postgres(a),
                     DownstreamSinkKind::Postgres {
@@ -802,7 +830,7 @@ pub async fn run(
     info!("Connecting to PostgreSQL…");
 
     let mgmt_connector = tls::build_tls(use_tls)?;
-    let (mgmt_client, mgmt_conn) = tokio_postgres::connect(&base_url, mgmt_connector)
+    let (mgmt_client, mgmt_conn) = db::connect_bounded(&base_url, mgmt_connector)
         .await
         .context("Failed to connect to PostgreSQL")?;
     tokio::spawn(async move {
@@ -914,7 +942,7 @@ pub async fn run(
         };
         let copy_result = until_shutdown(&shutdown_rx, async {
             let connector = tls::build_tls(use_tls)?;
-            let (mut copy_client, copy_conn) = tokio_postgres::connect(&base_url, connector)
+            let (mut copy_client, copy_conn) = db::connect_bounded(&base_url, connector)
                 .await
                 .context("Failed to connect for snapshot copy")?;
             tokio::spawn(async move {
@@ -1000,7 +1028,7 @@ pub async fn run(
         };
         let started = std::time::Instant::now();
         let connector = tls::build_tls(use_tls)?;
-        let (mut copy_client, copy_conn) = tokio_postgres::connect(&base_url, connector)
+        let (mut copy_client, copy_conn) = db::connect_bounded(&base_url, connector)
             .await
             .context("Failed to connect for backfill copy")?;
         tokio::spawn(async move {

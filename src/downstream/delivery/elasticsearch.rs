@@ -20,9 +20,7 @@ pub struct Elasticsearch {
 
 impl Elasticsearch {
     pub fn new(es_url: &str) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let client = crate::utils::tls::http_client(Duration::from_secs(30))?;
         let es_url = es_url.trim_end_matches('/').to_string();
         let bulk_buffer = BulkBuffer::new(client.clone(), es_url.clone(), 500);
         let (flush_tx, flush_rx) = tokio::sync::watch::channel(false);

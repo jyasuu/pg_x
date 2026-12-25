@@ -1,7 +1,18 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::collections::HashMap;
+use std::time::Duration;
 use tracing::warn;
+
+/// Per-statement bound on the target, same 30 s budget as the webhook /
+/// Elasticsearch / shell sinks. Without it a target lock wait (or a hung
+/// statement) wedges the stream forever with the source slot held: no
+/// retry, no DLQ, graceful shutdown stuck in-flight. Enforced server-side
+/// (`SET LOCAL`) so the statement is cancelled cleanly and the target
+/// transaction rolls back, rather than abandoning the client future.
+const APPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on (re)connecting to the target, matching `utils::db`.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 use super::{OnConflict, PostgresArgs};
 use crate::replication::event::{ColVal, Row, WalEvent};
@@ -276,7 +287,9 @@ pub(crate) trait StatementExecutor: Send {
 
 /// Apply one source WAL transaction's events to the target in a single target
 /// transaction. Skipped statements are never executed. When every statement is
-/// skipped the target is not touched at all.
+/// skipped the target is not touched at all. (Production goes through
+/// `PostgresApplier::with_txn_retry`; this seam is exercised by tests.)
+#[cfg(test)]
 pub(crate) async fn apply<E: StatementExecutor + ?Sized>(
     events: &[WalEvent],
     schema_map: &SchemaMap,
@@ -311,26 +324,105 @@ pub(crate) fn statement_for(
 
 struct PgExecutor<'a> {
     client: &'a mut tokio_postgres::Client,
+    timeout: Duration,
+}
+
+/// The target stopped answering at the network level (partition, dead
+/// host, no FIN): the server-side `statement_timeout` may well have
+/// cancelled the statement, but its error can never reach this client,
+/// so waiting on the socket would wedge the stream forever with the
+/// source slot held. Treated as a connection error: the connection's
+/// protocol state is unknown after abandoning the future, so the only
+/// safe move is reconnect and retry the whole transaction once (safe
+/// under the redelivery terms in `with_txn_retry`).
+#[derive(Debug)]
+struct ClientDeadlineExceeded {
+    what: &'static str,
+    deadline: Duration,
+}
+
+impl std::fmt::Display for ClientDeadlineExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "target PostgreSQL did not answer {} within {:?} (client-side deadline; connection presumed blackholed)",
+            self.what, self.deadline
+        )
+    }
+}
+
+impl std::error::Error for ClientDeadlineExceeded {}
+
+/// Client-side deadline for one target round-trip: the server-side
+/// statement bound plus grace for the cancellation error to travel
+/// back. Only a blackholed connection should ever hit this; a live
+/// target answers (or errors) within `timeout`.
+fn client_deadline(timeout: Duration) -> Duration {
+    timeout + timeout / 3
+}
+
+async fn bounded<T>(
+    deadline: Duration,
+    what: &'static str,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(deadline, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(ClientDeadlineExceeded { what, deadline }.into()),
+    }
 }
 
 #[async_trait]
 impl StatementExecutor for PgExecutor<'_> {
     async fn with_txn(&mut self, statements: &[String]) -> Result<()> {
-        let txn = self
-            .client
-            .transaction()
-            .await
-            .context("Failed to begin transaction on target")?;
-        for sql in statements {
-            txn.execute(sql, &[])
+        let deadline = client_deadline(self.timeout);
+        let txn = bounded(deadline, "BEGIN", async {
+            self.client
+                .transaction()
                 .await
-                .with_context(|| format!("Failed to execute on target: {sql:.200}"))?;
-        }
-        txn.commit()
+                .context("Failed to begin transaction on target")
+        })
+        .await?;
+        // Bound every statement in this transaction (lock waits included:
+        // statement_timeout counts time waiting for a lock). SET LOCAL
+        // scopes it to this transaction, so nothing leaks into the pooled
+        // session for other users of the connection.
+        let ms = self.timeout.as_millis();
+        bounded(deadline, "SET LOCAL timeouts", async {
+            txn.batch_execute(&format!(
+                "SET LOCAL lock_timeout = {ms}; SET LOCAL statement_timeout = {ms}"
+            ))
             .await
-            .context("Failed to commit transaction on target")?;
+            .context("Failed to set apply timeouts on target")
+        })
+        .await?;
+        for sql in statements {
+            bounded(deadline, "an apply statement", async {
+                txn.execute(sql, &[])
+                    .await
+                    .with_context(|| format!("Failed to execute on target: {sql:.200}"))
+            })
+            .await?;
+        }
+        bounded(deadline, "COMMIT", async {
+            txn.commit()
+                .await
+                .context("Failed to commit transaction on target")
+        })
+        .await?;
         Ok(())
     }
+}
+
+/// True when the failure means the target connection itself is gone
+/// (server restart, terminated backend, dropped network), as opposed to
+/// the target answering with a SQL error. Only the former is worth a
+/// reconnect-and-retry: a SQL error would fail identically on a fresh
+/// connection.
+fn is_connection_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<ClientDeadlineExceeded>().is_some())
+        || crate::utils::db::is_connection_error(err)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -342,9 +434,43 @@ impl StatementExecutor for PgExecutor<'_> {
 
 pub(crate) struct PostgresApplier {
     client: tokio_postgres::Client,
+    /// Kept so a dead target connection can be re-established in-process:
+    /// the applier outlives source reconnects, so without this a target
+    /// restart wedged every later transaction until pgx itself restarted.
+    url: String,
+    timeout: Duration,
     buffer: Vec<WalEvent>,
     schema_map: SchemaMap,
     on_conflict: OnConflict,
+}
+
+async fn connect_target(url: &str) -> Result<tokio_postgres::Client> {
+    // Shared bounded connect: 30 s establishment deadline plus tightened
+    // TCP keepalive (see utils::db::parse_config). TLS follows the
+    // target URL's sslmode, like every other connect path: this used to
+    // hard-code NoTls, so `sslmode=require` on a managed target could
+    // never connect and `prefer` silently stayed plain. With the `tls`
+    // feature built the rustls connector is offered (prefer attempts
+    // TLS, disable stays plain, PGX_TLS_CA roots apply); without it,
+    // sslmode=require fails loudly instead of downgrading.
+    let connector = crate::utils::tls::build_tls(crate::utils::db::sslmode_requires_tls(url)?)?;
+    let (client, conn) = crate::utils::db::connect_bounded(url, connector)
+        .await
+        .context("Failed to connect to target PostgreSQL database")?;
+
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::error!(error = %e, "Target PG connection error");
+        }
+    });
+
+    let version: String =
+        tokio::time::timeout(CONNECT_TIMEOUT, client.query_one("SELECT version()", &[]))
+            .await
+            .map_err(|_| anyhow::anyhow!("Target PostgreSQL version query timed out"))??
+            .get(0);
+    tracing::info!(version = %version, "Connected to target PostgreSQL");
+    Ok(client)
 }
 
 impl PostgresApplier {
@@ -352,20 +478,10 @@ impl PostgresApplier {
         let url = args
             .target_url
             .as_deref()
-            .context("Postgres sink: --target-url is required (or set PGX_REPLICATE_TARGET_URL)")?;
+            .context("Postgres sink: --target-url is required (or set PGX_REPLICATE_TARGET_URL)")?
+            .to_string();
 
-        let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
-            .await
-            .context("Failed to connect to target PostgreSQL database")?;
-
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                tracing::error!(error = %e, "Target PG connection error");
-            }
-        });
-
-        let version: String = client.query_one("SELECT version()", &[]).await?.get(0);
-        tracing::info!(version = %version, "Connected to target PostgreSQL");
+        let client = connect_target(&url).await?;
 
         let mut schema_map = HashMap::new();
         for mapping in &args.schema_map {
@@ -386,6 +502,8 @@ impl PostgresApplier {
 
         Ok(Self {
             client,
+            url,
+            timeout: APPLY_TIMEOUT,
             buffer: Vec::with_capacity(args.batch_size as usize),
             schema_map,
             on_conflict: args.on_conflict,
@@ -420,10 +538,36 @@ impl PostgresApplier {
         let Some(sql) = statement_for(event, &self.schema_map, self.on_conflict)? else {
             return Ok(());
         };
-        let mut executor = PgExecutor {
+        self.with_txn_retry(&[sql]).await
+    }
+
+    /// Run one target transaction; if the target connection turns out to
+    /// be dead, reconnect once and retry the whole transaction once.
+    /// Retrying is safe under the same terms as source redelivery: the
+    /// failed transaction either never committed (dead connection rolls
+    /// back server-side) or committed with its response lost, in which
+    /// case INSERTs no-op via ON CONFLICT DO NOTHING (default) and
+    /// UPDATE/DELETE re-apply harmlessly. SQL errors are not retried.
+    async fn with_txn_retry(&mut self, statements: &[String]) -> Result<()> {
+        let result = PgExecutor {
             client: &mut self.client,
-        };
-        executor.with_txn(&[sql]).await
+            timeout: self.timeout,
+        }
+        .with_txn(statements)
+        .await;
+        match result {
+            Err(e) if is_connection_error(&e) => {
+                warn!(error = %e, "Target PG connection lost; reconnecting and retrying transaction once");
+                self.client = connect_target(&self.url).await?;
+                PgExecutor {
+                    client: &mut self.client,
+                    timeout: self.timeout,
+                }
+                .with_txn(statements)
+                .await
+            }
+            other => other,
+        }
     }
 
     /// Apply the buffered source transaction to the target as one transaction.
@@ -432,10 +576,11 @@ impl PostgresApplier {
             return Ok(());
         }
         let events = std::mem::take(&mut self.buffer);
-        let mut executor = PgExecutor {
-            client: &mut self.client,
-        };
-        let result = apply(&events, &self.schema_map, self.on_conflict, &mut executor).await;
+        let statements = gen_statements(&events, &self.schema_map, self.on_conflict);
+        if statements.is_empty() {
+            return Ok(());
+        }
+        let result = self.with_txn_retry(&statements).await;
         result.map(|()| tracing::debug!(applied = events.len(), "Applied transaction to target"))
     }
 }
@@ -711,6 +856,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_deadline_fires_on_a_silent_target() {
+        // A blackholed target never answers: the client-side deadline
+        // must fire and classify as a connection error so the applier
+        // reconnects and retries instead of wedging the stream.
+        let err = bounded(Duration::from_millis(50), "an apply statement", async {
+            std::future::pending::<Result<()>>().await
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("blackholed"), "err: {err:#}");
+        assert!(is_connection_error(&err));
+        // A live target answering inside the deadline passes through.
+        let ok = bounded(Duration::from_secs(5), "COMMIT", async { Ok(7) })
+            .await
+            .unwrap();
+        assert_eq!(ok, 7);
+        // Deadline leaves grace beyond the server-side statement bound
+        // so a live target's cancellation error wins the race.
+        assert_eq!(
+            client_deadline(Duration::from_secs(30)),
+            Duration::from_secs(40)
+        );
+    }
+
+    #[tokio::test]
     async fn apply_surfaces_a_dead_target() {
         let events = vec![insert("public", "orders", row(&[("id", "1")]))];
         let mut ex = DeadExecutor;
@@ -832,6 +1002,7 @@ mod tests {
         )];
         let mut ex = PgExecutor {
             client: &mut client,
+            timeout: APPLY_TIMEOUT,
         };
         apply(&events, &empty_map(), OnConflict::DoNothing, &mut ex)
             .await
@@ -858,6 +1029,112 @@ mod tests {
         assert_eq!(count, 1, "redelivery must not duplicate the row");
         client
             .batch_execute("DROP TABLE public.pgx_applier_redelivery_test")
+            .await
+            .unwrap();
+    }
+
+    /// Real-target proof that a dead target connection (restart /
+    /// terminated backend) no longer wedges the applier for the life of
+    /// the process, and that a lock wait is bounded instead of hanging
+    /// the stream. Run when PGX_TEST_TARGET_URL is set; skipped otherwise.
+    #[tokio::test]
+    async fn applier_reconnects_after_backend_termination_and_bounds_lock_wait() {
+        let Ok(url) = std::env::var("PGX_TEST_TARGET_URL") else {
+            return;
+        };
+        let (admin, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .expect("connect PGX_TEST_TARGET_URL");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        admin
+            .batch_execute(
+                "DROP TABLE IF EXISTS public.pgx_applier_reconnect_test; \
+                 CREATE TABLE public.pgx_applier_reconnect_test \
+                 (id int PRIMARY KEY, status text)",
+            )
+            .await
+            .unwrap();
+
+        let args = PostgresArgs {
+            target_url: Some(url.clone()),
+            schema_map: Vec::new(),
+            batch_size: 1000,
+            on_conflict: OnConflict::DoNothing,
+        };
+        let mut applier = PostgresApplier::connect(&args).await.unwrap();
+        let ev = insert(
+            "public",
+            "pgx_applier_reconnect_test",
+            row(&[("id", "1"), ("status", "new")]),
+        );
+        applier.apply_event(&ev).await.unwrap();
+
+        // Kill the applier's backend out from under it (target restart
+        // shape). The next apply must reconnect and land, not fail for
+        // the rest of the process lifetime.
+        let pid: i32 = applier
+            .client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        admin
+            .query_one("SELECT pg_terminate_backend($1)", &[&pid])
+            .await
+            .unwrap();
+        let ev2 = insert(
+            "public",
+            "pgx_applier_reconnect_test",
+            row(&[("id", "2"), ("status", "new")]),
+        );
+        applier
+            .apply_event(&ev2)
+            .await
+            .expect("apply after backend termination must reconnect and land");
+
+        // Lock wait bound: hold an ACCESS EXCLUSIVE lock from admin, then
+        // an apply with a short injected timeout must error promptly
+        // instead of waiting for the lock forever.
+        applier.timeout = Duration::from_millis(300);
+        let mut admin = admin;
+        let lock_txn = admin.transaction().await.unwrap();
+        lock_txn
+            .batch_execute("LOCK TABLE public.pgx_applier_reconnect_test IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let ev3 = insert(
+            "public",
+            "pgx_applier_reconnect_test",
+            row(&[("id", "3"), ("status", "new")]),
+        );
+        let started = std::time::Instant::now();
+        let err = applier.apply_event(&ev3).await.unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "lock wait must be bounded, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            format!("{err:#}").contains("lock timeout")
+                || format!("{err:#}").contains("statement timeout")
+                || format!("{err:#}").contains("canceling statement"),
+            "expected a timeout error: {err:#}"
+        );
+        lock_txn.rollback().await.unwrap();
+
+        let count: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM public.pgx_applier_reconnect_test",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 2, "rows 1 and 2 landed; timed-out row 3 did not");
+        admin
+            .batch_execute("DROP TABLE public.pgx_applier_reconnect_test")
             .await
             .unwrap();
     }

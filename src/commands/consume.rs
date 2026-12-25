@@ -574,16 +574,86 @@ impl SqlParam {
 /// (`statements = […]`) wraps each message's writes in one explicit
 /// transaction: all statements commit or none do, so a failure mid-way leaves
 /// DB B untouched and redelivery starts clean.
+/// Per-round-trip deadline for a mutation statement. Matches the
+/// replicate applier's client-side bound (30s server-side + grace):
+/// only a blackholed target (accepts TCP, never answers) or a lock
+/// wait longer than this should ever hit it, and either must fail the
+/// message in bounded time instead of wedging consume forever.
+const MUTATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(40);
+
+#[derive(Debug)]
+struct MutateDeadlineExceeded {
+    what: &'static str,
+    deadline: std::time::Duration,
+}
+
+impl std::fmt::Display for MutateDeadlineExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "mutation target PostgreSQL did not answer {} within {:?} (client-side deadline; connection presumed blackholed)",
+            self.what, self.deadline
+        )
+    }
+}
+
+impl std::error::Error for MutateDeadlineExceeded {}
+
+async fn mutate_bounded<T>(
+    deadline: std::time::Duration,
+    what: &'static str,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(deadline, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(MutateDeadlineExceeded { what, deadline }.into()),
+    }
+}
+
+/// True when the failure means the target connection itself is gone
+/// (server restart, terminated backend, dropped/blackholed network),
+/// as opposed to the target answering with a SQL error. Only the
+/// former is worth a reconnect-and-retry: a SQL error would fail
+/// identically on a fresh connection.
+fn mutate_is_connection_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<MutateDeadlineExceeded>().is_some())
+        || crate::utils::db::is_connection_error(err)
+}
+
+/// One dedicated target connection, shared by every mutation pointing
+/// at the same URL. The prepared-statement cache lives here, not on
+/// the sink: statements are prepared on this client, so a reconnect
+/// must invalidate the cache for every sink sharing the connection —
+/// a per-sink cache would hand a fresh client statement handles from
+/// the dead one.
+struct MutateTarget {
+    url: String,
+    use_tls: bool,
+    client: tokio_postgres::Client,
+    cache: HashMap<String, tokio_postgres::Statement>,
+}
+
+impl MutateTarget {
+    async fn reconnect(&mut self) -> Result<()> {
+        self.client = crate::utils::db::connect(&self.url, self.use_tls)
+            .await
+            .context("reconnecting mutation target database")?;
+        self.cache.clear();
+        Ok(())
+    }
+}
+
+type MutateClients = HashMap<String, Arc<tokio::sync::Mutex<MutateTarget>>>;
+
 struct GraphqlMutateConsumeSink {
     /// One dedicated connection per target URL; consume processes messages
     /// serially, so a pool would sit idle.
-    client: Arc<tokio::sync::Mutex<tokio_postgres::Client>>,
-    /// Prepared-statement cache keyed by SQL text; statements prepared on the
-    /// client are valid inside that client's transactions too.
-    cache: tokio::sync::Mutex<HashMap<String, tokio_postgres::Statement>>,
+    target: Arc<tokio::sync::Mutex<MutateTarget>>,
     mutation: String,
     params: Vec<String>,
     statements: Vec<String>,
+    deadline: std::time::Duration,
 }
 
 impl GraphqlMutateConsumeSink {
@@ -684,38 +754,61 @@ impl GraphqlMutateConsumeSink {
     /// connection. If the server cannot infer a parameter's type (`42P18`,
     /// common when a `$n` only appears under casts or set-returning
     /// functions), retry with explicit types taken from the bound values.
+    /// Any other prepare error propagates as-is: falling back on a dead
+    /// connection would mask the connection error the caller needs to
+    /// see to reconnect.
     async fn prepared(
-        &self,
-        client: &tokio_postgres::Client,
+        target: &mut MutateTarget,
         sql: &str,
         bound: &[SqlParam],
+        deadline: std::time::Duration,
     ) -> Result<tokio_postgres::Statement> {
-        let mut cache = self.cache.lock().await;
-        match cache.get(sql) {
-            Some(stmt) => Ok(stmt.clone()),
-            None => {
-                let stmt = match client.prepare(sql).await {
-                    Ok(stmt) => stmt,
-                    // The server could not infer every parameter type; retry
-                    // with explicit types taken from the bound values.
-                    Err(_) => {
-                        let types: Vec<tokio_postgres::types::Type> = (0..Self::max_param(sql))
-                            .map(|i| {
-                                bound
-                                    .get(i)
-                                    .map(SqlParam::pg_type)
-                                    .unwrap_or(tokio_postgres::types::Type::TEXT)
-                            })
-                            .collect();
-                        client.prepare_typed(sql, &types).await.with_context(|| {
-                            format!("preparing statement failed: {}", sql.trim())
-                        })?
-                    }
-                };
-                cache.insert(sql.to_string(), stmt.clone());
-                Ok(stmt)
-            }
+        if let Some(stmt) = target.cache.get(sql) {
+            return Ok(stmt.clone());
         }
+        let stmt = match mutate_bounded(deadline, "PREPARE", async {
+            target
+                .client
+                .prepare(sql)
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await
+        {
+            Ok(stmt) => stmt,
+            Err(err)
+                if err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<tokio_postgres::Error>()
+                        .and_then(|e| e.code())
+                        .is_some_and(|c| c.code() == "42P18")
+                }) =>
+            {
+                let types: Vec<tokio_postgres::types::Type> = (0..Self::max_param(sql))
+                    .map(|i| {
+                        bound
+                            .get(i)
+                            .map(SqlParam::pg_type)
+                            .unwrap_or(tokio_postgres::types::Type::TEXT)
+                    })
+                    .collect();
+                mutate_bounded(deadline, "PREPARE", async {
+                    target
+                        .client
+                        .prepare_typed(sql, &types)
+                        .await
+                        .map_err(anyhow::Error::from)
+                })
+                .await
+                .with_context(|| format!("preparing statement failed: {}", sql.trim()))?
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("preparing statement failed: {}", sql.trim()))
+            }
+        };
+        target.cache.insert(sql.to_string(), stmt.clone());
+        Ok(stmt)
     }
 
     /// The parameter references (`$1…`) a statement binds: a prefix of the
@@ -738,20 +831,49 @@ impl ConsumeSink for GraphqlMutateConsumeSink {
     async fn send(&self, doc: &Value, _msg_id: Option<&str>) -> Result<()> {
         // Idempotency comes from the session-level dedupe cache in
         // --idempotent mode; statements should still be written idempotently
-        // (upserts) since that cache is per-process.
+        // (upserts) since that cache is per-process. That also covers the
+        // reconnect retry below: a deadline can fire after the target
+        // committed but before its answer arrived, so the retry may
+        // re-execute a statement that already landed.
         let bound = Self::bind_params(doc, &self.params, &self.mutation)?;
         // Serialize access: opening a transaction needs &mut on the client,
         // and concurrent sends would interleave statements anyway.
-        let mut client = self.client.lock().await;
+        let mut target = self.target.lock().await;
+        match self.execute_once(&mut target, &bound).await {
+            Ok(()) => Ok(()),
+            Err(err) if mutate_is_connection_error(&err) => {
+                // The target connection is gone (restart, terminated
+                // backend, blackhole). Without this the sink held one
+                // client for the life of the process and every later
+                // message failed until pgx itself restarted.
+                warn!(
+                    mutation = %self.mutation,
+                    error = %format!("{err:#}"),
+                    "mutation target connection lost; reconnecting and retrying once"
+                );
+                target.reconnect().await?;
+                self.execute_once(&mut target, &bound).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
 
+impl GraphqlMutateConsumeSink {
+    async fn execute_once(&self, target: &mut MutateTarget, bound: &[SqlParam]) -> Result<()> {
         if self.statements.len() == 1 {
             let sql = &self.statements[0];
-            let stmt = self.prepared(&client, sql, &bound).await?;
-            let refs = Self::bind_slice(sql, &bound);
-            client
-                .execute(&stmt, &refs)
-                .await
-                .with_context(|| format!("mutation '{}' failed", self.mutation))?;
+            let stmt = Self::prepared(target, sql, bound, self.deadline).await?;
+            let refs = Self::bind_slice(sql, bound);
+            mutate_bounded(self.deadline, "mutation statement", async {
+                target
+                    .client
+                    .execute(&stmt, &refs)
+                    .await
+                    .map_err(anyhow::Error::from)
+            })
+            .await
+            .with_context(|| format!("mutation '{}' failed", self.mutation))?;
             return Ok(());
         }
 
@@ -762,15 +884,24 @@ impl ConsumeSink for GraphqlMutateConsumeSink {
         let mut prepared: Vec<tokio_postgres::Statement> =
             Vec::with_capacity(self.statements.len());
         for sql in &self.statements {
-            prepared.push(self.prepared(&client, sql, &bound).await?);
+            prepared.push(Self::prepared(target, sql, bound, self.deadline).await?);
         }
-        let tx = client
-            .transaction()
-            .await
-            .context("mutation transaction failed to start")?;
+        let tx = mutate_bounded(self.deadline, "BEGIN", async {
+            target
+                .client
+                .transaction()
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await
+        .context("mutation transaction failed to start")?;
         for (sql, stmt) in self.statements.iter().zip(&prepared) {
-            let refs = Self::bind_slice(sql, &bound);
-            tx.execute(stmt, &refs).await.with_context(|| {
+            let refs = Self::bind_slice(sql, bound);
+            mutate_bounded(self.deadline, "mutation statement", async {
+                tx.execute(stmt, &refs).await.map_err(anyhow::Error::from)
+            })
+            .await
+            .with_context(|| {
                 format!(
                     "mutation '{}' failed on statement: {}",
                     self.mutation,
@@ -778,9 +909,11 @@ impl ConsumeSink for GraphqlMutateConsumeSink {
                 )
             })?;
         }
-        tx.commit()
-            .await
-            .with_context(|| format!("mutation '{}' commit failed", self.mutation))?;
+        mutate_bounded(self.deadline, "COMMIT", async {
+            tx.commit().await.map_err(anyhow::Error::from)
+        })
+        .await
+        .with_context(|| format!("mutation '{}' commit failed", self.mutation))?;
         Ok(())
     }
 }
@@ -954,7 +1087,7 @@ async fn build_sinks(
     pool: Arc<QueryConn>,
     embed: Option<&EffectiveEmbedConfig>,
     mutations: &HashMap<String, MutationConfig>,
-    mutate_clients: &HashMap<String, Arc<tokio::sync::Mutex<tokio_postgres::Client>>>,
+    mutate_clients: &MutateClients,
 ) -> Result<Arc<dyn ConsumeSink>> {
     let kinds = resolve_sink_kinds(args, cfg);
     let mut sinks = Vec::with_capacity(kinds.len());
@@ -997,7 +1130,7 @@ async fn build_one_sink(
     pool: &Arc<QueryConn>,
     embed: Option<&EffectiveEmbedConfig>,
     mutations: &HashMap<String, MutationConfig>,
-    mutate_clients: &HashMap<String, Arc<tokio::sync::Mutex<tokio_postgres::Client>>>,
+    mutate_clients: &MutateClients,
 ) -> Result<Arc<dyn ConsumeSink>> {
     match kind {
         ConsumeSinkKind::Stdout => Ok(Arc::new(StdoutConsumeSink)),
@@ -1095,11 +1228,11 @@ async fn build_one_sink(
                 anyhow!("mutation '{name}': no client connected for target {url}")
             })?;
             Ok(Arc::new(GraphqlMutateConsumeSink {
-                client: Arc::clone(client),
-                cache: tokio::sync::Mutex::new(HashMap::new()),
+                target: Arc::clone(client),
                 mutation: name.to_string(),
                 params: mcfg.params.clone(),
                 statements: mcfg.statement_list().to_vec(),
+                deadline: MUTATE_DEADLINE,
             }))
         }
     }
@@ -1317,8 +1450,7 @@ pub async fn run(
     // ── Validate graphql-mutate sinks and connect their target clients ───────
     // One dedicated connection per distinct target URL, shared across
     // mutations pointing at the same DB B.
-    let mut mutate_clients: HashMap<String, Arc<tokio::sync::Mutex<tokio_postgres::Client>>> =
-        HashMap::new();
+    let mut mutate_clients: MutateClients = HashMap::new();
     for kind in sink_kinds
         .iter()
         .filter(|k| matches!(k, ConsumeSinkKind::GraphqlMutate { .. }))
@@ -1339,7 +1471,15 @@ pub async fn run(
         let client = crate::utils::db::connect(url, use_tls)
             .await
             .with_context(|| format!("connecting mutation '{name}' to target database"))?;
-        mutate_clients.insert(url.to_string(), Arc::new(tokio::sync::Mutex::new(client)));
+        mutate_clients.insert(
+            url.to_string(),
+            Arc::new(tokio::sync::Mutex::new(MutateTarget {
+                url: url.to_string(),
+                use_tls,
+                client,
+                cache: HashMap::new(),
+            })),
+        );
     }
 
     // A fan-out with no stable sink key appends on redelivery instead of
@@ -2249,10 +2389,15 @@ mod postgres_vector_sink_tests {
 
 #[cfg(test)]
 mod graphql_mutate_sink_tests {
-    use super::{GraphqlMutateConsumeSink, SqlParam};
+    use super::{
+        mutate_bounded, mutate_is_connection_error, GraphqlMutateConsumeSink, MutateTarget,
+        SqlParam,
+    };
+    use crate::consumer::r#trait::ConsumeSink;
     use crate::utils::config::MutationConfig;
     use serde_json::{json, Value};
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     fn mutations() -> HashMap<String, MutationConfig> {
         let mut m = HashMap::new();
@@ -2445,5 +2590,104 @@ mod graphql_mutate_sink_tests {
     fn max_param_zero_pads_are_real_references() {
         // '$01' parses as parameter 1, not as noise.
         assert_eq!(GraphqlMutateConsumeSink::max_param("VALUES ($01)"), 1);
+    }
+
+    #[tokio::test]
+    async fn mutate_deadline_fires_and_classifies_as_connection_error() {
+        // A blackholed target never answers; the deadline must fire and
+        // classify as a connection error so send() reconnects instead
+        // of wedging consume on this message forever.
+        let err = mutate_bounded(
+            std::time::Duration::from_millis(50),
+            "mutation statement",
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok::<(), anyhow::Error>(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(mutate_is_connection_error(&err), "{err:#}");
+        assert!(format!("{err:#}").contains("blackholed"), "{err:#}");
+        // A plain SQL-side failure must not trigger reconnect-and-retry.
+        assert!(!mutate_is_connection_error(&anyhow::anyhow!(
+            "duplicate key value violates unique constraint"
+        )));
+    }
+
+    /// Real-target proof that a dead mutation connection (restart /
+    /// terminated backend) no longer fails every later message for
+    /// the life of the process: the next send reconnects, the
+    /// prepared-statement cache from the dead client is invalidated,
+    /// and the row lands. Run when PGX_TEST_TARGET_URL is set.
+    #[tokio::test]
+    async fn mutate_sink_reconnects_after_backend_termination() {
+        let Ok(url) = std::env::var("PGX_TEST_TARGET_URL") else {
+            return;
+        };
+        let (admin, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .expect("connect PGX_TEST_TARGET_URL");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        admin
+            .batch_execute(
+                "DROP TABLE IF EXISTS public.pgx_mutate_reconnect_test; \
+                 CREATE TABLE public.pgx_mutate_reconnect_test \
+                 (id bigint PRIMARY KEY, status text)",
+            )
+            .await
+            .unwrap();
+
+        let client = crate::utils::db::connect(&url, false).await.unwrap();
+        let sink = GraphqlMutateConsumeSink {
+            target: Arc::new(tokio::sync::Mutex::new(MutateTarget {
+                url: url.clone(),
+                use_tls: false,
+                client,
+                cache: HashMap::new(),
+            })),
+            mutation: "reconnect_test".to_string(),
+            params: vec!["id".to_string(), "status".to_string()],
+            statements: vec!["INSERT INTO public.pgx_mutate_reconnect_test (id, status) \
+                 VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status"
+                .to_string()],
+            deadline: super::MUTATE_DEADLINE,
+        };
+        sink.send(&json!({"id": 1, "status": "new"}), None)
+            .await
+            .unwrap();
+
+        // Kill the sink's backend (target restart shape). The cached
+        // prepared statement now belongs to a dead client; the next
+        // send must reconnect, re-prepare, and land.
+        let pid: i32 = sink
+            .target
+            .lock()
+            .await
+            .client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        admin
+            .query_one("SELECT pg_terminate_backend($1)", &[&pid])
+            .await
+            .unwrap();
+        sink.send(&json!({"id": 2, "status": "new"}), None)
+            .await
+            .expect("send after backend termination must reconnect and land");
+
+        let count: i64 = admin
+            .query_one("SELECT count(*) FROM public.pgx_mutate_reconnect_test", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 2, "both rows landed across the reconnect");
+        admin
+            .batch_execute("DROP TABLE public.pgx_mutate_reconnect_test")
+            .await
+            .unwrap();
     }
 }

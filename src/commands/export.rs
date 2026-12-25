@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::utils::pretty::Colorize;
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
-use colored::Colorize;
+#[cfg(feature = "pretty")]
 use indicatif::{ProgressBar, ProgressStyle};
 
 #[cfg(feature = "excel")]
@@ -237,6 +238,7 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
     let mut results: Vec<(String, RowSet)> = Vec::with_capacity(blocks.len());
 
     for block in &blocks {
+        #[cfg(feature = "pretty")]
         let spinner = if args.progress {
             let pb = ProgressBar::new_spinner();
             pb.set_style(
@@ -250,6 +252,10 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
         } else {
             None
         };
+        #[cfg(not(feature = "pretty"))]
+        if args.progress {
+            eprintln!("Executing «{}»…", block.sheet);
+        }
 
         let t0 = Instant::now();
         let rows = client
@@ -259,6 +265,7 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
 
         let elapsed = t0.elapsed();
 
+        #[cfg(feature = "pretty")]
         if let Some(pb) = &spinner {
             pb.finish_and_clear();
         }
@@ -419,9 +426,7 @@ async fn export_to_elasticsearch(
         .trim_end_matches('/')
         .to_string();
     let index = args.index.as_deref().unwrap_or("pgx");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    let client = crate::utils::tls::http_client(std::time::Duration::from_secs(30))?;
     let bulk_buffer = BulkBuffer::new(client, es_url, args.es_batch_size);
 
     let col_count = rows[0].columns().len();
@@ -698,7 +703,6 @@ async fn export_to_iceberg(
     compression: &str,
 ) -> Result<()> {
     use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
-    use iceberg::memory::{MemoryCatalogBuilder, MEMORY_CATALOG_WAREHOUSE};
     use iceberg::spec::{DataFileFormat, FormatVersion};
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
     use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -708,7 +712,7 @@ async fn export_to_iceberg(
     use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
     use iceberg::writer::file_writer::ParquetWriterBuilder;
     use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
-    use iceberg::{Catalog, CatalogBuilder, TableCreation, TableIdent};
+    use iceberg::{Catalog, TableCreation, TableIdent};
     use parquet::basic::{Compression as ParquetCompression, ZstdLevel};
     use parquet::file::properties::WriterProperties;
 
@@ -754,17 +758,9 @@ async fn export_to_iceberg(
     let batch = RecordBatch::try_new(Arc::clone(&id_arrow_schema), arrays)
         .context("Failed to create RecordBatch")?;
 
-    // 5. Iceberg catalog.
-    let catalog = MemoryCatalogBuilder::default()
-        .load(
-            "pgx",
-            std::collections::HashMap::from([(
-                MEMORY_CATALOG_WAREHOUSE.to_string(),
-                format!("file://{}", warehouse_path),
-            )]),
-        )
-        .await
-        .context("Failed to create Iceberg catalog")?;
+    // 5. Iceberg catalog via the shared builder, which guarantees
+    // files land on disk (see utils::iceberg_catalog).
+    let catalog = crate::utils::iceberg_catalog::local_catalog(warehouse_path).await?;
 
     let table_ident = TableIdent::from_strs([namespace, table_name])?;
     let ns_ident = table_ident.namespace().clone();

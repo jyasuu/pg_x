@@ -11,7 +11,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 use crate::replication::slot::{self, evaluate_health, HealthAction, SlotHealth};
-use crate::utils::tls;
+use crate::utils::{db, tls};
 
 use super::metrics::Metrics;
 
@@ -203,7 +203,7 @@ pub(crate) fn spawn(
 
 async fn connect(base_url: &str, use_tls: bool) -> anyhow::Result<tokio_postgres::Client> {
     let connector = tls::build_tls(use_tls)?;
-    let (client, conn) = tokio_postgres::connect(base_url, connector).await?;
+    let (client, conn) = db::connect_bounded(base_url, connector).await?;
     tokio::spawn(async move {
         if let Err(e) = conn.await {
             debug!(error = %e, "Slot health monitor connection closed");

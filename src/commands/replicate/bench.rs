@@ -60,6 +60,7 @@ fn report(label: &str, n: u32, elapsed: Duration) {
     );
 }
 
+#[cfg(feature = "webhook")]
 fn percentile(sorted: &[Duration], pct: f64) -> Duration {
     if sorted.is_empty() {
         return Duration::ZERO;

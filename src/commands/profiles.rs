@@ -1,6 +1,6 @@
+use crate::utils::pretty::Colorize;
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use colored::Colorize;
 
 use crate::utils::config::{Config, Connection};
 

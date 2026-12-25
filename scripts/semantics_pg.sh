@@ -16,8 +16,15 @@
 #      itself delivers the full new value.
 #   5. TRUNCATE ... RESTART IDENTITY CASCADE: one truncate event naming
 #      the qualified table with cascade/restart_seqs true.
-#   6. Schema change mid-stream: ADD COLUMN, next INSERT carries the new
-#      column and a different schema_version than before the DDL.
+#   6. Schema change mid-stream: ADD COLUMN (next INSERT carries the new
+#      column, schema_version changes), DROP COLUMN (column gone from the
+#      event, schema_version reverts to the pre-ADD hash), RENAME COLUMN
+#      (new name only), ALTER COLUMN TYPE (schema_version changes again).
+#      Streaming must survive all four without restart.
+#   7. REPLICA IDENTITY changed mid-stream (DEFAULT -> FULL -> DEFAULT
+#      on the same table, same session): DELETE old shape follows the
+#      identity in force for each row, and an UPDATE under FULL carries
+#      the full old row. No restart, no slot reset.
 #
 # Prerequisites:
 #   PostgreSQL with wal_level=logical, user has REPLICATION + SELECT
@@ -128,6 +135,31 @@ wait_for "pre_ddl_${SUFFIX}"
 sql "ALTER TABLE $PKT ADD COLUMN extra TEXT;"
 sql "INSERT INTO $PKT VALUES (3, 'post_ddl_${SUFFIX}', 'extra_${SUFFIX}');"
 wait_for "extra_${SUFFIX}"
+sql "ALTER TABLE $PKT DROP COLUMN extra;"
+sql "INSERT INTO $PKT VALUES (4, 'post_drop_${SUFFIX}');"
+wait_for "post_drop_${SUFFIX}"
+sql "ALTER TABLE $PKT RENAME COLUMN v TO label;"
+sql "INSERT INTO $PKT VALUES (5, 'post_rename_${SUFFIX}');"
+wait_for "post_rename_${SUFFIX}"
+sql "ALTER TABLE $PKT ALTER COLUMN label TYPE VARCHAR(80);"
+sql "INSERT INTO $PKT VALUES (6, 'post_type_${SUFFIX}');"
+wait_for "post_type_${SUFFIX}"
+
+echo "==> semantics: replica identity change mid-stream"
+# PKT columns are now (id, label) after the DDL section above.
+sql "INSERT INTO $PKT VALUES (7, 'ri_default_${SUFFIX}');"
+wait_for "ri_default_${SUFFIX}"
+sql "DELETE FROM $PKT WHERE id = 7;"
+sql "ALTER TABLE $PKT REPLICA IDENTITY FULL;"
+sql "INSERT INTO $PKT VALUES (8, 'ri_full_${SUFFIX}');"
+wait_for "ri_full_${SUFFIX}"
+sql "UPDATE $PKT SET label = 'ri_full_upd_${SUFFIX}' WHERE id = 8;"
+wait_for "ri_full_upd_${SUFFIX}"
+sql "DELETE FROM $PKT WHERE id = 8;"
+sql "ALTER TABLE $PKT REPLICA IDENTITY DEFAULT;"
+sql "INSERT INTO $PKT VALUES (9, 'ri_back_${SUFFIX}');"
+wait_for "ri_back_${SUFFIX}"
+sql "DELETE FROM $PKT WHERE id = 9;"
 
 echo "==> semantics: truncate"
 sql "INSERT INTO $TRUNCT (v) VALUES ('trunc_v_${SUFFIX}');"
@@ -191,6 +223,45 @@ pre = find("insert", os.environ["PKT"], lambda e: e["new"].get("v") == f"pre_ddl
 post = find("insert", os.environ["PKT"], lambda e: e["new"].get("extra") == f"extra_{suffix}")[0]
 assert pre["schema_version"] != post["schema_version"], \
     f"schema_version must change after ADD COLUMN: {pre} vs {post}"
+
+# 6b. DROP COLUMN: column absent (no pg.dropped placeholder leaks into the
+# event) and reverting the DDL restores the exact pre-ADD schema_version.
+dropped = find("insert", os.environ["PKT"],
+               lambda e: e["new"].get("v") == f"post_drop_{suffix}")[0]
+assert "extra" not in dropped["new"], f"dropped column still in event: {dropped}"
+assert not any("pg.dropped" in k for k in dropped["new"]), \
+    f"pg.dropped placeholder leaked: {dropped}"
+assert dropped["schema_version"] == pre["schema_version"], \
+    f"schema_version must revert after DROP COLUMN: {pre} vs {dropped}"
+
+# 6c. RENAME COLUMN: new name only, schema_version changes.
+renamed = find("insert", os.environ["PKT"],
+               lambda e: e["new"].get("label") == f"post_rename_{suffix}")[0]
+assert "v" not in renamed["new"], f"old column name still in event: {renamed}"
+assert renamed["schema_version"] != dropped["schema_version"], \
+    f"schema_version must change after RENAME COLUMN: {dropped} vs {renamed}"
+
+# 6d. ALTER COLUMN TYPE text -> varchar(80): value intact, version changes
+# (type OID / modifier are part of the hash).
+typed = find("insert", os.environ["PKT"],
+             lambda e: e["new"].get("label") == f"post_type_{suffix}")[0]
+assert typed["schema_version"] != renamed["schema_version"], \
+    f"schema_version must change after ALTER TYPE: {renamed} vs {typed}"
+
+# 7. REPLICA IDENTITY mid-stream: old shape follows the identity in
+# force per row, same session (DEFAULT: key + unchanged; FULL: full old
+# row on UPDATE and DELETE; back to DEFAULT: unchanged again).
+ri_default = find("delete", os.environ["PKT"], lambda e: e["old"].get("id") == "7")[0]
+assert ri_default["old"]["label"] == unchanged, f"ri default delete old: {ri_default}"
+ri_upd = find("update", os.environ["PKT"],
+              lambda e: e["new"].get("label") == f"ri_full_upd_{suffix}")[0]
+assert ri_upd.get("old") == {"id": "8", "label": f"ri_full_{suffix}"}, \
+    f"ri full update old: {ri_upd}"
+ri_full = find("delete", os.environ["PKT"], lambda e: e["old"].get("id") == "8")[0]
+assert ri_full["old"] == {"id": "8", "label": f"ri_full_upd_{suffix}"}, \
+    f"ri full delete old: {ri_full}"
+ri_back = find("delete", os.environ["PKT"], lambda e: e["old"].get("id") == "9")[0]
+assert ri_back["old"]["label"] == unchanged, f"ri back-to-default delete old: {ri_back}"
 
 print("==> semantics: PASS")
 PY

@@ -47,3 +47,20 @@ Notes:
   `core` dropped 368 → 289 deps. The vendored `openssl-sys` dependency
   itself was removed entirely in the 2026-12-23 audit round
   (async-memcached 0.11 no longer pulls it via toxiproxy).
+- `tokio` is declared with only the features pgx uses (`macros`,
+  `rt-multi-thread`, `sync`, `time`, `net`, `io-util`, `signal`,
+  `process`) instead of `full`. Measured 2026-12-25: no size or
+  dependency-count change in the minimal build (6,069,360 →
+  6,069,848 bytes, 179 total deps by `cargo tree -e normal`), because
+  transitive dependencies already enable the remaining tokio features.
+  The explicit list documents actual need and keeps future dependency
+  drops able to shrink the build; it is not a size win today.
+
+- Operator display dependencies (comfy-table, indicatif, colored) are
+  behind the `pretty` feature (in `default`). Measured 2026-12-25:
+  minimal build 6,108,392 → 5,874,616 bytes (-3.8%) and 214 → 199
+  total deps (`cargo tree -e normal`, including pgx itself) with them
+  gated out — crossterm/console/unicode-width and friends leave the
+  CDC build. Without `pretty`, query tables render as plain aligned
+  columns, export progress is a stderr line, and color call sites are
+  identity (no ANSI in piped output). Default build is unchanged.

@@ -1,6 +1,7 @@
+use crate::utils::pretty::Colorize;
 use anyhow::{Context, Result};
 use clap::Args;
-use colored::Colorize;
+#[cfg(feature = "pretty")]
 use comfy_table::{
     presets::UTF8_FULL_CONDENSED, Attribute, Cell, Color, ContentArrangement, Table,
 };
@@ -125,6 +126,15 @@ fn resolve_sql(args: &QueryArgs) -> Result<String> {
     anyhow::bail!("Provide --query or --file");
 }
 
+#[cfg(not(feature = "pretty"))]
+fn print_table(rowset: &RowSet) {
+    println!(
+        "{}",
+        crate::utils::pretty::plain_table(&rowset.columns, &rowset.rows)
+    );
+}
+
+#[cfg(feature = "pretty")]
 fn print_table(rowset: &RowSet) {
     let mut table = Table::new();
     table

@@ -43,6 +43,8 @@ every `async-nats` upgrade. Unmaintained/unsound warnings from
 `cargo audit` are tracked but do not fail the check.
 
 TLS, where used, is rustls; there is no vendored OpenSSL in the tree.
+The one exception is the opt-in `kafka` feature: librdkafka links the
+system OpenSSL so `security.protocol=SSL/SASL_SSL` can work at all.
 
 ## Operator responsibilities and known limitations
 
@@ -73,11 +75,38 @@ bugs — but they are easy to get wrong, so they are stated plainly:
 - **MCP SSE transport**: binding a non-loopback address without
   `--token` or `--oauth-issuer` is refused at startup. Keep it that
   way; the stdio transport has no auth and is for local clients only.
-- **TLS coverage is partial**: the main connection can use rustls
-  (feature-gated), but the Postgres sink applier, snapshot copy, and
-  `dlq replay postgres` paths currently connect with `NoTls`. Do not
-  point those paths at a target across an untrusted network until that
-  gap is closed; use a private network or tunnel.
+- **TLS**: with `--features tls` and `--tls`, the replication stream,
+  control plane, and snapshot/backfill copy verify the server (Mozilla
+  roots plus `PGX_TLS_CA`/`PGSSLROOTCERT` operator CA bundle). The
+  Postgres sink applier and `dlq replay postgres` follow the target
+  URL's `sslmode`: `require` demands verified TLS and fails loudly on
+  a build without the `tls` feature rather than downgrading, `prefer`
+  (the default) attempts TLS when built with it, `disable` is plain.
+  On an untrusted network use `sslmode=require`. Client certificates
+  (mTLS) for PostgreSQL are supported via `PGX_TLS_CERT` +
+  `PGX_TLS_KEY` (or `PGSSLCERT`/`PGSSLKEY`); both must be set,
+  encrypted keys are rejected, and no default `~/.postgresql/` files
+  are probed. The `PGX_TLS_CERT`/`PGX_TLS_KEY` identity is also
+  presented to `https://` webhook/Elasticsearch/embed/OIDC endpoints
+  (mTLS); the libpq `PGSSLCERT`/`PGSSLKEY` pair is PostgreSQL-only
+  and is never presented over HTTP. The same identity is presented
+  to NATS `tls://`/`wss://` brokers; RabbitMQ `amqps://` instead
+  takes a PKCS#12 identity via `PGX_TLS_P12`/`PGX_TLS_P12_PASSWORD`
+  (lapin accepts no PEM identity), and Kafka client certificates are
+  set through `PGX_KAFKA_PROPERTIES` (`ssl.certificate.location`
+  etc.). Plain `amqp://`/`nats://` ignore the identity. Broker TLS:
+  RabbitMQ `amqps://` verifies
+  against the system root store plus the same `PGX_TLS_CA`/
+  `PGSSLROOTCERT` operator bundle; NATS `tls://` verifies against
+  that bundle *instead of* the system roots when it is set
+  (async-nats semantics — the bundle must contain every CA the
+  server chain needs), and against the system roots otherwise.
+  Plain `amqp://`/`nats://` ignore the bundle. Kafka takes
+  librdkafka properties
+  via `PGX_KAFKA_PROPERTIES` (including `ssl.ca.location`); webhook,
+  Elasticsearch, embed, and MCP OIDC `https://` endpoints verify
+  against Mozilla roots plus the same `PGX_TLS_CA`/`PGSSLROOTCERT`
+  operator bundle (a malformed bundle fails loudly at startup).
 - **DLQ files contain event payloads**: treat the DLQ JSONL file as
   sensitive data (it holds the rows that failed delivery), with file
   permissions to match.

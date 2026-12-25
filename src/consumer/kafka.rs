@@ -21,7 +21,9 @@ pub mod kafka {
 
     impl KafkaConsumer {
         pub async fn connect(brokers: &str, topic: &str, group_id: &str) -> Result<Self> {
-            let consumer: StreamConsumer = ClientConfig::new()
+            let mut config = ClientConfig::new();
+            crate::downstream::delivery::kafka::apply_kafka_properties(&mut config)?;
+            let consumer: StreamConsumer = config
                 .set("bootstrap.servers", brokers)
                 .set("group.id", group_id)
                 .set("enable.auto.commit", "false")

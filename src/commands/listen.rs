@@ -4,8 +4,10 @@ use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 use crate::dlq::{deliver_with_retry, DeliveryOutcome, DlqArgs, DlqRecord, DlqStore};
@@ -18,7 +20,33 @@ use crate::utils::config::{
 };
 use crate::utils::session_loop::{self, ReconnectConfig, SessionExit};
 use crate::utils::signal::{parse_key_val, shutdown_signal};
-use crate::utils::tls;
+use crate::utils::{db, tls};
+
+/// Dead-peer detection for the NOTIFY session. `poll_message` on a
+/// blackholed connection (NAT/firewall drop, silent host) never
+/// returns, so without a periodic ping the listener sits connected-
+/// looking forever while notifications are silently missed and the
+/// reconnect loop never runs. A `SELECT 1` every interval, bounded,
+/// turns that into a reconnect within interval + timeout.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound for the LISTEN statements themselves (connect is already
+/// bounded; a peer that stalls after connect must not hang startup).
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn bounded_within<T, E: Into<anyhow::Error>>(
+    timeout: Duration,
+    what: &str,
+    fut: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(result) => result.map_err(Into::into),
+        Err(_) => Err(anyhow::anyhow!(
+            "{what} timed out after {}s (silent peer?); discard the connection",
+            timeout.as_secs()
+        )),
+    }
+}
 
 #[derive(Args)]
 pub struct ListenArgs {
@@ -379,7 +407,7 @@ pub async fn run(
                     Ok(c) => c,
                     Err(e) => return SessionExit::Fatal(e),
                 };
-                let (client, connection) = match tokio_postgres::connect(&url, connector).await {
+                let (client, connection) = match db::connect_bounded(&url, connector).await {
                     Ok(pair) => pair,
                     Err(e) => {
                         error!(error = %e, "Connection failed");
@@ -467,7 +495,13 @@ pub async fn run(
                 let mut listen_ok = true;
                 for ch in &args.channels {
                     let escaped = escape_channel(ch);
-                    match client.execute(&format!("LISTEN \"{escaped}\""), &[]).await {
+                    match bounded_within(
+                        LISTEN_TIMEOUT,
+                        "LISTEN",
+                        client.execute(&format!("LISTEN \"{escaped}\""), &[]),
+                    )
+                    .await
+                    {
                         Ok(_) => info!(channel = %ch, "Listening on channel"),
                         Err(e) => {
                             error!(channel = %ch, error = %e, "LISTEN failed");
@@ -477,6 +511,7 @@ pub async fn run(
                     }
                 }
                 if !listen_ok {
+                    drain_handle.abort();
                     return SessionExit::Reconnect;
                 }
 
@@ -486,13 +521,32 @@ pub async fn run(
                 );
 
                 // ── Event loop ────────────────────────────────────────────────
+                let mut ping = tokio::time::interval_at(
+                    tokio::time::Instant::now() + PING_INTERVAL,
+                    PING_INTERVAL,
+                );
+                ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
                         biased;
 
                         _ = shutdown.wait() => {
                             info!("Signal received, shutting down cleanly");
+                            drain_handle.abort();
                             return SessionExit::Shutdown;
+                        }
+
+                        _ = ping.tick() => {
+                            if let Err(e) = bounded_within(
+                                PING_TIMEOUT,
+                                "listen ping",
+                                client.simple_query("SELECT 1"),
+                            )
+                            .await
+                            {
+                                warn!(error = %e, "Ping failed — connection presumed dead, reconnecting");
+                                break;
+                            }
                         }
 
                         maybe_n = rx.recv() => {
@@ -541,10 +595,18 @@ pub async fn run(
                     }
                 }
 
-                // Drainer task completed — check for panics
+                // Drainer task completed — check for panics. On the
+                // ping-failure path it is still polling the dead
+                // connection; abort it instead of leaking one task
+                // (and connection) per reconnect.
+                if !drain_handle.is_finished() {
+                    drain_handle.abort();
+                }
                 if drain_handle.is_finished() {
                     if let Err(e) = drain_handle.await {
-                        error!("Drainer task panicked: {e}");
+                        if e.is_panic() {
+                            error!("Drainer task panicked: {e}");
+                        }
                     }
                 }
 
@@ -853,4 +915,39 @@ async fn handle_dropped_notification(
         "channel_full",
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ping_bound_times_out_on_silent_peer() {
+        // A blackholed connection never answers SELECT 1; the bound
+        // must fire so the session reconnects instead of missing
+        // notifications forever.
+        let err = bounded_within(
+            Duration::from_secs(10),
+            "listen ping",
+            std::future::pending::<std::result::Result<(), anyhow::Error>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ping_bound_passes_through_success_and_error() {
+        let ok: Result<u32> = bounded_within(Duration::from_secs(10), "listen ping", async {
+            Ok::<u32, anyhow::Error>(7)
+        })
+        .await;
+        assert_eq!(ok.unwrap(), 7);
+        let err = bounded_within(Duration::from_secs(10), "listen ping", async {
+            Err::<u32, _>(anyhow::anyhow!("connection closed"))
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("connection closed"), "{err}");
+    }
 }

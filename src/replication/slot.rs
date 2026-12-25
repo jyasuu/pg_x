@@ -1,7 +1,40 @@
 //! Helpers for managing PostgreSQL logical replication slots.
 
+use std::future::Future;
+use std::time::Duration;
+
 use anyhow::{bail, Context, Result};
 use tokio_postgres::Client;
+
+/// Deadline for one control-plane query against `pg_replication_slots`.
+/// These run on background paths (the slot health monitor polls every
+/// interval and auto-drops over-ceiling slots) and at startup; a peer that
+/// accepts the connection then goes silent (blackhole) must not wedge the
+/// monitor forever with frozen gauges, nor hang startup. On timeout the
+/// caller must discard the client: the cancelled query may leave the
+/// connection desynced (the monitor reconnects on any poll error).
+const CONTROL_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn bounded<T, E: Into<anyhow::Error>>(
+    what: &str,
+    fut: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    bounded_within(CONTROL_QUERY_TIMEOUT, what, fut).await
+}
+
+async fn bounded_within<T, E: Into<anyhow::Error>>(
+    timeout: Duration,
+    what: &str,
+    fut: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(result) => result.map_err(Into::into),
+        Err(_) => Err(anyhow::anyhow!(
+            "{what} timed out after {}s (silent peer?); discard the connection",
+            timeout.as_secs()
+        )),
+    }
+}
 
 /// Information about an existing replication slot.
 #[derive(Debug)]
@@ -39,13 +72,15 @@ pub async fn ensure_slot(client: &Client, slot_name: &str, temporary: bool) -> R
     validate_slot_name(slot_name)?;
 
     // Check if the slot already exists.
-    let rows = client
-        .query(
+    let rows = bounded(
+        "slot existence query",
+        client.query(
             "SELECT slot_name, active FROM pg_replication_slots WHERE slot_name = $1",
             &[&slot_name],
-        )
-        .await
-        .context("Failed to query pg_replication_slots")?;
+        ),
+    )
+    .await
+    .context("Failed to query pg_replication_slots")?;
 
     if let Some(row) = rows.first() {
         let active: bool = row.get("active");
@@ -67,8 +102,7 @@ pub async fn ensure_slot(client: &Client, slot_name: &str, temporary: bool) -> R
         "SELECT pg_create_logical_replication_slot($1, 'pgoutput', false)"
     };
 
-    client
-        .query(sql, &[&slot_name])
+    bounded("create replication slot", client.query(sql, &[&slot_name]))
         .await
         .with_context(|| format!("Failed to create replication slot '{slot_name}'"))?;
 
@@ -79,39 +113,45 @@ pub async fn ensure_slot(client: &Client, slot_name: &str, temporary: bool) -> R
 pub async fn drop_slot(client: &Client, slot_name: &str) -> Result<()> {
     validate_slot_name(slot_name)?;
 
-    let rows = client
-        .query(
+    let rows = bounded(
+        "slot existence query",
+        client.query(
             "SELECT 1 FROM pg_replication_slots WHERE slot_name = $1",
             &[&slot_name],
-        )
-        .await
-        .context("Failed to query pg_replication_slots")?;
+        ),
+    )
+    .await
+    .context("Failed to query pg_replication_slots")?;
 
     if rows.is_empty() {
         return Ok(());
     }
 
-    client
-        .query("SELECT pg_drop_replication_slot($1)", &[&slot_name])
-        .await
-        .with_context(|| format!("Failed to drop replication slot '{slot_name}'"))?;
+    bounded(
+        "drop replication slot",
+        client.query("SELECT pg_drop_replication_slot($1)", &[&slot_name]),
+    )
+    .await
+    .with_context(|| format!("Failed to drop replication slot '{slot_name}'"))?;
 
     Ok(())
 }
 
 /// List all logical replication slots on the server.
 pub async fn list_slots(client: &Client) -> Result<Vec<SlotInfo>> {
-    let rows = client
-        .query(
+    let rows = bounded(
+        "list replication slots",
+        client.query(
             "SELECT slot_name, plugin, database, active, \
                     confirmed_flush_lsn::text, restart_lsn::text \
              FROM pg_replication_slots \
              WHERE slot_type = 'logical' \
              ORDER BY slot_name",
             &[],
-        )
-        .await
-        .context("Failed to list replication slots")?;
+        ),
+    )
+    .await
+    .context("Failed to list replication slots")?;
 
     Ok(rows
         .into_iter()
@@ -129,6 +169,27 @@ pub async fn list_slots(client: &Client) -> Result<Vec<SlotInfo>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_control_query_times_out_on_silent_peer() {
+        // A query future that never resolves (blackholed peer after a
+        // successful connect) must surface as an error at the deadline,
+        // not wedge the slot health monitor with frozen gauges.
+        let err = bounded_within(
+            Duration::from_millis(50),
+            "slot health query",
+            std::future::pending::<std::result::Result<(), anyhow::Error>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        // Fast results pass through untouched.
+        let ok: Result<u32> = bounded_within(Duration::from_secs(5), "slot health query", async {
+            Ok::<_, anyhow::Error>(7)
+        })
+        .await;
+        assert_eq!(ok.unwrap(), 7);
+    }
 
     #[test]
     fn validate_slot_name_ok() {
@@ -247,8 +308,9 @@ pub async fn slot_health(client: &Client, slot_name: &str) -> Result<Option<Slot
     validate_slot_name(slot_name)?;
     // to_jsonb keeps wal_status working on PG < 13 (yields NULL there);
     // pg_lsn - pg_lsn yields numeric, hence the ::bigint casts.
-    let rows = client
-        .query(
+    let rows = bounded(
+        "slot health query",
+        client.query(
             "WITH cur AS (SELECT CASE WHEN pg_is_in_recovery() \
                                       THEN pg_last_wal_replay_lsn() \
                                       ELSE pg_current_wal_lsn() END AS lsn) \
@@ -264,9 +326,10 @@ pub async fn slot_health(client: &Client, slot_name: &str) -> Result<Option<Slot
                     END AS lag_bytes \
              FROM pg_replication_slots WHERE slot_name = $1",
             &[&slot_name],
-        )
-        .await
-        .context("Failed to query slot health from pg_replication_slots")?;
+        ),
+    )
+    .await
+    .context("Failed to query slot health from pg_replication_slots")?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };

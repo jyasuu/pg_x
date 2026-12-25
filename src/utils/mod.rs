@@ -6,7 +6,10 @@ pub mod error_class;
 #[cfg(feature = "excel")]
 pub mod excel;
 pub mod format;
+#[cfg(feature = "iceberg")]
+pub mod iceberg_catalog;
 pub mod json;
+pub mod pretty;
 pub mod session_loop;
 pub mod signal;
 pub mod tls;

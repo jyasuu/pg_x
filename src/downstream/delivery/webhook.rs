@@ -4,6 +4,28 @@ use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::time::Duration;
+
+/// Per-attempt webhook timeout (connect + request + response), matching
+/// the Elasticsearch client's 30 s. reqwest's default is *no* timeout:
+/// an endpoint that accepts the connection and never answers (a
+/// blackhole — hung process, dropped packets) would wedge the stream
+/// forever, never retrying, never dead-lettering, holding the slot.
+/// A bounded attempt turns that into an ordinary retryable failure.
+pub const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The shared webhook HTTP client. Every webhook path (replicate sink,
+/// consume/listen delivery, DLQ replay) builds its client here so the
+/// timeout cannot drift between them.
+pub fn webhook_client() -> Client {
+    webhook_client_with_timeout(WEBHOOK_TIMEOUT)
+}
+
+pub(crate) fn webhook_client_with_timeout(timeout: Duration) -> Client {
+    // A bad PGX_TLS_CA bundle must fail loudly at startup, not silently
+    // fall back to Mozilla-only roots and fail every delivery later.
+    crate::utils::tls::http_client(timeout).unwrap_or_else(|e| panic!("webhook HTTP client: {e:#}"))
+}
 
 /// Webhook transport handle shared by the sink seams.
 ///
@@ -25,8 +47,12 @@ impl Webhook {
 
     /// `retries` is the number of additional attempts after the first.
     pub fn with_retries(retries: u32) -> Self {
+        Self::with_retries_and_timeout(retries, WEBHOOK_TIMEOUT)
+    }
+
+    pub(crate) fn with_retries_and_timeout(retries: u32, timeout: Duration) -> Self {
         Self {
-            client: Client::new(),
+            client: webhook_client_with_timeout(timeout),
             retries,
         }
     }
@@ -194,6 +220,37 @@ mod tests {
             .unwrap();
 
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    /// Blackhole endpoint: accepts the connection, never answers.
+    /// Without a client timeout this post would hang forever (wedging
+    /// the replication stream); it must fail as an ordinary error.
+    #[tokio::test]
+    async fn blackhole_endpoint_times_out_instead_of_hanging() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            // Hold every accepted socket open without responding.
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept() {
+                held.push(sock);
+            }
+        });
+        let webhook =
+            super::Webhook::with_retries_and_timeout(0, std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            webhook.post(&format!("http://{addr}"), &HashMap::new(), &json!(1), None),
+        )
+        .await
+        .expect("post must return, not hang on a blackhole endpoint");
+        assert!(result.is_err(), "blackhole post must error: {result:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "timeout should fire promptly, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

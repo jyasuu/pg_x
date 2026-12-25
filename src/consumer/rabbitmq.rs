@@ -10,9 +10,12 @@ pub mod rabbitmq {
             QueueBindOptions, QueueDeclareOptions,
         },
         types::FieldTable,
-        Channel, Connection, ConnectionProperties, Consumer as LapinConsumer, Queue,
+        Channel, Connection, Consumer as LapinConsumer, Queue,
     };
     use std::collections::HashMap;
+    use std::time::Duration;
+
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
     use tracing::warn;
 
     use super::super::message_id::{derive_message_id, NativeId};
@@ -40,45 +43,54 @@ pub mod rabbitmq {
             routing_key: Option<&str>,
             prefetch_count: u16,
         ) -> Result<Self> {
-            let conn = Connection::connect(amqp_url, ConnectionProperties::default())
-                .await
-                .context("Failed to connect to RabbitMQ")?;
+            // Whole establish sequence bounded like the delivery handle:
+            // a blackholed broker (accepts TCP, never speaks AMQP) must
+            // not hang consume startup forever.
+            tokio::time::timeout(CONNECT_TIMEOUT, async {
+                let conn = crate::downstream::delivery::rabbitmq::connect_amqp(amqp_url)
+                    .await
+                    .context("Failed to connect to RabbitMQ")?;
 
-            let channel = conn
-                .create_channel()
-                .await
-                .context("Failed to open AMQP channel")?;
+                let channel = conn
+                    .create_channel()
+                    .await
+                    .context("Failed to open AMQP channel")?;
 
-            Self::declare_and_consume(&channel, queue, exchange, routing_key).await?;
+                Self::declare_and_consume(&channel, queue, exchange, routing_key).await?;
 
-            // Limit unacknowledged messages per consumer so a slow/long-running
-            // consumer cannot be flooded with an unbounded backlog (which
-            // exhausts broker memory and eventually trips the ack timeout).
-            // 0 means no limit.
-            channel
-                .basic_qos(prefetch_count, BasicQosOptions::default())
-                .await
-                .context("Failed to set consumer prefetch count")?;
+                // Limit unacknowledged messages per consumer so a slow/long-running
+                // consumer cannot be flooded with an unbounded backlog (which
+                // exhausts broker memory and eventually trips the ack timeout).
+                // 0 means no limit.
+                channel
+                    .basic_qos(prefetch_count, BasicQosOptions::default())
+                    .await
+                    .context("Failed to set consumer prefetch count")?;
 
-            let lapin_consumer = channel
-                .basic_consume(
-                    queue,
-                    "pgx-consume",
-                    BasicConsumeOptions::default(),
-                    FieldTable::default(),
-                )
-                .await
-                .context("Failed to start consumer")?;
+                let lapin_consumer = channel
+                    .basic_consume(
+                        queue,
+                        "pgx-consume",
+                        BasicConsumeOptions::default(),
+                        FieldTable::default(),
+                    )
+                    .await
+                    .context("Failed to start consumer")?;
 
-            Ok(Self {
-                connection: conn,
-                channel,
-                consumer: tokio::sync::Mutex::new(lapin_consumer),
-                amqp_url: amqp_url.to_string(),
-                queue: queue.to_string(),
-                exchange: exchange.map(|s| s.to_string()),
-                routing_key: routing_key.map(|s| s.to_string()),
+                Ok(Self {
+                    connection: conn,
+                    channel,
+                    consumer: tokio::sync::Mutex::new(lapin_consumer),
+                    amqp_url: amqp_url.to_string(),
+                    queue: queue.to_string(),
+                    exchange: exchange.map(|s| s.to_string()),
+                    routing_key: routing_key.map(|s| s.to_string()),
+                })
             })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Connecting to RabbitMQ timed out after {CONNECT_TIMEOUT:?}")
+            })?
         }
 
         async fn declare_and_consume(

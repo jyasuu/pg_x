@@ -64,9 +64,22 @@ export MGMT_URL QUEUE EXCHANGE ROUTING_KEY DRAINED
 # the drained messages (one JSON object per line in $DRAINED).
 mgmt() {
   python3 - "$@" <<'PYEOF'
-import json, os, sys, urllib.parse, urllib.request
+import base64, json, os, sys, urllib.parse, urllib.request
 
-base = os.environ["MGMT_URL"].rstrip("/")
+# urllib does not extract userinfo from the URL — it would resolve
+# "guest:guest@localhost" as a hostname and fail DNS (seen in CI).
+# Strip it and send a Basic Authorization header instead.
+_parsed = urllib.parse.urlparse(os.environ["MGMT_URL"])
+base = urllib.parse.urlunparse(
+    _parsed._replace(netloc=_parsed.hostname
+                     + (f":{_parsed.port}" if _parsed.port else ""))
+).rstrip("/")
+_auth = None
+if _parsed.username:
+    _auth = "Basic " + base64.b64encode(
+        f"{urllib.parse.unquote(_parsed.username)}:"
+        f"{urllib.parse.unquote(_parsed.password or '')}".encode()
+    ).decode()
 queue = os.environ["QUEUE"]
 exchange = os.environ["EXCHANGE"]
 routing_key = os.environ["ROUTING_KEY"]
@@ -76,6 +89,8 @@ vhost = urllib.parse.quote("/", safe="")
 def call(method, path, body=None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(base + path, data=data, method=method)
+    if _auth:
+        req.add_header("Authorization", _auth)
     if data is not None:
         req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=10) as resp:
