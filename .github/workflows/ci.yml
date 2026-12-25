@@ -105,7 +105,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client python3 redis-tools
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client python3 redis-tools librdkafka-dev
 
       - name: Build
         run: cargo build --release
@@ -156,8 +156,8 @@ jobs:
           PGX_TEST_TARGET_URL: postgres://postgres:postgres@localhost:5432/postgres
         run: |
           set -o pipefail
-          cargo test -- env_gated against_real_postgres 2>&1 | tee /tmp/env-gated.log
-          grep -E "test result: ok\. 4 passed" /tmp/env-gated.log
+          cargo test -- env_gated against_real_postgres reconnects_after_backend_termination 2>&1 | tee /tmp/env-gated.log
+          grep -E "test result: ok\. 7 passed" /tmp/env-gated.log
 
       - name: Test listen command
         run: DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres" bash scripts/test_listen.sh
@@ -187,6 +187,18 @@ jobs:
       - name: Event semantics against real PostgreSQL
         run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/semantics_pg.sh
         timeout-minutes: 3
+
+      # MCP operations surface (S4): slot_status against a real slot
+      # (active, then inactive with lag/retained WAL, not-found, list
+      # all). Needs the mcp feature, so this step rebuilds the release
+      # binary with it; later steps use the superset binary.
+      # See scripts/mcp_slot_status_pg.sh.
+      - name: MCP slot_status against real PostgreSQL
+        run: |
+          cargo build --release --features mcp
+          DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/mcp_slot_status_pg.sh
+        timeout-minutes: 10
+
 
       # Fault injection (S1/M1): terminate the walsender backend twice
       # mid-stream (wire-level equivalent of a PG restart / network
@@ -234,6 +246,14 @@ jobs:
         run: PGX_SOAK_SECONDS=60 PGX_SOAK_RATE=200 DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/soak_pg.sh
         timeout-minutes: 3
 
+      # Lag gauge evidence (M1/A3): wedge the sink, write past it,
+      # assert slot lag/retained-WAL gauges move; also cross-checks
+      # docs/prometheus-alerts.yml series against exported metrics.
+      # See scripts/metrics_lag_pg.sh.
+      - name: Metrics lag gauges against real PostgreSQL
+        run: DATABASE_URL=<redacted> bash scripts/metrics_lag_pg.sh
+        timeout-minutes: 3
+
       - name: Setup GraphQL schema for consume test
         run: |
           mkdir -p ~/.pgx/schema ~/.pgx/queries
@@ -251,9 +271,9 @@ jobs:
       # matching zero tests fails instead of passing vacuously. The
       # filters are replay_against_real_broker (3 tests: rabbitmq,
       # elasticsearch, nats) plus publish_confirm_against_real_broker
-      # (RabbitMQ confirms: unroutable publish must fail); the Kafka
-      # send test is behind the kafka feature, which this job does
-      # not enable.
+      # (RabbitMQ confirms: unroutable publish must fail). The Kafka
+      # send test runs in the Kafka step below, which builds the
+      # kafka feature.
       - name: Env-gated real-broker DLQ replay tests
         env:
           PGX_TEST_AMQP_URL: amqp://guest:guest@localhost:5672/%2F
@@ -276,6 +296,92 @@ jobs:
       - name: Fault injection kill -9 NATS sink recovery
         run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres NATS_URL=nats://localhost:4222 bash scripts/fault_kill9_nats.sh
         timeout-minutes: 3
+
+      # Fault injection (S1): NATS broker outage mid-stream — stop
+      # the container, rows must retry then dead-letter without
+      # wedging, live delivery resumes on the same pgx process after
+      # restart, dlq replay nats drains the DLQ. The script restarts
+      # the broker on exit even on failure. See
+      # scripts/fault_nats_outage.sh.
+      - name: Fault injection NATS broker outage and DLQ recovery
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/fault_nats_outage.sh
+        timeout-minutes: 5
+
+      # Fault injection (S1): kill -9 mid-delivery on the
+      # Elasticsearch replicate sink, restart on the same persistent
+      # slot, assert no loss and exactly one document per row with
+      # _id == stable event_id. See
+      # scripts/fault_kill9_elasticsearch.sh.
+      - name: Fault injection kill -9 Elasticsearch sink recovery
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres ES_URL=http://localhost:9200 bash scripts/fault_kill9_elasticsearch.sh
+        timeout-minutes: 3
+
+      # Fault injection (S1): Elasticsearch outage mid-stream —
+      # stop the service container, rows must retry then
+      # dead-letter without wedging, live delivery resumes on the
+      # same pgx process after restart, dlq replay elasticsearch
+      # drains the DLQ. The script restarts Elasticsearch on exit
+      # even on failure. See scripts/fault_es_outage.sh.
+      - name: Fault injection Elasticsearch outage and DLQ recovery
+        env:
+          ES_CONTAINER: ${{ job.services.elasticsearch.id }}
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres ES_URL=http://localhost:9200 bash scripts/fault_es_outage.sh
+        timeout-minutes: 10
+
+      # Fault injection (S1): RabbitMQ broker outage mid-stream —
+      # stop the service container, rows must retry then dead-letter
+      # without wedging, live delivery resumes on the same pgx process
+      # after restart (the sink reconnects; lapin does not), dlq
+      # replay rabbitmq drains the DLQ. The script restarts RabbitMQ
+      # on exit even on failure. See scripts/fault_rabbitmq_outage.sh.
+      - name: Fault injection RabbitMQ broker outage and DLQ recovery
+        env:
+          RABBITMQ_CONTAINER: ${{ job.services.rabbitmq.id }}
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/fault_rabbitmq_outage.sh
+        timeout-minutes: 10
+
+      # Kafka (S1): start a single-node KRaft broker, rebuild with
+      # the kafka feature, run the env-gated idempotent-producer
+      # send test against it (asserting exactly 1 passed), then the
+      # per-sink kill -9 script. The script reads the topic back via
+      # docker exec into this container (KAFKA_CONTAINER), so no
+      # Kafka CLI tools are needed on the runner.
+      # See scripts/fault_kill9_kafka.sh.
+      - name: Start Kafka
+        run: docker run -d --name pgx-kafka -p 9092:9092 apache/kafka:3.9.1
+
+      - name: Env-gated real-Kafka send test
+        env:
+          PGX_TEST_KAFKA_BROKERS: localhost:9092
+        run: |
+          set -o pipefail
+          for i in $(seq 1 60); do
+            docker exec pgx-kafka /opt/kafka/bin/kafka-topics.sh \
+              --bootstrap-server localhost:9092 --list >/dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec pgx-kafka /opt/kafka/bin/kafka-topics.sh \
+            --bootstrap-server localhost:9092 --list
+          cargo test --features kafka -- send_against_real_broker_when_configured 2>&1 | tee /tmp/env-gated-kafka.log
+          grep -E "test result: ok\. 1 passed" /tmp/env-gated-kafka.log
+        timeout-minutes: 10
+
+      - name: Fault injection kill -9 Kafka sink recovery
+        run: |
+          cargo build --release --features kafka
+          KAFKA_CONTAINER=pgx-kafka DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/fault_kill9_kafka.sh
+        timeout-minutes: 10
+
+      # Fault injection (S1): Kafka broker outage mid-stream — a
+      # short outage is absorbed inside the producer's 120 s
+      # delivery budget (slot held, no dead-letter), a longer one
+      # dead-letters after the budget expires, live delivery
+      # resumes on the same pgx process, dlq replay kafka drains
+      # the DLQ. The script restarts Kafka on exit even on failure.
+      # See scripts/fault_kafka_outage.sh.
+      - name: Fault injection Kafka broker outage and DLQ recovery
+        run: KAFKA_CONTAINER=pgx-kafka DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/fault_kafka_outage.sh
+        timeout-minutes: 10
 
       - name: Test consume command
         run: DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres" bash scripts/test_consume.sh
@@ -357,8 +463,8 @@ jobs:
           PGX_TEST_TARGET_URL: postgres://postgres:postgres@localhost:5432/postgres
         run: |
           set -o pipefail
-          cargo test -- env_gated against_real_postgres 2>&1 | tee /tmp/env-gated.log
-          grep -E "test result: ok\. 4 passed" /tmp/env-gated.log
+          cargo test -- env_gated against_real_postgres reconnects_after_backend_termination 2>&1 | tee /tmp/env-gated.log
+          grep -E "test result: ok\. 7 passed" /tmp/env-gated.log
 
       - name: Build
         run: cargo build --release
