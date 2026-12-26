@@ -48,7 +48,11 @@ struct Cli {
         long = "log-json",
         env = "PGX_LOG_JSON",
         global = true,
-        default_value_t = false
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_parser = parse_bool_flag
     )]
     log_json: bool,
 
@@ -300,6 +304,20 @@ fn parse_cli() -> Cli {
     }
 }
 
+/// Bool flag values as operators actually write them in env vars and
+/// systemd units. Clap's built-in bool parser accepts only
+/// `true`/`false`, so the documented `PGX_LOG_JSON=1` (help text,
+/// docs/systemd.md, docs/pgx.service) failed parsing with exit 2.
+fn parse_bool_flag(value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(format!(
+            "invalid boolean '{value}' (expected true/false, 1/0, yes/no, or on/off)"
+        )),
+    }
+}
+
 fn parse_error_exit_code(print_result: std::io::Result<()>, clap_exit_code: i32) -> i32 {
     match print_result {
         Ok(()) => clap_exit_code,
@@ -536,6 +554,34 @@ mod sigpipe_tests {
         assert_eq!(parse_error_exit_code(Ok(()), 2), 2);
         let failed = Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
         assert_eq!(parse_error_exit_code(failed, 0), 1);
+    }
+
+    #[test]
+    fn log_json_accepts_documented_env_values() {
+        // PGX_LOG_JSON=1 is what the help text and systemd docs tell
+        // operators to set; clap's bool parser rejected it (exit 2).
+        for (value, expected) in [
+            ("1", true),
+            ("0", false),
+            ("true", true),
+            ("false", false),
+            ("yes", true),
+            ("no", false),
+            ("on", true),
+            ("off", false),
+            ("TRUE", true),
+        ] {
+            assert_eq!(parse_bool_flag(value), Ok(expected), "{value}");
+        }
+        assert!(parse_bool_flag("banana").is_err());
+        // The flag itself stays value-less and does not swallow the
+        // subcommand; an explicit value requires `=`.
+        let cli = Cli::try_parse_from(["pgx", "--log-json", "doctor"]).unwrap();
+        assert!(cli.log_json);
+        let cli = Cli::try_parse_from(["pgx", "--log-json=false", "doctor"]).unwrap();
+        assert!(!cli.log_json);
+        let cli = Cli::try_parse_from(["pgx", "doctor"]).unwrap();
+        assert!(!cli.log_json);
     }
 
     #[test]

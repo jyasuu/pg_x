@@ -5,7 +5,7 @@ use clap::Args;
 use crate::replication::slot::list_slots;
 use crate::utils::db::connect;
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct InfoArgs {
     /// Show active connections
     #[arg(long)]
@@ -19,8 +19,8 @@ pub struct InfoArgs {
     #[arg(long)]
     pub tables: bool,
 
-    /// Show server version and settings
-    #[arg(long, default_value_t = true)]
+    /// Show server version (also shown when no section flag is given)
+    #[arg(long)]
     pub version: bool,
 
     /// Show logical replication slots
@@ -48,10 +48,28 @@ pub struct InfoArgs {
     pub settings: bool,
 }
 
+impl InfoArgs {
+    /// The version line is opt-in like every other section, except
+    /// that a bare `pgx info` (no section flags) still shows it
+    /// instead of printing nothing and exiting 0.
+    fn show_version(&self) -> bool {
+        self.version
+            || !(self.connections
+                || self.databases
+                || self.tables
+                || self.slots
+                || self.publications
+                || self.extensions
+                || self.indexes
+                || self.functions
+                || self.settings)
+    }
+}
+
 pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
     let client = connect(&url, use_tls).await?;
 
-    if args.version {
+    if args.show_version() {
         let row = client.query_one("SELECT version()", &[]).await?;
         let v: String = row.get(0);
         crate::println_or_exit!("{} {}", "PostgreSQL:".cyan().bold(), v);
@@ -297,4 +315,30 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn info_version_is_opt_in_but_bare_info_still_shows_it() {
+        // Bare `pgx info`: version only, not a silent no-op.
+        assert!(InfoArgs::default().show_version());
+        // Explicit section without --version: no forced version line
+        // (previously `default_value_t = true` on a SetTrue flag made
+        // it impossible to turn off).
+        let tables_only = InfoArgs {
+            tables: true,
+            ..Default::default()
+        };
+        assert!(!tables_only.show_version());
+        // Explicit --version alongside a section: shown.
+        let both = InfoArgs {
+            version: true,
+            tables: true,
+            ..Default::default()
+        };
+        assert!(both.show_version());
+    }
 }

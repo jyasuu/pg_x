@@ -29,6 +29,41 @@ Only the latest `main` is supported; see [SECURITY.md](SECURITY.md).
 
 ## [Unreleased]
 
+- `pgx info --version` is now opt-in like every other section flag:
+  it was declared `default_value_t = true` on a boolean flag, so the
+  version line printed even when only e.g. `--tables` was asked for
+  and there was no way to turn it off. A bare `pgx info` still shows
+  the version instead of printing nothing.
+
+- `pgx doctor` now exits 1 when any check fails (previously it printed
+  "Some checks failed" but exited 0, so a health gate built on it
+  passed broken installs). `wal_level` other than `logical` — a hard
+  replication requirement — and failed/timed-out version/wal_level
+  queries now count as failed checks instead of warnings that still
+  exited 0; pending checks no longer print a green checkmark before
+  their result is known.
+
+- Exit codes are now documented (README "Exit codes"): `0` success
+  (including graceful SIGINT/SIGTERM shutdown of streaming commands),
+  `1` runtime failure, `2` usage error. No behavior change; the codes
+  were verified against the binary.
+
+- Unknown config keys now warn at startup instead of being silently
+  ignored: a misspelled key (e.g. `buffer_event` for `buffer_events`,
+  `defualt` for `default`) previously did nothing with no signal, so
+  the operator believed a setting was in effect when it was not. Keys
+  are still ignored rather than fatal — a config shared across
+  versions must load on the older binary — but each unknown key path
+  is named in a warning.
+
+- `PGX_LOG_JSON=1` works again: it is what the help text and the
+  systemd docs tell operators to set, but clap's built-in bool parser
+  accepted only `true`/`false`, so the documented value failed
+  parsing (exit 2) and the service would not start. `--log-json` now
+  accepts `true/false`, `1/0`, `yes/no`, `on/off` (case-insensitive)
+  from the environment or as `--log-json=<value>`; the bare flag is
+  unchanged and still does not swallow the subcommand.
+
 - The CLI definition is now validated as a whole in the test suite
   (clap `debug_assert` over the full command tree): a global flag
   (`--log-json`/`--tls`, `dlq --path`) colliding with a subcommand's

@@ -48,10 +48,12 @@ notes — silently breaking it is a bug.
 ## Config file and CLI
 
 - Config keys and CLI flags are additive; renaming or removing one is a
-  breaking change. Unknown config keys are ignored today — check for
-  typos yourself; a misspelled key silently does nothing. (Failing
-  loudly on unknown keys would itself be a breaking change for configs
-  shared across versions, so it is not done silently either.)
+  breaking change. Unknown config keys are ignored, not fatal — failing
+  on them would break configs shared across versions when the older
+  binary reads a newer key. But they are no longer silent: startup logs
+  a warning naming each unknown key path (e.g.
+  `connections.prod.replicate.buffer_event`), so a typo is
+  distinguishable from a working setting.
 
 ## PostgreSQL versions — not yet verified
 

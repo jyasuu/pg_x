@@ -1228,6 +1228,8 @@ mod tests {
             .queue_declare(
                 &queue,
                 QueueDeclareOptions {
+                    // RabbitMQ 4.x rejects transient non-exclusive queues.
+                    durable: true,
                     auto_delete: true,
                     ..Default::default()
                 },

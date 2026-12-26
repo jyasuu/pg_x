@@ -52,11 +52,24 @@ pub async fn run(
         crate::println_or_exit!("{} Some checks failed (see above).", "✖".red().bold());
     }
 
-    Ok(())
+    finish(all_ok)
+}
+
+/// A diagnostic that found problems must not report success to the
+/// shell: scripts and supervisors read the exit code (README "Exit
+/// codes"), and `pgx doctor` previously exited 0 even when it printed
+/// "Some checks failed" — a health gate built on it passed broken
+/// installs. Returning Err makes main print `Error: ...` and exit 1.
+fn finish(all_ok: bool) -> Result<()> {
+    if all_ok {
+        Ok(())
+    } else {
+        anyhow::bail!("doctor checks failed (see above)")
+    }
 }
 
 fn check_psql(all_ok: &mut bool) {
-    crate::print_or_exit!("  {} psql ... ", "✔".green());
+    crate::print_or_exit!("  {} psql ... ", "•".dimmed());
     match run_probe("psql", &["--version"], PROBE_TIMEOUT, PROBE_OUTPUT_CAP) {
         Some((_, out)) => {
             let ver = String::from_utf8_lossy(&out).trim().to_string();
@@ -97,7 +110,7 @@ fn check_config(all_ok: &mut bool) {
 
     crate::print_or_exit!(
         "  {} config file: {} ... ",
-        "✔".green(),
+        "•".dimmed(),
         path.display().to_string().dimmed()
     );
 
@@ -143,30 +156,48 @@ async fn check_connection(cli_url: Option<String>, cli_conn: Option<String>, all
     };
 
     let display_url = db::redact_url(&url);
-    crate::print_or_exit!("  {} connect to {} ... ", "✔".green(), display_url.dimmed());
+    crate::print_or_exit!(
+        "  {} connect to {} ... ",
+        "•".dimmed(),
+        display_url.dimmed()
+    );
 
     match db::connect(&url, false).await {
         Ok(client) => {
             crate::println_or_exit!("OK");
             // Check version
-            if let Ok(Ok(row)) =
-                tokio::time::timeout(QUERY_TIMEOUT, client.query_one("SELECT version()", &[])).await
+            match tokio::time::timeout(QUERY_TIMEOUT, client.query_one("SELECT version()", &[]))
+                .await
             {
-                let v: String = row.get(0);
-                crate::println_or_exit!("       {v}");
+                Ok(Ok(row)) => {
+                    let v: String = row.get(0);
+                    crate::println_or_exit!("       {v}");
+                }
+                _ => {
+                    crate::println_or_exit!("       version query failed/timed out");
+                    *all_ok = false;
+                }
             }
-            // Check wal_level
-            if let Ok(Ok(row)) =
-                tokio::time::timeout(QUERY_TIMEOUT, client.query_one("SHOW wal_level", &[])).await
+            // Check wal_level: logical is a hard requirement for
+            // replication, so anything else (or a failed query) is a
+            // failed check, not a warning that still exits 0.
+            match tokio::time::timeout(QUERY_TIMEOUT, client.query_one("SHOW wal_level", &[])).await
             {
-                let w: String = row.get(0);
-                if w == "logical" {
-                    crate::println_or_exit!("       wal_level = logical  {}", "✔".green());
-                } else {
-                    crate::println_or_exit!(
-                        "       wal_level = {w}  {} (replication needs 'logical')",
-                        "⚠".yellow()
-                    );
+                Ok(Ok(row)) => {
+                    let w: String = row.get(0);
+                    if w == "logical" {
+                        crate::println_or_exit!("       wal_level = logical  {}", "✔".green());
+                    } else {
+                        crate::println_or_exit!(
+                            "       wal_level = {w}  {} (replication needs 'logical')",
+                            "✖".red()
+                        );
+                        *all_ok = false;
+                    }
+                }
+                _ => {
+                    crate::println_or_exit!("       wal_level query failed/timed out");
+                    *all_ok = false;
                 }
             }
         }
@@ -185,7 +216,7 @@ fn check_system_deps(_all_ok: &mut bool) {
     // Kafka: check for librdkafka
     #[cfg(feature = "kafka")]
     {
-        crate::print_or_exit!("  {} librdkafka ... ", "✔".green());
+        crate::print_or_exit!("  {} librdkafka ... ", "•".dimmed());
         // Try to detect via pkg-config or ldconfig
         // ldconfig -p can print megabytes on a big system; the cap
         // keeps the retained prefix bounded (librdkafka past the cap
@@ -209,5 +240,17 @@ fn check_system_deps(_all_ok: &mut bool) {
             crate::println_or_exit!("{}", "not detected".yellow());
             crate::println_or_exit!("       Install: sudo apt install librdkafka-dev");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finish;
+
+    #[test]
+    fn doctor_finish_is_ok_only_when_all_checks_pass() {
+        assert!(finish(true).is_ok());
+        let err = finish(false).unwrap_err();
+        assert!(err.to_string().contains("doctor checks failed"));
     }
 }

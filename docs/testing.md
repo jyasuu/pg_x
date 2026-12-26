@@ -5,22 +5,22 @@ Counts as of 2026-12-26 (`cargo test --all-features -- --list`).
 
 ## Shape of the suite
 
-532 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
-integration directory. 526 run by default, 6 are `#[ignore]`d
+537 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
+integration directory. 530 run by default, 6 are `#[ignore]`d
 benchmarks/performance probes (see `docs/benchmarks.md`).
 
 | Area | Tests | What they cover |
 |---|---|---|
-| `commands` | 221 | replicate 117 (filter 28, applier 22, session 15, sinks 13, snapshot/backfill 12, transforms, metrics, bench), consume 58 + consume_session 16 (GraphQL mutate sink, sink resolution, embed config, error policy, dedupe ordering), dlq replay 15, mcp 8, listen/profiles/psql |
+| `commands` | 223 | replicate 117 (filter 28, applier 22, session 15, sinks 13, snapshot/backfill 12, transforms, metrics, bench), consume 58 + consume_session 16 (GraphQL mutate sink, sink resolution, embed config, error policy, dedupe ordering), dlq replay 15, mcp 8, listen/profiles/psql |
 | `replication` | 82 | event JSON + golden-format compatibility (25), client, pgoutput decoder, proto parsing, slot health, LSN math |
-| `utils` | 81 | config parsing (21), session loop, formatting, signal handling, error classification, backoff, credential redaction, bounded file/probe helpers |
+| `utils` | 83 | config parsing (23), session loop, formatting, signal handling, error classification, backoff, credential redaction, bounded file/probe helpers |
 | `consumer` | 33 | kafka/rabbitmq/nats message handling, kv, message-id, dedupe |
 | `downstream` | 47 | ES bulk buffer incl. confirmed-push ack semantics, raw-document push and typed `_bulk` response parsing with Value fallback (15), webhook/kafka/elasticsearch/shell delivery key propagation, webhook blackhole timeout, shell hanging-command timeout |
 | `embed` | 23 | template rendering, wire formats |
 | `graphql` | 22 | batching, connection pool, executor, query building |
 | `dlq` | 15 | JSONL store: append/update/tombstone folding, depth scan, corrupt lines, index summaries + offset load |
 | `panic_hook_tests` | 2 | panic message credential redaction |
-| `sigpipe_tests` | 5 | one-shot SIGPIPE reset vs streaming keep-ignored, help/version write-failure exit, psql -c vs connection -c, whole-tree clap flag-collision validation |
+| `sigpipe_tests` | 6 | one-shot SIGPIPE reset vs streaming keep-ignored, help/version write-failure exit, psql -c vs connection -c, whole-tree clap flag-collision validation, documented PGX_LOG_JSON values |
 | `tests` | 1 | crate-level smoke |
 
 Mock-server tests (real TCP, fake downstream): Elasticsearch bulk

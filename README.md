@@ -1727,6 +1727,21 @@ pgx -U $DATABASE_URL export -f reports.sql -o report.xlsx
 pgx -U $DATABASE_URL info --version --databases --tables
 ```
 
+### Exit codes
+
+Scripts and supervisors can rely on three exit codes:
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success. Includes `--help`/`--version`, and streaming commands (`replicate`/`listen`/`consume`) stopped gracefully with SIGINT/SIGTERM after draining. |
+| `1` | Runtime failure: connection, query, sink, or config errors, `pgx doctor` with any failed check, and one-shot output that could not be fully written (e.g. `pgx query ... > /dev/full`). The reason is printed to stderr as `Error: ...` with credentials redacted. |
+| `2` | Usage error: unknown flag/subcommand or an invalid flag value (clap). Nothing was run. |
+
+A one-shot command whose stdout pipe closes early (`pgx query ... | head`)
+ends via SIGPIPE like other Unix tools; streaming commands treat a closed
+stdout sink as a delivery error instead (retry/DLQ, slot unacked), never as
+a clean exit.
+
 ---
 
 ---

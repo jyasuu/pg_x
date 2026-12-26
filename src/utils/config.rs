@@ -534,6 +534,51 @@ pub fn merge_vec<T: Clone>(field: &mut Vec<T>, config: &[T]) {
     }
 }
 
+/// Key paths present in the raw TOML that the parsed [`Config`] does not
+/// carry — i.e. keys serde silently dropped. Found by round-tripping:
+/// serialize the parsed config back to TOML and diff table keys
+/// recursively, so the check tracks the struct definitions automatically
+/// instead of duplicating a hand-maintained key list that would drift.
+/// Only key presence is compared, never values. An unknown subtree is
+/// reported once at its root. Returns empty on any re-serialization
+/// failure (no warning beats a false one).
+fn unknown_keys(raw: &str, config: &Config) -> Vec<String> {
+    let (Ok(raw_value), Ok(serialized)) = (raw.parse::<toml::Value>(), toml::to_string(config))
+    else {
+        return Vec::new();
+    };
+    let Ok(known_value) = serialized.parse::<toml::Value>() else {
+        return Vec::new();
+    };
+    fn diff(raw: &toml::Value, known: &toml::Value, path: &str, out: &mut Vec<String>) {
+        match (raw, known) {
+            (toml::Value::Table(raw_table), toml::Value::Table(known_table)) => {
+                for (key, value) in raw_table {
+                    let child = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    match known_table.get(key) {
+                        Some(known_value) => diff(value, known_value, &child, out),
+                        None => out.push(child),
+                    }
+                }
+            }
+            (toml::Value::Array(raw_items), toml::Value::Array(known_items)) => {
+                for (index, (value, known_value)) in raw_items.iter().zip(known_items).enumerate() {
+                    diff(value, known_value, &format!("{path}[{index}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    diff(&raw_value, &known_value, "", &mut out);
+    out.sort();
+    out
+}
+
 impl Config {
     pub fn path() -> Result<PathBuf> {
         let home = dirs::home_dir().context("Cannot determine home directory")?;
@@ -548,7 +593,22 @@ impl Config {
         }
         let raw = crate::utils::fs::read_text_capped(&path, crate::utils::fs::OPERATOR_FILE_CAP)
             .with_context(|| format!("Cannot read config: {}", path.display()))?;
-        toml::from_str(&raw).context("Invalid config TOML")
+        let config: Config = toml::from_str(&raw).context("Invalid config TOML")?;
+        // Unknown keys stay ignored (a config shared across versions must
+        // not fail to load on the older binary), but silently ignoring
+        // them makes a typo indistinguishable from a working setting:
+        // warn once per process, naming each key path.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            for key in unknown_keys(&raw, &config) {
+                tracing::warn!(
+                    key = %key,
+                    config = %path.display(),
+                    "unknown config key ignored; check for a typo"
+                );
+            }
+        });
+        Ok(config)
     }
 
     /// Look up a named connection profile.
@@ -891,6 +951,82 @@ mod tests {
         // Absent section stays None (defaults apply at resolve time).
         let empty: Config = toml::from_str("").expect("deserialize");
         assert!(empty.dlq.is_none());
+    }
+
+    #[test]
+    fn unknown_config_keys_are_reported_by_path() {
+        let raw = r#"
+        defualt = "prod"
+        [connections.prod]
+        url = "postgres://u:p@localhost/db"
+        [connections.prod.replicate]
+        buffer_event = 5
+        [connections.prod.replicate.sink]
+        type = "webhook"
+        url = "http://localhost/hook"
+        headerz = ["x=y"]
+        [[connections.prod.replicate.additional_sinks]]
+        type = "stdout"
+        prety = true
+        [dlq]
+        enabled = true
+        max_retrie = 9
+        "#;
+        let config: Config = toml::from_str(raw).expect("deserialize");
+        assert_eq!(
+            unknown_keys(raw, &config),
+            vec![
+                "connections.prod.replicate.additional_sinks[0].prety",
+                "connections.prod.replicate.buffer_event",
+                "connections.prod.replicate.sink.headerz",
+                "defualt",
+                "dlq.max_retrie",
+            ]
+        );
+    }
+
+    #[test]
+    fn known_config_keys_report_nothing_unknown() {
+        // Every section shape, including empty tables and absent Options,
+        // must round-trip without false positives.
+        let raw = r#"
+        default = "prod"
+        [connections.prod]
+        url = "postgres://u:p@localhost/db"
+        description = "main"
+        [connections.prod.listen]
+        channels = ["orders"]
+        channel_full_behavior = "block"
+        [connections.prod.listen.sink]
+        type = "shell"
+        command = "echo hi"
+        [connections.prod.replicate]
+        slot = "pgx_slot"
+        publications = ["pub"]
+        buffer_events = 1024
+        [connections.prod.replicate.sink]
+        type = "stdout"
+        pretty = true
+        [[connections.prod.replicate.additional_sinks]]
+        type = "nats"
+        subject = "cdc"
+        [connections.prod.consume]
+        query_mode = "simple"
+        [connections.prod.consume.source]
+        type = "kafka"
+        topic = "in"
+        [connections.prod.consume.sink]
+        type = "stdout"
+        [connections.prod.consume.embed]
+        [resolvers.user]
+        sql = "SELECT 1"
+        [mutations.m]
+        sql = "INSERT INTO t VALUES ($1)"
+        params = ["id"]
+        [dlq]
+        "#;
+        let config: Config = toml::from_str(raw).expect("deserialize");
+        assert_eq!(unknown_keys(raw, &config), Vec::<String>::new());
     }
 
     // ── ListenSinkConfig with channel_full_behavior ─────────────────────────
