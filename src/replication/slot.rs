@@ -166,6 +166,116 @@ pub async fn list_slots(client: &Client) -> Result<Vec<SlotInfo>> {
         .collect())
 }
 
+/// Health snapshot of one replication slot, from `pg_replication_slots`.
+///
+/// `retained_wal_bytes` is `pg_current_wal_lsn() - restart_lsn`: the WAL the
+/// slot pins on the primary's disk. `lag_bytes` is
+/// `pg_current_wal_lsn() - confirmed_flush_lsn`: how far the consumer's
+/// acknowledged position trails the WAL head. Both are `None` when the
+/// corresponding LSN is not yet set (fresh slot). `wal_status` requires
+/// PostgreSQL 13+.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotHealth {
+    pub name: String,
+    pub active: bool,
+    pub wal_status: Option<String>,
+    pub confirmed_flush_lsn: Option<crate::replication::lsn::Lsn>,
+    pub restart_lsn: Option<crate::replication::lsn::Lsn>,
+    pub retained_wal_bytes: Option<i64>,
+    pub lag_bytes: Option<i64>,
+}
+
+/// Fetch the health of one slot; `Ok(None)` when the slot does not exist.
+pub async fn slot_health(client: &Client, slot_name: &str) -> Result<Option<SlotHealth>> {
+    validate_slot_name(slot_name)?;
+    // to_jsonb keeps wal_status working on PG < 13 (yields NULL there);
+    // pg_lsn - pg_lsn yields numeric, hence the ::bigint casts.
+    let rows = bounded(
+        "slot health query",
+        client.query(
+            "WITH cur AS (SELECT CASE WHEN pg_is_in_recovery() \
+                                      THEN pg_last_wal_replay_lsn() \
+                                      ELSE pg_current_wal_lsn() END AS lsn) \
+             SELECT slot_name, active, \
+                    to_jsonb(pg_replication_slots.*)->>'wal_status' AS wal_status, \
+                    confirmed_flush_lsn::text AS confirmed_flush_lsn, \
+                    restart_lsn::text AS restart_lsn, \
+                    CASE WHEN restart_lsn IS NULL THEN NULL \
+                         ELSE ((SELECT lsn FROM cur) - restart_lsn)::bigint \
+                    END AS retained_wal_bytes, \
+                    CASE WHEN confirmed_flush_lsn IS NULL THEN NULL \
+                         ELSE ((SELECT lsn FROM cur) - confirmed_flush_lsn)::bigint \
+                    END AS lag_bytes \
+             FROM pg_replication_slots WHERE slot_name = $1",
+            &[&slot_name],
+        ),
+    )
+    .await
+    .context("Failed to query slot health from pg_replication_slots")?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let parse_lsn = |col: &str| -> Result<Option<crate::replication::lsn::Lsn>> {
+        match row.get::<_, Option<String>>(col) {
+            Some(s) => Ok(Some(crate::replication::lsn::Lsn::parse(&s)?)),
+            None => Ok(None),
+        }
+    };
+    Ok(Some(SlotHealth {
+        name: row.get("slot_name"),
+        active: row.get("active"),
+        wal_status: row.get("wal_status"),
+        confirmed_flush_lsn: parse_lsn("confirmed_flush_lsn")?,
+        restart_lsn: parse_lsn("restart_lsn")?,
+        retained_wal_bytes: row.get("retained_wal_bytes"),
+        lag_bytes: row.get("lag_bytes"),
+    }))
+}
+
+/// What the health monitor should do about one observation. Pure decision
+/// logic, separated from I/O so it is unit-testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthAction {
+    /// Nothing to report beyond the periodic metrics line.
+    Ok,
+    /// `wal_status = lost`: the slot's WAL is gone; changes were skipped.
+    Lost,
+    /// `wal_status = unreserved`: WAL may be removed at any time.
+    Unreserved,
+    /// Retained WAL over the configured ceiling; alert only.
+    WarnRetained { retained: i64, limit: u64 },
+    /// Over the ceiling, auto-drop enabled, and the slot is inactive, so it
+    /// can actually be dropped.
+    DropSlot { retained: i64, limit: u64 },
+    /// Over the ceiling and auto-drop enabled, but the slot is active and
+    /// PostgreSQL cannot drop an active slot; alert instead.
+    CannotDropActive { retained: i64, limit: u64 },
+}
+
+pub fn evaluate_health(
+    health: &SlotHealth,
+    max_retained_wal_bytes: Option<u64>,
+    auto_drop: bool,
+) -> HealthAction {
+    match health.wal_status.as_deref() {
+        Some("lost") => return HealthAction::Lost,
+        Some("unreserved") => return HealthAction::Unreserved,
+        _ => {}
+    }
+    if let (Some(limit), Some(retained)) = (max_retained_wal_bytes, health.retained_wal_bytes) {
+        if retained > limit as i64 {
+            return if auto_drop && !health.active {
+                HealthAction::DropSlot { retained, limit }
+            } else if auto_drop {
+                HealthAction::CannotDropActive { retained, limit }
+            } else {
+                HealthAction::WarnRetained { retained, limit }
+            };
+        }
+    }
+    HealthAction::Ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,114 +392,4 @@ mod tests {
             HealthAction::Unreserved
         );
     }
-}
-
-/// Health snapshot of one replication slot, from `pg_replication_slots`.
-///
-/// `retained_wal_bytes` is `pg_current_wal_lsn() - restart_lsn`: the WAL the
-/// slot pins on the primary's disk. `lag_bytes` is
-/// `pg_current_wal_lsn() - confirmed_flush_lsn`: how far the consumer's
-/// acknowledged position trails the WAL head. Both are `None` when the
-/// corresponding LSN is not yet set (fresh slot). `wal_status` requires
-/// PostgreSQL 13+.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SlotHealth {
-    pub name: String,
-    pub active: bool,
-    pub wal_status: Option<String>,
-    pub confirmed_flush_lsn: Option<crate::replication::lsn::Lsn>,
-    pub restart_lsn: Option<crate::replication::lsn::Lsn>,
-    pub retained_wal_bytes: Option<i64>,
-    pub lag_bytes: Option<i64>,
-}
-
-/// Fetch the health of one slot; `Ok(None)` when the slot does not exist.
-pub async fn slot_health(client: &Client, slot_name: &str) -> Result<Option<SlotHealth>> {
-    validate_slot_name(slot_name)?;
-    // to_jsonb keeps wal_status working on PG < 13 (yields NULL there);
-    // pg_lsn - pg_lsn yields numeric, hence the ::bigint casts.
-    let rows = bounded(
-        "slot health query",
-        client.query(
-            "WITH cur AS (SELECT CASE WHEN pg_is_in_recovery() \
-                                      THEN pg_last_wal_replay_lsn() \
-                                      ELSE pg_current_wal_lsn() END AS lsn) \
-             SELECT slot_name, active, \
-                    to_jsonb(pg_replication_slots.*)->>'wal_status' AS wal_status, \
-                    confirmed_flush_lsn::text AS confirmed_flush_lsn, \
-                    restart_lsn::text AS restart_lsn, \
-                    CASE WHEN restart_lsn IS NULL THEN NULL \
-                         ELSE ((SELECT lsn FROM cur) - restart_lsn)::bigint \
-                    END AS retained_wal_bytes, \
-                    CASE WHEN confirmed_flush_lsn IS NULL THEN NULL \
-                         ELSE ((SELECT lsn FROM cur) - confirmed_flush_lsn)::bigint \
-                    END AS lag_bytes \
-             FROM pg_replication_slots WHERE slot_name = $1",
-            &[&slot_name],
-        ),
-    )
-    .await
-    .context("Failed to query slot health from pg_replication_slots")?;
-    let Some(row) = rows.first() else {
-        return Ok(None);
-    };
-    let parse_lsn = |col: &str| -> Result<Option<crate::replication::lsn::Lsn>> {
-        match row.get::<_, Option<String>>(col) {
-            Some(s) => Ok(Some(crate::replication::lsn::Lsn::parse(&s)?)),
-            None => Ok(None),
-        }
-    };
-    Ok(Some(SlotHealth {
-        name: row.get("slot_name"),
-        active: row.get("active"),
-        wal_status: row.get("wal_status"),
-        confirmed_flush_lsn: parse_lsn("confirmed_flush_lsn")?,
-        restart_lsn: parse_lsn("restart_lsn")?,
-        retained_wal_bytes: row.get("retained_wal_bytes"),
-        lag_bytes: row.get("lag_bytes"),
-    }))
-}
-
-/// What the health monitor should do about one observation. Pure decision
-/// logic, separated from I/O so it is unit-testable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HealthAction {
-    /// Nothing to report beyond the periodic metrics line.
-    Ok,
-    /// `wal_status = lost`: the slot's WAL is gone; changes were skipped.
-    Lost,
-    /// `wal_status = unreserved`: WAL may be removed at any time.
-    Unreserved,
-    /// Retained WAL over the configured ceiling; alert only.
-    WarnRetained { retained: i64, limit: u64 },
-    /// Over the ceiling, auto-drop enabled, and the slot is inactive, so it
-    /// can actually be dropped.
-    DropSlot { retained: i64, limit: u64 },
-    /// Over the ceiling and auto-drop enabled, but the slot is active and
-    /// PostgreSQL cannot drop an active slot; alert instead.
-    CannotDropActive { retained: i64, limit: u64 },
-}
-
-pub fn evaluate_health(
-    health: &SlotHealth,
-    max_retained_wal_bytes: Option<u64>,
-    auto_drop: bool,
-) -> HealthAction {
-    match health.wal_status.as_deref() {
-        Some("lost") => return HealthAction::Lost,
-        Some("unreserved") => return HealthAction::Unreserved,
-        _ => {}
-    }
-    if let (Some(limit), Some(retained)) = (max_retained_wal_bytes, health.retained_wal_bytes) {
-        if retained > limit as i64 {
-            return if auto_drop && !health.active {
-                HealthAction::DropSlot { retained, limit }
-            } else if auto_drop {
-                HealthAction::CannotDropActive { retained, limit }
-            } else {
-                HealthAction::WarnRetained { retained, limit }
-            };
-        }
-    }
-    HealthAction::Ok
 }

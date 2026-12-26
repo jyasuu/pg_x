@@ -539,6 +539,19 @@ mod sigpipe_tests {
     }
 
     #[test]
+    fn cli_definition_has_no_flag_collisions() {
+        // Global flags (--log-json/--tls, dlq --path) propagate into
+        // every subcommand; a subcommand defining the same id/long/
+        // short panics clap's debug assertions at runtime in debug
+        // builds and is ambiguous in release (the global -c vs
+        // `psql -c` collision shipped exactly that way). Run clap's
+        // own whole-tree validation in the test suite so a new
+        // collision fails CI instead of an operator's --help.
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
     fn psql_dash_c_is_the_sql_command_not_the_connection() {
         // A global -c connection collided with psql's own -c: clap
         // debug assertions panicked on `pgx psql --help`.

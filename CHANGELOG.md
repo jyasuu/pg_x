@@ -29,6 +29,13 @@ Only the latest `main` is supported; see [SECURITY.md](SECURITY.md).
 
 ## [Unreleased]
 
+- The CLI definition is now validated as a whole in the test suite
+  (clap `debug_assert` over the full command tree): a global flag
+  (`--log-json`/`--tls`, `dlq --path`) colliding with a subcommand's
+  own id/long/short — the shape that shipped as the global `-c` vs
+  `psql -c` collision — fails CI instead of an operator's `--help`.
+  No current collisions; no behavior change.
+
 - CI/Docker fixes: the metrics-lag CI step had a literal placeholder
   instead of its database URL (shell redirection error); the Docker
   image build now compiles OpenSSL from vendored source

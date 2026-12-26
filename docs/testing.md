@@ -5,8 +5,8 @@ Counts as of 2026-12-26 (`cargo test --all-features -- --list`).
 
 ## Shape of the suite
 
-531 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
-integration directory. 525 run by default, 6 are `#[ignore]`d
+532 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
+integration directory. 526 run by default, 6 are `#[ignore]`d
 benchmarks/performance probes (see `docs/benchmarks.md`).
 
 | Area | Tests | What they cover |
@@ -20,7 +20,7 @@ benchmarks/performance probes (see `docs/benchmarks.md`).
 | `graphql` | 22 | batching, connection pool, executor, query building |
 | `dlq` | 15 | JSONL store: append/update/tombstone folding, depth scan, corrupt lines, index summaries + offset load |
 | `panic_hook_tests` | 2 | panic message credential redaction |
-| `sigpipe_tests` | 4 | one-shot SIGPIPE reset vs streaming keep-ignored, help/version write-failure exit, psql -c vs connection -c |
+| `sigpipe_tests` | 5 | one-shot SIGPIPE reset vs streaming keep-ignored, help/version write-failure exit, psql -c vs connection -c, whole-tree clap flag-collision validation |
 | `tests` | 1 | crate-level smoke |
 
 Mock-server tests (real TCP, fake downstream): Elasticsearch bulk
