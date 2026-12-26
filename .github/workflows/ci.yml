@@ -20,6 +20,16 @@ jobs:
           components: clippy, rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      # minimal build has its own lint surface (cfg-gated variants change
+      # enum sizes); all-features clippy alone missed large_enum_variant here
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      # single-feature builds have their own cfg surface too
+      # (elasticsearch-only and webhook-only builds once broke on missing
+      # cfg gates, tls-only on a missing rustls ring feature)
+      - run: |
+          for f in pretty excel tls rabbitmq kafka nats webhook elasticsearch embed kv parquet iceberg mcp; do
+            cargo clippy --all-targets --no-default-features --features "$f" -- -D warnings || exit 1
+          done
 
   build:
     strategy:
@@ -157,7 +167,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test -- env_gated against_real_postgres reconnects_after_backend_termination 2>&1 | tee /tmp/env-gated.log
-          grep -E "test result: ok\. 7 passed" /tmp/env-gated.log
+          grep -E "test result: ok\. 9 passed" /tmp/env-gated.log
 
       - name: Test listen command
         run: DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres" bash scripts/test_listen.sh
@@ -251,7 +261,7 @@ jobs:
       # docs/prometheus-alerts.yml series against exported metrics.
       # See scripts/metrics_lag_pg.sh.
       - name: Metrics lag gauges against real PostgreSQL
-        run: DATABASE_URL=<redacted> bash scripts/metrics_lag_pg.sh
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/metrics_lag_pg.sh
         timeout-minutes: 3
 
       - name: Setup GraphQL schema for consume test
@@ -464,7 +474,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test -- env_gated against_real_postgres reconnects_after_backend_termination 2>&1 | tee /tmp/env-gated.log
-          grep -E "test result: ok\. 7 passed" /tmp/env-gated.log
+          grep -E "test result: ok\. 9 passed" /tmp/env-gated.log
 
       - name: Build
         run: cargo build --release
