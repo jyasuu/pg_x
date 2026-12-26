@@ -283,8 +283,11 @@ impl ConsumeSink for StdoutConsumeSink {
     }
 
     async fn send(&self, doc: &Value, _msg_id: Option<&str>) -> Result<()> {
-        println!("{}", serde_json::to_string_pretty(doc)?);
-        Ok(())
+        // Flush before Ok: the caller acks the broker message on Ok,
+        // and `println!` is block-buffered on pipes/files (kill -9
+        // would lose acked messages) and panics on a broken pipe
+        // instead of returning an error the requeue/DLQ path handles.
+        crate::utils::write_stdout_line(&serde_json::to_string_pretty(doc)?)
     }
 }
 
@@ -848,7 +851,7 @@ impl ConsumeSink for GraphqlMutateConsumeSink {
                 // message failed until pgx itself restarted.
                 warn!(
                     mutation = %self.mutation,
-                    error = %format!("{err:#}"),
+                    error = %crate::dlq::redact_secrets_full(&format!("{err:#}")),
                     "mutation target connection lost; reconnecting and retrying once"
                 );
                 target.reconnect().await?;
@@ -1225,7 +1228,10 @@ async fn build_one_sink(
             )?;
             let url = GraphqlMutateConsumeSink::target_url(mcfg, target_url.as_deref())?;
             let client = mutate_clients.get(url).ok_or_else(|| {
-                anyhow!("mutation '{name}': no client connected for target {url}")
+                anyhow!(
+                    "mutation '{name}': no client connected for target {}",
+                    crate::utils::db::redact_url(url)
+                )
             })?;
             Ok(Arc::new(GraphqlMutateConsumeSink {
                 target: Arc::clone(client),
@@ -1467,7 +1473,10 @@ pub async fn run(
             mutations,
         )?;
         let url = GraphqlMutateConsumeSink::target_url(mcfg, target_url.as_deref())?;
-        info!("Connecting mutation '{name}' to {url}");
+        info!(
+            "Connecting mutation '{name}' to {}",
+            crate::utils::db::redact_url(url)
+        );
         let client = crate::utils::db::connect(url, use_tls)
             .await
             .with_context(|| format!("connecting mutation '{name}' to target database"))?;

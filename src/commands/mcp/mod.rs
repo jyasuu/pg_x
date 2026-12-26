@@ -68,6 +68,34 @@ pub struct McpArgs {
 /// Cap on rows returned by the `query` tool, so a stray `SELECT *` cannot
 /// flood the model's context or this process's memory.
 const MAX_ROWS: usize = 1000;
+/// Byte budget for rows retained by the `query` tool. The row cap alone
+/// does not bound memory: 1000 rows of large text/TOAST values are
+/// unbounded. Rows are counted by raw wire size and the stream stops
+/// (truncated) once the budget would be exceeded. A single row larger
+/// than the budget is still received once (tokio-postgres allocates it
+/// before we can measure) but is not retained, and cell display is
+/// separately capped by `MAX_CELL_BYTES`.
+const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
+/// Per-cell display cap in formatted `query` output, so one huge value
+/// cannot flood the model's context even when it fits the byte budget.
+const MAX_CELL_BYTES: usize = 8 * 1024;
+
+/// Truncate a formatted cell to `MAX_CELL_BYTES` on a char boundary,
+/// marking how many bytes were omitted.
+fn truncate_cell(cell: &str) -> std::borrow::Cow<'_, str> {
+    if cell.len() <= MAX_CELL_BYTES {
+        return std::borrow::Cow::Borrowed(cell);
+    }
+    let mut end = MAX_CELL_BYTES;
+    while !cell.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!(
+        "{}…[truncated {} bytes]",
+        &cell[..end],
+        cell.len() - end
+    ))
+}
 const STATEMENT_TIMEOUT: &str = "30s";
 const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -121,13 +149,9 @@ struct OAuthValidator {
 async fn fetch_jwks(uri: &str) -> Result<JwkSet> {
     let client = crate::utils::tls::http_client(JWKS_FETCH_TIMEOUT)?;
     let body = tokio::time::timeout(JWKS_FETCH_TIMEOUT, async {
-        client
-            .get(uri)
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await
+        let response = client.get(uri).send().await?.error_for_status()?;
+        let bytes = crate::utils::tls::read_body_capped(response, 1024 * 1024).await?;
+        Ok::<_, anyhow::Error>(String::from_utf8_lossy(&bytes).into_owned())
     })
     .await
     .map_err(|_| anyhow::anyhow!("JWKS fetch timed out"))??;
@@ -142,25 +166,27 @@ impl OAuthValidator {
         // wedge MCP startup forever (reqwest::get has no timeout).
         let client = crate::utils::tls::http_client(JWKS_FETCH_TIMEOUT)?;
         let oidc: OidcConfig = tokio::time::timeout(JWKS_FETCH_TIMEOUT, async {
-            client
-                .get(&config_url)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await
+            let response = client.get(&config_url).send().await?.error_for_status()?;
+            let bytes = crate::utils::tls::read_body_capped(response, 1024 * 1024).await?;
+            Ok::<OidcConfig, anyhow::Error>(serde_json::from_slice(&bytes)?)
         })
         .await
         .map_err(|_| anyhow::anyhow!("OIDC discovery fetch timed out"))??;
         if oidc.issuer.trim_end_matches('/') != issuer {
             anyhow::bail!(
                 "OIDC issuer mismatch: provider reports '{}', expected '{}'",
-                oidc.issuer,
-                issuer
+                crate::dlq::redact_secrets_full(&oidc.issuer),
+                crate::dlq::redact_secrets_full(&issuer)
             );
         }
         let jwks = fetch_jwks(&oidc.jwks_uri).await?;
-        eprintln!("Loaded {} JWK(s) from {}", jwks.keys.len(), oidc.jwks_uri);
+        // Direct stderr prints bypass the central redacting log writer,
+        // so operator/provider URLs and library errors redact here.
+        crate::eprintln_quiet!(
+            "Loaded {} JWK(s) from {}",
+            jwks.keys.len(),
+            crate::dlq::redact_secrets_full(&oidc.jwks_uri)
+        );
         Ok(Self {
             jwks: tokio::sync::RwLock::new(jwks),
             jwks_uri: oidc.jwks_uri,
@@ -195,7 +221,10 @@ impl OAuthValidator {
                 true
             }
             Err(e) => {
-                eprintln!("JWKS refresh failed: {e}");
+                crate::eprintln_quiet!(
+                    "JWKS refresh failed: {}",
+                    crate::dlq::redact_secrets_full(&format!("{e:#}"))
+                );
                 false
             }
         }
@@ -313,12 +342,13 @@ impl PgxMcpHandler {
     /// Run user SQL. Unless writes are allowed, it runs inside a READ ONLY
     /// transaction with a statement timeout and is always rolled back. This is
     /// defense in depth: the database role should also be read-only.
-    /// Returns the rows (capped at MAX_ROWS) and whether more were available.
+    /// Returns the rows (capped at MAX_ROWS and MAX_RESULT_BYTES) and,
+    /// when truncated, which cap stopped the stream.
     async fn run_query(
         &self,
         client: &tokio_postgres::Client,
         sql: &str,
-    ) -> Result<(Vec<tokio_postgres::Row>, bool), tokio_postgres::Error> {
+    ) -> Result<(Vec<tokio_postgres::Row>, Option<&'static str>), tokio_postgres::Error> {
         if !self.allow_write {
             client
                 .batch_execute(&format!(
@@ -332,13 +362,19 @@ impl PgxMcpHandler {
             let stream = client.query_raw(sql, params).await?;
             futures::pin_mut!(stream);
             let mut rows = Vec::new();
+            let mut retained_bytes = 0usize;
             while let Some(row) = stream.try_next().await? {
                 if rows.len() == MAX_ROWS {
-                    return Ok((rows, true));
+                    return Ok((rows, Some("rows")));
                 }
+                let row_bytes = row.raw_size_bytes();
+                if retained_bytes.saturating_add(row_bytes) > MAX_RESULT_BYTES {
+                    return Ok((rows, Some("bytes")));
+                }
+                retained_bytes += row_bytes;
                 rows.push(row);
             }
-            Ok((rows, false))
+            Ok((rows, None))
         }
         .await;
 
@@ -374,7 +410,7 @@ impl PgxMcpHandler {
                 if cell == "\0NULL" {
                     out.push_str("NULL");
                 } else {
-                    out.push_str(&cell);
+                    out.push_str(&truncate_cell(&cell));
                 }
             }
             out.push('\n');
@@ -387,7 +423,7 @@ impl PgxMcpHandler {
 #[tool_router(server_handler)]
 impl PgxMcpHandler {
     #[tool(
-        description = "Execute a SQL query against the connected database and return formatted results (read-only unless the server was started with --allow-write; capped at 1000 rows)"
+        description = "Execute a SQL query against the connected database and return formatted results (read-only unless the server was started with --allow-write; capped at 1000 rows / 8 MiB, cells truncated at 8 KiB)"
     )]
     async fn query(
         &self,
@@ -402,8 +438,18 @@ impl PgxMcpHandler {
         })?;
 
         let mut result = Self::fmt_rows(&rows);
-        if truncated {
-            result.push_str(&format!("(truncated at {MAX_ROWS} rows)\n"));
+        match truncated {
+            Some("rows") => {
+                result.push_str(&format!("(truncated at {MAX_ROWS} rows)\n"));
+            }
+            Some(_) => {
+                result.push_str(&format!(
+                    "(truncated at {} MiB result budget; {} rows shown)\n",
+                    MAX_RESULT_BYTES / (1024 * 1024),
+                    rows.len()
+                ));
+            }
+            None => {}
         }
         Ok(CallToolResult::success(vec![Content::text(result)]))
     }
@@ -688,7 +734,7 @@ pub async fn run(url: String, args: McpArgs, use_tls: bool) -> Result<()> {
                 allow_write: args.allow_write,
             };
             let service = handler.serve(stdio()).await?;
-            eprintln!("pgx MCP server ready (stdio transport)");
+            crate::eprintln_quiet!("pgx MCP server ready (stdio transport)");
             service.waiting().await?;
         }
         "sse" => {
@@ -723,7 +769,7 @@ pub async fn run(url: String, args: McpArgs, use_tls: bool) -> Result<()> {
             if let Some(issuer) = args.oauth_issuer {
                 let validator =
                     Arc::new(OAuthValidator::discover(&issuer, args.oauth_audience.clone()).await?);
-                eprintln!("OIDC issuer: {}", issuer);
+                crate::eprintln_quiet!("OIDC issuer: {}", crate::dlq::redact_secrets_full(&issuer));
                 let protected = Router::new()
                     .nest_service("/mcp", mcp_service)
                     .layer(middleware::from_fn_with_state(validator, oauth_middleware));
@@ -738,7 +784,7 @@ pub async fn run(url: String, args: McpArgs, use_tls: bool) -> Result<()> {
             }
 
             let listener = tokio::net::TcpListener::bind(&addr).await?;
-            eprintln!(
+            crate::eprintln_quiet!(
                 "pgx MCP server ready (SSE transport, listening on {})",
                 addr
             );
@@ -813,6 +859,65 @@ mod tests {
         };
         let text = fmt_slot_health(&health);
         assert!(text.contains("wal_status=- lag_bytes=- retained_wal_bytes=-"));
+    }
+
+    #[test]
+    fn truncate_cell_caps_display_on_char_boundary() {
+        assert_eq!(truncate_cell("abc"), "abc");
+        let exact = "x".repeat(MAX_CELL_BYTES);
+        assert_eq!(truncate_cell(&exact), exact.as_str());
+        let over = "x".repeat(MAX_CELL_BYTES + 5);
+        let out = truncate_cell(&over);
+        assert!(out.starts_with(&"x".repeat(MAX_CELL_BYTES)));
+        assert!(out.ends_with("[truncated 5 bytes]"), "{out}");
+        // Multi-byte chars straddling the cap must not panic or split.
+        let wide = "é".repeat(MAX_CELL_BYTES); // 2 bytes each
+        let out = truncate_cell(&wide);
+        assert!(out.contains("[truncated"), "{out}");
+        assert!(out.len() <= MAX_CELL_BYTES + 32);
+    }
+
+    /// Real-PG proof (PGX_TEST_SOURCE_URL): the byte budget stops the
+    /// stream well before MAX_ROWS when rows are large, a single row
+    /// larger than the budget is not retained, and small results are
+    /// unaffected. Note: this module is behind the `mcp` feature, so
+    /// the CI env-gated step (default features) does not run it.
+    #[tokio::test]
+    async fn query_byte_budget_env_gated() {
+        let Ok(url) = std::env::var("PGX_TEST_SOURCE_URL") else {
+            return;
+        };
+        let handler = PgxMcpHandler {
+            url: url.clone(),
+            tls: false,
+            allow_write: false,
+        };
+        let client = handler.connect().await.expect("connect");
+
+        // 100 rows x 1 MiB: byte budget (8 MiB) stops at 8 rows.
+        let (rows, truncated) = handler
+            .run_query(
+                &client,
+                "SELECT repeat('x', 1048576) FROM generate_series(1, 100)",
+            )
+            .await
+            .unwrap();
+        assert_eq!(truncated, Some("bytes"));
+        assert!(rows.len() <= 8, "retained {} rows", rows.len());
+        assert!(!rows.is_empty());
+
+        // One row larger than the whole budget: nothing retained.
+        let (rows, truncated) = handler
+            .run_query(&client, "SELECT repeat('x', 16777216)")
+            .await
+            .unwrap();
+        assert_eq!(truncated, Some("bytes"));
+        assert!(rows.is_empty());
+
+        // Small result: no truncation, connection reusable after stops.
+        let (rows, truncated) = handler.run_query(&client, "SELECT 1").await.unwrap();
+        assert_eq!(truncated, None);
+        assert_eq!(rows.len(), 1);
     }
 
     #[test]

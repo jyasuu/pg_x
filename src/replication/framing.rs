@@ -133,3 +133,45 @@ pub async fn write_copy_done<W: AsyncWrite + Unpin>(wr: &mut W) -> ReplResult<()
     wr.flush().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hostile_lengths_are_rejected_without_allocating() {
+        // len < 4 (including negatives) and len claiming more than
+        // MAX_MESSAGE_SIZE must error from the 5-byte header alone,
+        // without waiting for or allocating the claimed payload.
+        for len in [i32::MIN, -1, 0, 3] {
+            let mut wire = vec![b'X'];
+            wire.extend_from_slice(&len.to_be_bytes());
+            let mut buf = BytesMut::new();
+            let err = read_backend_message_into(&mut &wire[..], &mut buf)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("invalid message length"), "{err}");
+            assert!(buf.capacity() < 1024, "no payload allocation for len={len}");
+        }
+        let mut wire = vec![b'X'];
+        wire.extend_from_slice(&i32::MAX.to_be_bytes());
+        let mut buf = BytesMut::new();
+        let err = read_backend_message_into(&mut &wire[..], &mut buf)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("message too large"), "{err}");
+        assert!(buf.capacity() < 1024);
+    }
+
+    #[tokio::test]
+    async fn truncated_payload_is_an_io_error_not_a_panic() {
+        // Header promises 100 payload bytes, stream ends after 3.
+        let mut wire = vec![b'X'];
+        wire.extend_from_slice(&104i32.to_be_bytes());
+        wire.extend_from_slice(b"abc");
+        let mut buf = BytesMut::new();
+        assert!(read_backend_message_into(&mut &wire[..], &mut buf)
+            .await
+            .is_err());
+    }
+}

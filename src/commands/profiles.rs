@@ -2,7 +2,8 @@ use crate::utils::pretty::Colorize;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 
-use crate::utils::config::{Config, Connection};
+use crate::utils::config::{Config, Connection, DownstreamSinkKind};
+use crate::utils::db::redact_url;
 
 /// Manage pgx connection profiles
 #[derive(Args, Debug)]
@@ -87,15 +88,15 @@ fn cmd_list() -> Result<()> {
         "(not found, using defaults)".to_string()
     };
 
-    println!("{}", "── Connection Profiles ──".cyan().bold());
-    println!("  Config: {}", exists.dimmed());
-    println!();
+    crate::println_or_exit!("{}", "── Connection Profiles ──".cyan().bold());
+    crate::println_or_exit!("  Config: {}", exists.dimmed());
+    crate::println_or_exit!();
 
     if cfg.connections.is_empty() {
-        println!("  {}", "(no profiles configured)".dimmed());
-        println!();
-        println!("  Add profiles:");
-        println!("    pgx profiles add <name> <url> [--description \"...\"]");
+        crate::println_or_exit!("  {}", "(no profiles configured)".dimmed());
+        crate::println_or_exit!();
+        crate::println_or_exit!("  Add profiles:");
+        crate::println_or_exit!("    pgx profiles add <name> <url> [--description \"...\"]");
         return Ok(());
     }
 
@@ -121,16 +122,16 @@ fn cmd_list() -> Result<()> {
         } else {
             "".dimmed()
         };
-        println!(
+        crate::println_or_exit!(
             "  {}{}  {}{}{}",
             name.yellow().bold(),
             default_tag,
-            mask_password(&conn.url).dimmed(),
+            redact_url(&conn.url).dimmed(),
             has_listen,
             has_replicate,
         );
         if !desc.is_empty() {
-            println!("    {desc}");
+            crate::println_or_exit!("    {desc}");
         }
     }
 
@@ -145,56 +146,56 @@ fn cmd_show(name: &str) -> Result<()> {
 
     let is_default = cfg.default.as_deref() == Some(name);
 
-    println!("{}", format!("── Profile: {name} ──").cyan().bold());
+    crate::println_or_exit!("{}", format!("── Profile: {name} ──").cyan().bold());
     if is_default {
-        println!("  {} (default)", "★".green().bold());
+        crate::println_or_exit!("  {} (default)", "★".green().bold());
     }
-    println!();
-    println!("  URL:   {}", mask_password(&conn.url).yellow());
+    crate::println_or_exit!();
+    crate::println_or_exit!("  URL:   {}", redact_url(&conn.url).yellow());
     if let Some(ref desc) = conn.description {
-        println!("  Desc:  {desc}");
+        crate::println_or_exit!("  Desc:  {desc}");
     }
-    println!();
+    crate::println_or_exit!();
 
     if let Some(ref listen) = conn.listen {
-        println!("  {}", "Listen:".cyan().bold());
+        crate::println_or_exit!("  {}", "Listen:".cyan().bold());
         if !listen.channels.is_empty() {
-            println!("    channels:      {}", listen.channels.join(", "));
+            crate::println_or_exit!("    channels:      {}", listen.channels.join(", "));
         }
         if let Some(n) = listen.max_reconnect_attempts {
-            println!("    max_reconn:    {n}");
+            crate::println_or_exit!("    max_reconn:    {n}");
         }
         if let Some(ms) = listen.reconnect_base_ms {
-            println!("    reconnect_ms:  {ms}");
+            crate::println_or_exit!("    reconnect_ms:  {ms}");
         }
         if let Some(ms) = listen.reconnect_max_ms {
-            println!("    reconnect_max: {ms}");
+            crate::println_or_exit!("    reconnect_max: {ms}");
         }
         if let Some(ref sink) = listen.sink {
-            println!("    sink:          {sink:#?}");
+            crate::println_or_exit!("    sink:          {}", sink_kind_name(sink));
         }
-        println!();
+        crate::println_or_exit!();
     }
 
     if let Some(ref repl) = conn.replicate {
-        println!("  {}", "Replicate:".cyan().bold());
+        crate::println_or_exit!("  {}", "Replicate:".cyan().bold());
         if let Some(ref slot) = repl.slot {
-            println!("    slot:          {slot}");
+            crate::println_or_exit!("    slot:          {slot}");
         }
         if !repl.publications.is_empty() {
-            println!("    publications:  {}", repl.publications.join(", "));
+            crate::println_or_exit!("    publications:  {}", repl.publications.join(", "));
         }
         if !repl.tables.is_empty() {
-            println!("    tables:        {}", repl.tables.join(", "));
+            crate::println_or_exit!("    tables:        {}", repl.tables.join(", "));
         }
         if !repl.ops.is_empty() {
-            println!("    ops:           {}", repl.ops.join(", "));
+            crate::println_or_exit!("    ops:           {}", repl.ops.join(", "));
         }
         if let Some(v) = repl.temporary {
-            println!("    temporary:     {v}");
+            crate::println_or_exit!("    temporary:     {v}");
         }
         if let Some(ref sink) = repl.sink {
-            println!("    sink:          {sink:#?}");
+            crate::println_or_exit!("    sink:          {}", sink_kind_name(sink));
         }
     }
 
@@ -224,7 +225,7 @@ fn cmd_add(name: &str, url: &str, description: Option<&str>, set_default: bool) 
     }
 
     cfg.save()?;
-    println!("{}", format!("Added profile '{name}'").green().bold());
+    crate::println_or_exit!("{}", format!("Added profile '{name}'").green().bold());
     Ok(())
 }
 
@@ -256,7 +257,7 @@ fn cmd_edit(
     }
 
     cfg.save()?;
-    println!("{}", format!("Updated profile '{name}'").green().bold());
+    crate::println_or_exit!("{}", format!("Updated profile '{name}'").green().bold());
     Ok(())
 }
 
@@ -273,18 +274,38 @@ fn cmd_delete(name: &str) -> Result<()> {
     }
 
     cfg.save()?;
-    println!("{}", format!("Deleted profile '{name}'").green().bold());
+    crate::println_or_exit!("{}", format!("Deleted profile '{name}'").green().bold());
     Ok(())
 }
 
-fn mask_password(url: &str) -> String {
-    let mut s = url.to_string();
-    if let Some(at) = s.find('@') {
-        if let Some(colon) = s[..at].rfind(':') {
-            let before = &s[..colon + 1];
-            let after = &s[at..];
-            s = format!("{before}****{after}");
-        }
+/// Sink settings carry credentials (webhook Authorization headers,
+/// amqp/target URLs with passwords, shell envs), so `profiles show`
+/// prints only the kind, never a Debug dump of the settings.
+fn sink_kind_name(sink: &DownstreamSinkKind) -> &'static str {
+    match sink {
+        DownstreamSinkKind::Stdout { .. } => "stdout",
+        DownstreamSinkKind::Shell { .. } => "shell",
+        DownstreamSinkKind::Webhook { .. } => "webhook",
+        DownstreamSinkKind::Rabbitmq { .. } => "rabbitmq",
+        DownstreamSinkKind::Kafka { .. } => "kafka",
+        DownstreamSinkKind::Nats { .. } => "nats",
+        DownstreamSinkKind::Elasticsearch { .. } => "elasticsearch",
+        DownstreamSinkKind::Postgres { .. } => "postgres",
+        DownstreamSinkKind::Parquet { .. } => "parquet",
     }
-    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sink_kind_name_never_includes_credentials() {
+        let sink = DownstreamSinkKind::Webhook {
+            url: "https://hooks.example/x?token=s3cret".to_string(),
+            headers: Some(vec!["Authorization=Bearer s3cret".to_string()]),
+            mode: None,
+        };
+        assert_eq!(sink_kind_name(&sink), "webhook");
+    }
 }

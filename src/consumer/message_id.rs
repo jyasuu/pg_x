@@ -9,6 +9,7 @@ pub enum NativeId {
     KafkaPosition(i32, i64),
     /// No native identity available (e.g. an AMQP delivery without a
     /// `message_id` property).
+    #[cfg(any(feature = "rabbitmq", test))]
     None,
 }
 
@@ -24,6 +25,7 @@ pub fn derive_message_id(source: NativeId) -> Option<String> {
         NativeId::Provided(_) => None,
         #[cfg(feature = "kafka")]
         NativeId::KafkaPosition(partition, offset) => Some(format!("{partition}:{offset}")),
+        #[cfg(any(feature = "rabbitmq", test))]
         NativeId::None => None,
     }
 }

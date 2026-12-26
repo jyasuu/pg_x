@@ -9,7 +9,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::utils::{db::connect, format::RowSet};
+use crate::utils::{
+    db::connect,
+    format::{query_rowset_capped, RowSet},
+};
 
 #[derive(Args, Debug)]
 pub struct QueryArgs {
@@ -45,7 +48,11 @@ pub async fn run(url: String, args: QueryArgs, use_tls: bool) -> Result<()> {
 
     loop {
         let t0 = Instant::now();
-        let rows = match client.query(sql.as_str(), &[]).await {
+        // Stream with the display limit enforced while reading: collecting
+        // the full result first would make --limit useless as a memory
+        // bound on a huge result set.
+        let (rowset, truncated) = match query_rowset_capped(&client, sql.as_str(), args.limit).await
+        {
             Ok(r) => r,
             Err(e) => {
                 if args.watch == 0 {
@@ -59,23 +66,21 @@ pub async fn run(url: String, args: QueryArgs, use_tls: bool) -> Result<()> {
         let elapsed = t0.elapsed();
 
         if args.watch > 0 {
-            print!("\u{1b}[2J\u{1b}[H"); // clear screen
+            crate::print_or_exit!("\u{1b}[2J\u{1b}[H"); // clear screen
             std::io::stdout().flush()?;
-            println!(
+            crate::println_or_exit!(
                 "{} {}  (every {}s)  {}",
                 "⟳".cyan().bold(),
                 sql.dimmed(),
                 args.watch,
                 chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
             );
-            println!();
+            crate::println_or_exit!();
         }
 
-        if rows.is_empty() {
-            println!("{}", "(no rows)".dimmed());
+        if rowset.rows.is_empty() {
+            crate::println_or_exit!("{}", "(no rows)".dimmed());
         } else {
-            let rowset = RowSet::from_pg_rows(&rows, args.limit)?;
-
             if args.csv {
                 let mut wtr = csv::Writer::from_writer(std::io::stdout());
                 wtr.write_record(&rowset.columns)
@@ -86,23 +91,28 @@ pub async fn run(url: String, args: QueryArgs, use_tls: bool) -> Result<()> {
                 wtr.flush().context("Flush CSV")?;
             } else if args.json {
                 let out = serde_json::to_string_pretty(&rowset.to_json_value())?;
-                println!("{out}");
+                crate::println_or_exit!("{out}");
             } else {
                 print_table(&rowset);
             }
 
             if args.watch == 0 {
                 let summary = format!(
-                    "\n{} {} {} in {:.3}s",
+                    "\n{} {} {} in {:.3}s{}",
                     "✔".green().bold(),
-                    rows.len().to_string().yellow(),
+                    rowset.rows.len().to_string().yellow(),
                     "rows",
                     elapsed.as_secs_f64(),
+                    if truncated {
+                        format!(" (stopped at --limit {}; more rows exist)", args.limit)
+                    } else {
+                        String::new()
+                    },
                 );
                 if args.csv {
-                    eprintln!("{summary}");
+                    crate::eprintln_quiet!("{summary}");
                 } else {
-                    println!("{summary}");
+                    crate::println_or_exit!("{summary}");
                 }
             }
         }
@@ -120,7 +130,7 @@ fn resolve_sql(args: &QueryArgs) -> Result<String> {
         return Ok(q.clone());
     }
     if let Some(ref path) = args.file {
-        return std::fs::read_to_string(path)
+        return crate::utils::fs::read_text_capped(path, crate::utils::fs::OPERATOR_FILE_CAP)
             .with_context(|| format!("Cannot read SQL file: {}", path.display()));
     }
     anyhow::bail!("Provide --query or --file");
@@ -128,7 +138,7 @@ fn resolve_sql(args: &QueryArgs) -> Result<String> {
 
 #[cfg(not(feature = "pretty"))]
 fn print_table(rowset: &RowSet) {
-    println!(
+    crate::println_or_exit!(
         "{}",
         crate::utils::pretty::plain_table(&rowset.columns, &rowset.rows)
     );
@@ -165,5 +175,5 @@ fn print_table(rowset: &RowSet) {
         table.add_row(cells);
     }
 
-    println!("{table}");
+    crate::println_or_exit!("{table}");
 }

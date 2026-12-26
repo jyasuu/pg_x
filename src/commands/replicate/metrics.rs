@@ -31,6 +31,7 @@ use crate::dlq::{DlqDepth, DlqStore};
 use crate::utils::error_class::ErrorClass;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 /// Counters/gauges shared between the session, the slot monitor, and the
@@ -297,28 +298,77 @@ impl Metrics {
 /// Bind `addr` and serve metrics/health until the handle is aborted.
 /// Binding happens synchronously so a bad address fails startup loudly
 /// instead of silently running without an ops endpoint.
+/// Hard cap on simultaneous metrics/health connections. Each accepted
+/// connection costs a task and a socket for up to the 5s read timeout,
+/// so without a cap a peer that opens connections and never sends
+/// (slow-loris shape) could grow tasks/sockets without bound on an
+/// endpoint operators may bind beyond loopback. Scrapers and probes
+/// need a handful; excess connections get an immediate 503 instead of
+/// a task.
+const MAX_CONCURRENT_CONNS: usize = 32;
+
 pub(crate) async fn spawn_server(
     addr: SocketAddr,
     metrics: Arc<Metrics>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    spawn_server_with_limit(addr, metrics, MAX_CONCURRENT_CONNS).await
+}
+
+async fn spawn_server_with_limit(
+    addr: SocketAddr,
+    metrics: Arc<Metrics>,
+    max_conns: usize,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("Failed to bind metrics endpoint on {addr}"))?;
     let bound = listener.local_addr().unwrap_or(addr);
     info!(addr = %bound, "Metrics/health endpoint listening (/metrics, /healthz, /readyz)");
+    let permits = Arc::new(Semaphore::new(max_conns));
     Ok((
         bound,
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
-                    Ok((stream, _peer)) => {
-                        let metrics = metrics.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_conn(stream, &metrics).await {
-                                debug!(error = %e, "Metrics connection failed");
-                            }
-                        });
-                    }
+                    Ok((mut stream, _peer)) => match permits.clone().try_acquire_owned() {
+                        Ok(permit) => {
+                            let metrics = metrics.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                if let Err(e) = handle_conn(stream, &metrics).await {
+                                    debug!(error = %e, "Metrics connection failed");
+                                }
+                            });
+                        }
+                        Err(_) => {
+                            // At capacity: answer inline (the body is
+                            // tiny and fits the socket buffer) rather
+                            // than spawning the unbounded task this
+                            // cap exists to prevent.
+                            let body = "too many connections\n";
+                            let response = format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ =
+                                tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                                    stream.write_all(response.as_bytes()).await?;
+                                    stream.shutdown().await?;
+                                    // Drain the unread request before
+                                    // closing, or the close becomes a
+                                    // RST that can eat the 503.
+                                    let mut sink = [0u8; 1024];
+                                    loop {
+                                        match stream.read(&mut sink).await {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(_) => {}
+                                        }
+                                    }
+                                    std::io::Result::Ok(())
+                                })
+                                .await;
+                        }
+                    },
                     Err(e) => {
                         warn!(error = %e, "Metrics endpoint accept failed; retrying");
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -488,6 +538,25 @@ mod tests {
         let resp = get(addr, "/nope").await;
         assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
 
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn excess_connections_get_503_instead_of_a_task() {
+        let metrics = Arc::new(Metrics::new());
+        let (addr, handle) =
+            spawn_server_with_limit("127.0.0.1:0".parse().unwrap(), metrics.clone(), 2)
+                .await
+                .unwrap();
+        // Two idle connections hold both permits (handlers wait out
+        // the read timeout); the third must be refused, not queued
+        // as another task.
+        let _idle1 = TcpStream::connect(addr).await.unwrap();
+        let _idle2 = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let resp = get(addr, "/healthz").await;
+        assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
+        assert!(resp.contains("too many connections"), "{resp}");
         handle.abort();
     }
 }

@@ -133,7 +133,13 @@ pub fn redact_url(raw: &str) -> String {
         let pairs: Vec<(String, String)> = u
             .query_pairs()
             .map(|(k, v)| {
-                let v = if k.eq_ignore_ascii_case("password") {
+                let lk = k.to_ascii_lowercase();
+                let v = if lk.contains("password")
+                    || lk.contains("token")
+                    || lk.contains("secret")
+                    || lk.contains("api_key")
+                    || lk.contains("apikey")
+                {
                     "***".to_string()
                 } else {
                     v.into_owned()
@@ -181,6 +187,25 @@ mod redact_tests {
         let out = redact_url("host=db user=alice password=s3cret dbname=app");
         assert!(!out.contains("s3cret"), "{out}");
         assert!(out.contains("dbname=app"), "{out}");
+    }
+
+    #[test]
+    fn masks_password_containing_at_sign() {
+        // The old first-'@' masker leaked the fragment after the '@'
+        // inside the password ("p@ss" -> "****@ss@host").
+        let out = redact_url("postgres://alice:p@ss@db:5432/app");
+        assert!(!out.contains("ss@db"), "{out}");
+        assert!(!out.contains("p@ss"), "{out}");
+    }
+
+    #[test]
+    fn masks_sensitive_query_keys() {
+        let out = redact_url(
+            "https://hooks.example.com/x?api_key=s3cret&access_token=t0ken&sslmode=require",
+        );
+        assert!(!out.contains("s3cret"), "{out}");
+        assert!(!out.contains("t0ken"), "{out}");
+        assert!(out.contains("sslmode=require"), "{out}");
     }
 
     #[test]

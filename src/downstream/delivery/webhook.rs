@@ -97,7 +97,14 @@ impl Webhook {
                     let delay = std::time::Duration::from_millis(100 * 2u64.pow(attempt));
                     tokio::time::sleep(delay).await;
                 }
-                Err(e) => return Err(e).with_context(|| format!("Webhook POST failed to {url}")),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "Webhook POST failed to {}",
+                            crate::utils::db::redact_url(url)
+                        )
+                    })
+                }
             }
         }
     }

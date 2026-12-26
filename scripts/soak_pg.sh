@@ -14,6 +14,13 @@
 #                      Only asserted when the run is >= 300s; shorter
 #                      runs report the numbers without asserting,
 #                      because allocator warm-up dominates them.
+#   PGX_SOAK_SAMPLES_FILE
+#                      keep samples CSV at this path (default: temp
+#                      file, deleted on exit). Samples are also echoed
+#                      to stdout as they are taken, so a run killed
+#                      mid-way (host restart, OOM) still leaves its
+#                      partial drift evidence in the captured log
+#                      instead of only a header line.
 #
 # Assertions (every run): every inserted seq delivered exactly once,
 # event_ids unique, delivery failures == 0, exactly one session, final
@@ -42,7 +49,8 @@ PUB="pgx_soak_pub_${SUFFIX}"
 SLOT="pgx_soak_slot_${SUFFIX}"
 PORT=$((19464 + $$ % 500))
 LOG="$(mktemp)"
-SAMPLES="$(mktemp)"
+SAMPLES="${PGX_SOAK_SAMPLES_FILE:-$(mktemp)}"
+: >"$SAMPLES"
 REPL_PID=""
 export TABLE LOG SAMPLES SECONDS_TOTAL MAX_GROWTH_KB
 
@@ -60,7 +68,8 @@ cleanup() {
     -c "SELECT pg_drop_replication_slot('$SLOT') WHERE EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '$SLOT' AND NOT active);" \
     -c "DROP PUBLICATION IF EXISTS $PUB;" \
     -c "DROP TABLE IF EXISTS $TABLE;" >/dev/null 2>&1 || true
-  rm -f "$LOG" "$SAMPLES"
+  rm -f "$LOG"
+  [ -n "${PGX_SOAK_SAMPLES_FILE:-}" ] || rm -f "$SAMPLES"
 }
 trap cleanup EXIT
 
@@ -120,7 +129,9 @@ while [ "$elapsed" -lt "$SECONDS_TOTAL" ]; do
   elapsed=$((elapsed + 1))
   kill -0 "$REPL_PID" 2>/dev/null || fail "pgx died at t=${elapsed}s"
   if [ $((elapsed % SAMPLE)) -eq 0 ] || [ "$elapsed" -eq "$SECONDS_TOTAL" ]; then
-    echo "$elapsed,$(rss_kb),$(metric pgx_events_delivered_total),$(metric pgx_slot_lag_bytes)" >>"$SAMPLES"
+    sample_line="$elapsed,$(rss_kb),$(metric pgx_events_delivered_total),$(metric pgx_slot_lag_bytes)"
+    echo "$sample_line" >>"$SAMPLES"
+    echo "sample $sample_line"
   fi
   [ "$elapsed" -lt "$SECONDS_TOTAL" ] && sleep 1
 done

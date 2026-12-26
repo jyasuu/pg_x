@@ -546,7 +546,7 @@ impl Config {
             tracing::debug!(path = %path.display(), "No config file found, using defaults");
             return Ok(Config::default());
         }
-        let raw = std::fs::read_to_string(&path)
+        let raw = crate::utils::fs::read_text_capped(&path, crate::utils::fs::OPERATOR_FILE_CAP)
             .with_context(|| format!("Cannot read config: {}", path.display()))?;
         toml::from_str(&raw).context("Invalid config TOML")
     }
@@ -560,14 +560,74 @@ impl Config {
     /// Creates the parent directory if it doesn't exist.
     pub fn save(&self) -> Result<()> {
         let path = Self::path()?;
+        self.save_to(&path)?;
+        tracing::debug!(path = %path.display(), "Config saved");
+        Ok(())
+    }
+
+    /// Write the config atomically with owner-only permissions.
+    ///
+    /// Profiles store connection URLs (with passwords) and sink
+    /// credentials, so the file must not land world-readable under a
+    /// permissive umask, and a crash mid-write must not truncate the
+    /// only copy: write a sibling temp file at mode 0600, fsync, then
+    /// rename over the target (same discipline as the DLQ rewrite).
+    pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Cannot create config directory: {}", parent.display()))?;
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Cannot create config directory: {}", parent.display())
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
         }
         let raw = toml::to_string_pretty(self).context("Cannot serialize config")?;
-        std::fs::write(&path, raw)
-            .with_context(|| format!("Cannot write config: {}", path.display()))?;
-        tracing::debug!(path = %path.display(), "Config saved");
+        let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        let write_tmp = || -> Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp)
+                .with_context(|| format!("Cannot create config temp file: {}", tmp.display()))?;
+            // A leftover temp file from an earlier crash may carry a
+            // wider mode; mode() only applies at creation.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| {
+                        format!("Cannot restrict config temp file: {}", tmp.display())
+                    })?;
+            }
+            file.write_all(raw.as_bytes())
+                .with_context(|| format!("Cannot write config: {}", tmp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("Cannot fsync config: {}", tmp.display()))?;
+            Ok(())
+        };
+        if let Err(e) = write_tmp() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("Cannot replace config: {}", path.display()))?;
+        // Fsyncing the temp file makes its contents durable, not the
+        // rename: without a directory fsync, power loss can resurrect
+        // the previous config (or lose the file) after save reported
+        // success.
+        crate::utils::fs::sync_parent_dir(path)
+            .with_context(|| format!("Cannot fsync config directory: {}", path.display()))?;
         Ok(())
     }
 
@@ -849,5 +909,38 @@ mod tests {
             config.channel_full_behavior,
             Some(ChannelFullBehavior::Block)
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn save_to_is_atomic_and_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pgx-config-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let mut cfg = Config::default();
+        cfg.connections.insert(
+            "prod".to_string(),
+            Connection {
+                url: "postgres://alice:s3cret@db/app".to_string(),
+                description: None,
+                listen: None,
+                replicate: None,
+                consume: None,
+            },
+        );
+        cfg.save_to(&path).expect("save");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config holds passwords, must be owner-only");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("s3cret"));
+        // No temp file left behind, and a re-save replaces cleanly.
+        cfg.save_to(&path).expect("re-save");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

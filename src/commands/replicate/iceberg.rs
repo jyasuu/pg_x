@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tracing::{debug, error};
 
-use super::sinks::WalSink;
+use super::sinks::{WalSink, MAX_BUFFERED_BYTES};
 use super::PGX_LSN;
 use crate::replication::event::{qualified_name, ColVal, WalEvent};
 use crate::replication::lsn::Lsn;
@@ -27,19 +27,25 @@ pub(crate) struct IcebergArgs {
 struct AccumulatedEvent {
     lsn: String,
     event: WalEvent,
+    /// Source JSON length, counted against the byte budget.
+    bytes: usize,
 }
 
 pub(crate) struct IcebergSink {
     pub(crate) catalog: iceberg::memory::MemoryCatalog,
     inner: Mutex<IcebergSinkInner>,
     max_rows: usize,
+    max_buffer_bytes: usize,
     flush_interval: Duration,
     compression: String,
     namespace: String,
+    warehouse_path: String,
 }
 
 struct IcebergSinkInner {
     buffers: HashMap<(String, String), Vec<AccumulatedEvent>>,
+    /// Sum of `bytes` over every buffered event, all tables.
+    buffered_bytes: usize,
     last_flush: Instant,
     /// Highest WAL position ever buffered; a flush that empties the
     /// buffers makes everything up to here durable.
@@ -59,18 +65,29 @@ impl IcebergSink {
             catalog,
             inner: Mutex::new(IcebergSinkInner {
                 buffers: HashMap::new(),
+                buffered_bytes: 0,
                 last_flush: Instant::now(),
                 max_buffered_lsn: Lsn::ZERO,
                 durable_lsn: Lsn::ZERO,
             }),
             max_rows: args.max_rows,
+            max_buffer_bytes: MAX_BUFFERED_BYTES,
             flush_interval: Duration::from_secs(args.flush_interval),
             compression: args.compression.clone(),
             namespace: args.namespace.clone(),
+            warehouse_path: args.warehouse_path.clone(),
         })
     }
 
-    fn accumulate(&self, event: WalEvent, lsn: String) {
+    /// Override the byte budget. DLQ batch replay sets it unbounded and
+    /// bounds each flush itself by chunking the selection; streaming
+    /// keeps the default bound.
+    pub(crate) fn with_max_buffer_bytes(mut self, max_buffer_bytes: usize) -> Self {
+        self.max_buffer_bytes = max_buffer_bytes;
+        self
+    }
+
+    fn accumulate(&self, event: WalEvent, lsn: String, bytes: usize) {
         let mut inner = self.inner.lock().unwrap();
         let key = match &event {
             WalEvent::Insert { schema, table, .. }
@@ -81,20 +98,25 @@ impl IcebergSink {
         if let Ok(parsed) = Lsn::parse(&lsn) {
             inner.max_buffered_lsn = inner.max_buffered_lsn.max(parsed);
         }
+        inner.buffered_bytes = inner.buffered_bytes.saturating_add(bytes);
         inner
             .buffers
             .entry(key)
             .or_default()
-            .push(AccumulatedEvent { lsn, event });
+            .push(AccumulatedEvent { lsn, event, bytes });
     }
 
     fn should_flush(&self, inner: &IcebergSinkInner) -> bool {
         if inner.buffers.is_empty() {
             return false;
         }
-        let any_full = inner.buffers.values().any(|v| v.len() >= self.max_rows);
+        // Total rows across tables, not per table: many tables each
+        // just under max_rows must not multiply the buffer. The byte
+        // budget bounds what row count cannot (large rows).
+        let total_rows: usize = inner.buffers.values().map(|v| v.len()).sum();
+        let full = total_rows >= self.max_rows || inner.buffered_bytes >= self.max_buffer_bytes;
         let elapsed = inner.last_flush.elapsed() >= self.flush_interval;
-        any_full || elapsed
+        full || elapsed
     }
 
     async fn do_flush(&self) -> Result<()> {
@@ -103,6 +125,7 @@ impl IcebergSink {
             if !self.should_flush(&inner) {
                 return Ok(());
             }
+            inner.buffered_bytes = 0;
             std::mem::take(&mut inner.buffers)
         };
         self.flush_buffers(buffers).await
@@ -111,6 +134,7 @@ impl IcebergSink {
     async fn flush_all(&self) -> Result<()> {
         let buffers = {
             let mut inner = self.inner.lock().unwrap();
+            inner.buffered_bytes = 0;
             std::mem::take(&mut inner.buffers)
         };
         self.flush_buffers(buffers).await
@@ -135,6 +159,7 @@ impl IcebergSink {
                 &events,
                 &self.namespace,
                 &self.compression,
+                &self.warehouse_path,
             )
             .await
             {
@@ -159,6 +184,13 @@ impl IcebergSink {
 
     fn rebuffer(&self, pending: Vec<((String, String), Vec<AccumulatedEvent>)>) {
         let mut inner = self.inner.lock().unwrap();
+        inner.buffered_bytes = inner.buffered_bytes.saturating_add(
+            pending
+                .iter()
+                .flat_map(|(_, events)| events)
+                .map(|e| e.bytes)
+                .sum(),
+        );
         for (key, mut events) in pending {
             events.extend(inner.buffers.remove(&key).unwrap_or_default());
             inner.buffers.insert(key, events);
@@ -176,7 +208,7 @@ impl WalSink for IcebergSink {
         let event: WalEvent = serde_json::from_str(event_json)
             .with_context(|| "Failed to parse WAL event JSON in iceberg sink")?;
         let lsn = _env.get(PGX_LSN).cloned().unwrap_or_default();
-        self.accumulate(event, lsn);
+        self.accumulate(event, lsn, event_json.len());
         self.do_flush().await
     }
 
@@ -222,6 +254,7 @@ async fn flush_table_to_iceberg(
     events: &[AccumulatedEvent],
     namespace: &str,
     compression: &str,
+    warehouse_path: &str,
 ) -> Result<()> {
     use std::sync::Arc;
 
@@ -341,8 +374,12 @@ async fn flush_table_to_iceberg(
     let batch = RecordBatch::try_new(Arc::clone(&arrow_schema), arrays)
         .context("Failed to create RecordBatch")?;
 
-    // Load or create the Iceberg table.
+    // Load or create the Iceberg table. Hold the table lock across
+    // register/load/commit: another writer over this warehouse must
+    // not commit between our metadata refresh and our commit.
     let table_ident = TableIdent::from_strs([namespace, table])?;
+    let _table_lock =
+        crate::utils::iceberg_catalog::lock_table(warehouse_path, &table_ident).await?;
     let ns_ident = table_ident.namespace().clone();
 
     if !catalog.namespace_exists(&ns_ident).await? {
@@ -352,6 +389,10 @@ async fn flush_table_to_iceberg(
             .context("Failed to create namespace")?;
     }
 
+    // A fresh process has an empty catalog over a warehouse that may
+    // already hold this table; re-register it or create_table below
+    // orphans every previously flushed row.
+    crate::utils::iceberg_catalog::register_existing(catalog, warehouse_path, &table_ident).await?;
     let iceberg_table = if catalog.table_exists(&table_ident).await? {
         catalog.load_table(&table_ident).await?
     } else {
@@ -373,8 +414,14 @@ async fn flush_table_to_iceberg(
     // Build writer pipeline.
     let location_generator = DefaultLocationGenerator::new(iceberg_table.metadata().clone())
         .context("Failed to create location generator")?;
-    let file_name_generator =
-        DefaultFileNameGenerator::new(qualified_name(schema, table), None, DataFileFormat::Parquet);
+    // Unique suffix per flush: the generator's sequence restarts at
+    // 00000 every flush, so a deterministic name collides with the
+    // file a previous flush (or previous process) already committed.
+    let file_name_generator = DefaultFileNameGenerator::new(
+        qualified_name(schema, table),
+        Some(uuid::Uuid::new_v4().to_string()),
+        DataFileFormat::Parquet,
+    );
 
     let writer_props = if compression == "zstd" {
         WriterProperties::builder()
@@ -415,6 +462,10 @@ async fn flush_table_to_iceberg(
     let action = tx.fast_append().add_data_files(data_files);
     let tx = action.apply(tx)?;
     let _ = tx.commit(catalog).await?;
+    // The crate does not fsync the metadata JSON or any directory;
+    // sync before returning so the slot ack this flush enables is
+    // backed by durable files, not page cache.
+    crate::utils::iceberg_catalog::sync_table(warehouse_path, &table_ident)?;
 
     debug!(
         schema = %schema,
@@ -434,6 +485,7 @@ async fn flush_table_to_iceberg(
     _events: &[AccumulatedEvent],
     _namespace: &str,
     _compression: &str,
+    _warehouse_path: &str,
 ) -> Result<()> {
     anyhow::bail!("Iceberg sink requires 'iceberg' feature");
 }
@@ -644,6 +696,124 @@ mod tests {
         let products_rows: usize = products_batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(products_rows, 1);
 
+        Ok(())
+    }
+
+    /// Row count and flush interval alone do not bound memory (large
+    /// rows, many tables): reaching the byte budget flushes even when
+    /// neither trigger is near.
+    #[tokio::test]
+    async fn byte_budget_flushes_before_row_or_time_trigger() -> Result<()> {
+        let dir = tempfile::tempdir().context("Failed to create temp dir")?;
+        let json = make_insert("users", &[("name", "Alice")]);
+        let args = IcebergArgs {
+            warehouse_path: dir.path().to_str().unwrap().to_string(),
+            namespace: "test".to_string(),
+            max_rows: 100_000,
+            flush_interval: 3600,
+            compression: "none".to_string(),
+        };
+        let sink = IcebergSink::new(&args)
+            .await?
+            .with_max_buffer_bytes(json.len());
+        let env = HashMap::from([(PGX_LSN.to_string(), "0/2A".to_string())]);
+        sink.send_wal(&json, &env).await?;
+        assert_eq!(
+            sink.durable_lsn(),
+            None,
+            "byte budget reached: flushed without waiting for rows/time"
+        );
+        Ok(())
+    }
+
+    /// A restart builds a fresh in-memory catalog over the same
+    /// warehouse: previously flushed (and slot-acked) rows must still
+    /// be part of the table after the next flush, not orphaned by a
+    /// fresh create_table over the same location.
+    #[tokio::test]
+    async fn restart_preserves_previously_flushed_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let args = IcebergArgs {
+            warehouse_path: dir.path().to_str().unwrap().to_string(),
+            namespace: "test".to_string(),
+            max_rows: 100,
+            flush_interval: 3600,
+            compression: "none".to_string(),
+        };
+        let env = HashMap::from([(PGX_LSN.to_string(), "0/2A".to_string())]);
+        {
+            let sink = IcebergSink::new(&args).await?;
+            sink.send_wal(&make_insert("users", &[("name", "Alice")]), &env)
+                .await?;
+            sink.flush().await?;
+        }
+        let sink = IcebergSink::new(&args).await?;
+        sink.send_wal(&make_insert("users", &[("name", "Bob")]), &env)
+            .await?;
+        sink.flush().await?;
+        let ident = iceberg::TableIdent::from_strs(["test", "public.users"])?;
+        let table = sink.catalog.load_table(&ident).await?;
+        let batches: Vec<_> = table
+            .scan()
+            .select_all()
+            .build()?
+            .to_arrow()
+            .await?
+            .try_collect()
+            .await?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 2, "pre-restart flushed row must not be orphaned");
+        Ok(())
+    }
+
+    /// Two live sinks over one warehouse (two processes): each holds
+    /// its own in-memory catalog, so a flush must re-read the latest
+    /// on-disk metadata or the second writer's commit is based on a
+    /// stale snapshot and silently drops the first writer's rows.
+    #[tokio::test]
+    async fn concurrent_writers_do_not_drop_each_others_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let args = IcebergArgs {
+            warehouse_path: dir.path().to_str().unwrap().to_string(),
+            namespace: "test".to_string(),
+            max_rows: 100,
+            flush_interval: 3600,
+            compression: "none".to_string(),
+        };
+        let env = HashMap::from([(PGX_LSN.to_string(), "0/2A".to_string())]);
+        let sink_a = IcebergSink::new(&args).await?;
+        let sink_b = IcebergSink::new(&args).await?;
+        sink_a
+            .send_wal(&make_insert("users", &[("name", "Alice")]), &env)
+            .await?;
+        sink_a.flush().await?;
+        sink_b
+            .send_wal(&make_insert("users", &[("name", "Bob")]), &env)
+            .await?;
+        sink_b.flush().await?;
+        sink_a
+            .send_wal(&make_insert("users", &[("name", "Carol")]), &env)
+            .await?;
+        sink_a.flush().await?;
+        // Fresh catalog over the warehouse sees the on-disk truth.
+        let catalog = crate::utils::iceberg_catalog::local_catalog(&args.warehouse_path).await?;
+        let ident = iceberg::TableIdent::from_strs(["test", "public.users"])?;
+        catalog
+            .create_namespace(ident.namespace(), HashMap::new())
+            .await?;
+        crate::utils::iceberg_catalog::register_existing(&catalog, &args.warehouse_path, &ident)
+            .await?;
+        let table = catalog.load_table(&ident).await?;
+        let batches: Vec<_> = table
+            .scan()
+            .select_all()
+            .build()?
+            .to_arrow()
+            .await?
+            .try_collect()
+            .await?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 3, "no writer's flushed row may be dropped");
         Ok(())
     }
 }

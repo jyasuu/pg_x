@@ -46,6 +46,17 @@ const DEFAULT_CACHE_TTL_SECS: u64 = 60;
 /// graphql-mutate sink (30 s server-side budget + grace). Only a
 /// blackholed peer or a lock wait longer than this should hit it.
 const QUERY_DEADLINE: Duration = Duration::from_secs(40);
+/// Hard caps on one resolver query's result. Resolver SQL is operator
+/// config, but its *result* is data-sized: a root resolver without
+/// LIMIT, or a batched child resolver where one parent has a million
+/// children, previously collected every row (then a JSON tree per row,
+/// then clones into the global cache) with no ceiling. Past either
+/// cap the query fails loud — truncating would silently corrupt the
+/// assembled document — and the operator narrows the resolver
+/// (LIMIT / tighter WHERE). 64 MiB matches the other fixed budgets
+/// (WAL queue, batch buffers, broker messages).
+const MAX_RESULT_ROWS: usize = 100_000;
+const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 struct QueryDeadlineExceeded {
@@ -64,6 +75,24 @@ impl std::fmt::Display for QueryDeadlineExceeded {
 }
 
 impl std::error::Error for QueryDeadlineExceeded {}
+
+#[derive(Debug)]
+struct ResultTooLarge {
+    rows: usize,
+    bytes: usize,
+}
+
+impl std::fmt::Display for ResultTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "resolver query result exceeded the in-memory cap ({} rows / {} raw bytes seen; caps {} rows / {} bytes) — add LIMIT or narrow the resolver SQL instead of collecting the whole result",
+            self.rows, self.bytes, MAX_RESULT_ROWS, MAX_RESULT_BYTES
+        )
+    }
+}
+
+impl std::error::Error for ResultTooLarge {}
 
 async fn bounded<T>(
     deadline: Duration,
@@ -181,10 +210,31 @@ impl QueryConn {
             let result = async {
                 let stmt = self.prepare(idx, &client, sql).await?;
                 bounded(self.deadline, "a query", async {
-                    client
-                        .query(&stmt, params)
+                    // Stream and count as rows arrive so an oversize
+                    // result is refused at the cap, not after the
+                    // whole result (and its JSON tree) is in memory.
+                    // Dropping the stream stops the server sending;
+                    // the connection stays usable (env-gated test).
+                    use futures::TryStreamExt;
+                    let stream = client
+                        .query_raw(&stmt, params.iter().copied())
                         .await
-                        .map_err(anyhow::Error::from)
+                        .map_err(anyhow::Error::from)?;
+                    futures::pin_mut!(stream);
+                    let mut rows = Vec::new();
+                    let mut bytes = 0usize;
+                    while let Some(row) = stream.try_next().await.map_err(anyhow::Error::from)? {
+                        bytes = bytes.saturating_add(row.raw_size_bytes());
+                        if rows.len() >= MAX_RESULT_ROWS || bytes > MAX_RESULT_BYTES {
+                            return Err(ResultTooLarge {
+                                rows: rows.len() + 1,
+                                bytes,
+                            }
+                            .into());
+                        }
+                        rows.push(row);
+                    }
+                    Ok(rows)
                 })
                 .await
             }
@@ -259,6 +309,18 @@ struct CacheEntry {
 /// A TTL-based cache for DataLoader results that persists across messages.
 /// When the same resolver SQL + batch_by pair is seen with the same keys,
 /// cached results are returned instead of executing a new query.
+/// Entry-count cap for the cross-message cache. Keys are
+/// (resolver SQL, batch_by), so distinct entries are bounded by the
+/// resolver config in practice; the cap keeps a config with very many
+/// resolvers (or future dynamic SQL) from retaining entries forever —
+/// expired entries were previously only removed by an `evict_expired`
+/// nobody called.
+const MAX_CACHE_ENTRIES: usize = 256;
+/// Per-entry child-row cap: an entry larger than this is not cached
+/// (the caller still gets its rows from the DataLoader). Matches
+/// MAX_RESULT_ROWS, the most one query can return anyway.
+const MAX_CACHED_CHILDREN: usize = MAX_RESULT_ROWS;
+
 pub struct GlobalDataCache {
     inner: Mutex<HashMap<CacheKey, CacheEntry>>,
     ttl: Duration,
@@ -298,9 +360,28 @@ impl GlobalDataCache {
 
     /// Insert children for the given (sql, batch_by) into the cache.
     pub fn insert(&self, sql: &str, batch_by: &str, children: HashMap<String, Vec<Value>>) {
+        if children.values().map(Vec::len).sum::<usize>() > MAX_CACHED_CHILDREN {
+            return;
+        }
         let mut cache = self.inner.lock().unwrap();
+        let key = (sql.to_string(), batch_by.to_string());
+        if !cache.contains_key(&key) && cache.len() >= MAX_CACHE_ENTRIES {
+            cache.retain(|_, entry| entry.inserted_at.elapsed() < self.ttl);
+            while cache.len() >= MAX_CACHE_ENTRIES {
+                let oldest = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.inserted_at)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        cache.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
         cache.insert(
-            (sql.to_string(), batch_by.to_string()),
+            key,
             CacheEntry {
                 children,
                 inserted_at: Instant::now(),
@@ -426,5 +507,71 @@ mod tests {
             .unwrap();
         let new_pid: i32 = rows[0].get(0);
         assert_ne!(new_pid, pid);
+    }
+
+    #[test]
+    fn global_cache_refuses_oversize_entry() {
+        let cache = GlobalDataCache::new(Duration::from_secs(60));
+        let mut children = HashMap::new();
+        children.insert("k".to_string(), vec![Value::Null; MAX_CACHED_CHILDREN + 1]);
+        cache.insert("SELECT big", "id", children);
+        assert!(cache.get("SELECT big", "id", &["k".to_string()]).is_none());
+        // At the cap it caches.
+        let mut children = HashMap::new();
+        children.insert("k".to_string(), vec![Value::Null; MAX_CACHED_CHILDREN]);
+        cache.insert("SELECT big", "id", children);
+        assert!(cache.get("SELECT big", "id", &["k".to_string()]).is_some());
+    }
+
+    #[test]
+    fn global_cache_evicts_oldest_past_entry_cap() {
+        let cache = GlobalDataCache::new(Duration::from_secs(60));
+        for i in 0..=MAX_CACHE_ENTRIES {
+            let mut children = HashMap::new();
+            children.insert("k".to_string(), vec![Value::from(i)]);
+            cache.insert(&format!("SELECT {i}"), "id", children);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(cache.get("SELECT 0", "id", &["k".to_string()]).is_none());
+        assert!(cache
+            .get(
+                &format!("SELECT {MAX_CACHE_ENTRIES}"),
+                "id",
+                &["k".to_string()]
+            )
+            .is_some());
+    }
+
+    /// A resolver result past the row/byte cap must fail loud at the
+    /// cap (not collect whole, not truncate silently), must not be
+    /// retried as a connection error, and the pooled connection must
+    /// stay usable afterwards. Run when PGX_TEST_TARGET_URL is set.
+    #[tokio::test]
+    async fn pool_result_cap_env_gated() {
+        let Ok(url) = std::env::var("PGX_TEST_TARGET_URL") else {
+            return;
+        };
+        let pool = QueryConn::connect_with_size(&url, false, 1).await.unwrap();
+        let err = pool
+            .query_cached(
+                &format!("SELECT generate_series(1, {})", MAX_RESULT_ROWS + 1),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("in-memory cap"), "{err:#}");
+        assert!(!is_connection_error(&err));
+        // Byte cap: few rows, each ~100 KiB raw.
+        let err = pool
+            .query_cached(
+                "SELECT repeat('x', 102400) FROM generate_series(1, 1000)",
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("in-memory cap"), "{err:#}");
+        // Same single-slot pool still answers after both refusals.
+        let rows = pool.query_cached("SELECT 1", &[]).await.unwrap();
+        assert_eq!(rows.len(), 1);
     }
 }

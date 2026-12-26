@@ -54,11 +54,11 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
     if args.version {
         let row = client.query_one("SELECT version()", &[]).await?;
         let v: String = row.get(0);
-        println!("{} {}", "PostgreSQL:".cyan().bold(), v);
+        crate::println_or_exit!("{} {}", "PostgreSQL:".cyan().bold(), v);
     }
 
     if args.databases {
-        println!("\n{}", "── Databases ──".cyan().bold());
+        crate::println_or_exit!("\n{}", "── Databases ──".cyan().bold());
         let rows = client
             .query(
                 "SELECT datname, pg_size_pretty(pg_database_size(datname)) AS size \
@@ -69,12 +69,12 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
         for r in &rows {
             let name: String = r.get(0);
             let size: String = r.get(1);
-            println!("  {:<30} {}", name.yellow(), size.dimmed());
+            crate::println_or_exit!("  {:<30} {}", name.yellow(), size.dimmed());
         }
     }
 
     if args.tables {
-        println!("\n{}", "── Tables ──".cyan().bold());
+        crate::println_or_exit!("\n{}", "── Tables ──".cyan().bold());
         let rows = client
             .query(
                 "SELECT schemaname, tablename, pg_size_pretty(pg_total_relation_size(schemaname||'.'||tablename)) \
@@ -87,7 +87,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
             let schema: String = r.get(0);
             let table: String = r.get(1);
             let size: String = r.get(2);
-            println!(
+            crate::println_or_exit!(
                 "  {}.{:<40} {}",
                 schema.dimmed(),
                 table.yellow(),
@@ -97,7 +97,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
     }
 
     if args.connections {
-        println!("\n{}", "── Active Connections ──".cyan().bold());
+        crate::println_or_exit!("\n{}", "── Active Connections ──".cyan().bold());
         let rows = client
             .query(
                 "SELECT pid, usename, application_name, client_addr, state, query_start \
@@ -110,7 +110,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
             let user: Option<String> = r.get(1);
             let app: Option<String> = r.get(2);
             let state: Option<String> = r.get(4);
-            println!(
+            crate::println_or_exit!(
                 "  pid={} user={} app={} state={}",
                 pid.to_string().yellow(),
                 user.unwrap_or_default().cyan(),
@@ -121,10 +121,10 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
     }
 
     if args.slots {
-        println!("\n{}", "── Replication Slots ──".cyan().bold());
+        crate::println_or_exit!("\n{}", "── Replication Slots ──".cyan().bold());
         let slots = list_slots(&client).await?;
         if slots.is_empty() {
-            println!("  {}", "(no logical replication slots)".dimmed());
+            crate::println_or_exit!("  {}", "(no logical replication slots)".dimmed());
         } else {
             for s in &slots {
                 let status = if s.active {
@@ -132,7 +132,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
                 } else {
                     "inactive".dimmed()
                 };
-                println!(
+                crate::println_or_exit!(
                     "  {:<30}  plugin={:<12}  db={:<12}  {}  flush={}  restart={}",
                     s.name.yellow(),
                     s.plugin,
@@ -146,7 +146,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
     }
 
     if args.publications {
-        println!("\n{}", "── Publications ──".cyan().bold());
+        crate::println_or_exit!("\n{}", "── Publications ──".cyan().bold());
         let rows = client
             .query(
                 "SELECT p.pubname, COALESCE(puballtables, false), \
@@ -160,7 +160,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
             )
             .await?;
         if rows.is_empty() {
-            println!("  {}", "(no publications)".dimmed());
+            crate::println_or_exit!("  {}", "(no publications)".dimmed());
         } else {
             for r in &rows {
                 let name: String = r.get(0);
@@ -173,13 +173,13 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
                 } else {
                     "(no tables)".dimmed().to_string()
                 };
-                println!("  {:<30}  {}", name.yellow(), info);
+                crate::println_or_exit!("  {:<30}  {}", name.yellow(), info);
             }
         }
     }
 
     if args.extensions {
-        println!("\n{}", "── Extensions ──".cyan().bold());
+        crate::println_or_exit!("\n{}", "── Extensions ──".cyan().bold());
         let rows = client
             .query(
                 "SELECT extname, extversion, n.nspname \
@@ -189,13 +189,13 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
             )
             .await?;
         if rows.is_empty() {
-            println!("  {}", "(no extensions)".dimmed());
+            crate::println_or_exit!("  {}", "(no extensions)".dimmed());
         } else {
             for r in &rows {
                 let name: String = r.get(0);
                 let version: String = r.get(1);
                 let schema: String = r.get(2);
-                println!(
+                crate::println_or_exit!(
                     "  {:<30}  v{:<12}  schema: {}",
                     name.yellow(),
                     version,
@@ -206,7 +206,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
     }
 
     if args.settings {
-        println!("\n{}", "── Settings ──".cyan().bold());
+        crate::println_or_exit!("\n{}", "── Settings ──".cyan().bold());
         let rows = client
             .query(
                 "SELECT name, setting, unit, context \
@@ -223,7 +223,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
                 Some(u) => format!("{} {}", setting, u),
                 None => setting,
             };
-            println!(
+            crate::println_or_exit!(
                 "  {:<40} {}  [{}]",
                 name.yellow(),
                 val.cyan(),
@@ -233,7 +233,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
     }
 
     if args.indexes {
-        println!("\n{}", "── Indexes ──".cyan().bold());
+        crate::println_or_exit!("\n{}", "── Indexes ──".cyan().bold());
         let rows = client
             .query(
                 "SELECT schemaname, tablename, indexname, pg_size_pretty(pg_relation_size(indexrelid)) \
@@ -244,14 +244,14 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
             )
             .await?;
         if rows.is_empty() {
-            println!("  {}", "(no indexes)".dimmed());
+            crate::println_or_exit!("  {}", "(no indexes)".dimmed());
         } else {
             for r in &rows {
                 let schema: String = r.get(0);
                 let table: String = r.get(1);
                 let index: String = r.get(2);
                 let size: String = r.get(3);
-                println!(
+                crate::println_or_exit!(
                     "  {}.{}  →  {}  [{}]",
                     schema.dimmed(),
                     table,
@@ -263,7 +263,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
     }
 
     if args.functions {
-        println!("\n{}", "── Functions ──".cyan().bold());
+        crate::println_or_exit!("\n{}", "── Functions ──".cyan().bold());
         let rows = client
             .query(
                 "SELECT n.nspname, p.proname, pg_get_function_arguments(p.oid), \
@@ -278,14 +278,14 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
             )
             .await?;
         if rows.is_empty() {
-            println!("  {}", "(no user functions)".dimmed());
+            crate::println_or_exit!("  {}", "(no user functions)".dimmed());
         } else {
             for r in &rows {
                 let schema: String = r.get(0);
                 let name: String = r.get(1);
                 let args: String = r.get(2);
                 let ret: String = r.get(3);
-                println!(
+                crate::println_or_exit!(
                     "  {}.{}({})  → {}",
                     schema.dimmed(),
                     name.yellow(),

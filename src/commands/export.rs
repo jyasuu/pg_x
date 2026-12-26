@@ -11,7 +11,14 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 #[cfg(feature = "excel")]
 use crate::utils::excel::write_excel;
-use crate::utils::{csv::write_csv, db::connect, format::RowSet, json::write_json};
+#[cfg(feature = "iceberg")]
+use crate::utils::format::query_rows_capped;
+use crate::utils::{
+    csv::write_csv,
+    db::connect,
+    format::{query_rowset_capped, RowSet},
+    json::write_json,
+};
 #[cfg(feature = "iceberg")]
 use arrow::array::{
     ArrayBuilder, ArrayRef, BinaryBuilder, BooleanBuilder, Date32Builder, Float32Builder,
@@ -152,9 +159,9 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
 
     for (i, block) in blocks.iter().enumerate() {
         if multi {
-            println!("{} {} «{}»", "▶ Query".cyan().bold(), i + 1, block.sheet);
+            crate::println_or_exit!("{} {} «{}»", "▶ Query".cyan().bold(), i + 1, block.sheet);
         }
-        println!("{} {}", "▶ SQL:".cyan().bold(), block.sql.trim().dimmed());
+        crate::println_or_exit!("{} {}", "▶ SQL:".cyan().bold(), block.sql.trim().dimmed());
     }
 
     // ── 2. Connect ───────────────────────────────────────────────────────────
@@ -171,14 +178,22 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
             .as_deref()
             .context("--iceberg-table is required for iceberg format")?;
         let block = &blocks[0];
-        let rows = client
-            .query(block.sql.as_str(), &[])
+        // --limit used to be silently ignored on this path (and the ES /
+        // RabbitMQ paths below); the capped stream stops reading at it.
+        let (rows, truncated) = query_rows_capped(&client, block.sql.as_str(), args.limit)
             .await
             .with_context(|| format!("Query «{}» failed", block.sheet))?;
+        if truncated {
+            crate::println_or_exit!(
+                "  {} stopped at --limit {}; more rows exist",
+                "⚠".yellow(),
+                args.limit
+            );
+        }
         if rows.is_empty() {
             match args.iceberg_mode {
                 IcebergMode::Append => {
-                    println!(
+                    crate::println_or_exit!(
                         "  {} Query returned no rows — nothing to append",
                         "ℹ".yellow()
                     );
@@ -189,7 +204,7 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
         }
         let row_count = rows.len();
         let col_count = rows[0].columns().len();
-        println!(
+        crate::println_or_exit!(
             "  {} {} rows, {} columns",
             "✔ Fetched".green().bold(),
             row_count,
@@ -204,7 +219,7 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
             &args.compression,
         )
         .await?;
-        println!(
+        crate::println_or_exit!(
             "  {} Written to Iceberg table «{}»",
             "✔".green().bold(),
             table_name
@@ -254,12 +269,13 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
         };
         #[cfg(not(feature = "pretty"))]
         if args.progress {
-            eprintln!("Executing «{}»…", block.sheet);
+            crate::eprintln_quiet!("Executing «{}»…", block.sheet);
         }
 
         let t0 = Instant::now();
-        let rows = client
-            .query(block.sql.as_str(), &[])
+        // Stream into the RowSet with --limit enforced while reading, not
+        // after collecting the whole result into memory.
+        let (rowset, truncated) = query_rowset_capped(&client, block.sql.as_str(), args.limit)
             .await
             .with_context(|| format!("Query «{}» failed", block.sheet))?;
 
@@ -270,25 +286,29 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
             pb.finish_and_clear();
         }
 
-        if rows.is_empty() {
-            println!("  {} «{}» — no rows returned", "⚠".yellow(), block.sheet);
+        if rowset.rows.is_empty() {
+            crate::println_or_exit!("  {} «{}» — no rows returned", "⚠".yellow(), block.sheet);
             continue;
         }
 
-        let rowset = RowSet::from_pg_rows(&rows, args.limit)?;
-        println!(
-            "  {} {} rows in {:.3}s  columns: {}",
+        crate::println_or_exit!(
+            "  {} {} rows in {:.3}s  columns: {}{}",
             "✔ Fetched".green().bold(),
             rowset.rows.len().to_string().yellow(),
             elapsed.as_secs_f64(),
             rowset.columns.len().to_string().cyan(),
+            if truncated {
+                format!(" (stopped at --limit {}; more rows exist)", args.limit)
+            } else {
+                String::new()
+            },
         );
 
         results.push((block.sheet.clone(), rowset));
     }
 
     if results.is_empty() {
-        println!("{}", "No data returned — nothing to export.".yellow());
+        crate::println_or_exit!("{}", "No data returned — nothing to export.".yellow());
         return Ok(());
     }
 
@@ -324,14 +344,14 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
     }
 
     if multi && results.len() > 1 {
-        println!(
+        crate::println_or_exit!(
             "{} {} queries, {} sheets",
             "✔ Saved:".green().bold(),
             results.len(),
             results.len(),
         );
     }
-    println!("  {}", out_path.display().to_string().underline());
+    crate::println_or_exit!("  {}", out_path.display().to_string().underline());
 
     Ok(())
 }
@@ -347,7 +367,7 @@ fn read_queries(args: &ExportArgs) -> Result<Vec<QueryBlock>> {
         }]);
     }
     if let Some(ref path) = args.file {
-        let content = std::fs::read_to_string(path)
+        let content = crate::utils::fs::read_text_capped(path, crate::utils::fs::OPERATOR_FILE_CAP)
             .with_context(|| format!("Cannot read SQL file: {}", path.display()))?;
         return Ok(parse_sql_file(&content, &args.sheet));
     }
@@ -406,18 +426,16 @@ async fn export_to_elasticsearch(
 ) -> Result<()> {
     use crate::downstream::bulk::BulkBuffer;
     use crate::utils::format::pg_cell_to_json;
+    use futures::TryStreamExt;
 
-    let rows = pg_client
-        .query(sql, &[])
+    // Stream row by row (honouring --limit) instead of collecting the
+    // whole result before indexing the first document.
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
+    let stream = pg_client
+        .query_raw(sql, params)
         .await
         .with_context(|| "Query failed")?;
-    if rows.is_empty() {
-        println!(
-            "  {} Query returned no rows — nothing to index",
-            "ℹ".yellow()
-        );
-        return Ok(());
-    }
+    futures::pin_mut!(stream);
 
     let es_url = args
         .es_url
@@ -429,10 +447,16 @@ async fn export_to_elasticsearch(
     let client = crate::utils::tls::http_client(std::time::Duration::from_secs(30))?;
     let bulk_buffer = BulkBuffer::new(client, es_url, args.es_batch_size);
 
-    let col_count = rows[0].columns().len();
-    for row in &rows {
+    let mut indexed = 0usize;
+    let mut truncated = false;
+    while let Some(row) = stream.try_next().await.with_context(|| "Query failed")? {
+        if args.limit != 0 && indexed >= args.limit {
+            truncated = true;
+            break;
+        }
+        let col_count = row.columns().len();
         let doc: serde_json::Map<String, serde_json::Value> = (0..col_count)
-            .map(|i| (row.columns()[i].name().to_owned(), pg_cell_to_json(row, i)))
+            .map(|i| (row.columns()[i].name().to_owned(), pg_cell_to_json(&row, i)))
             .collect();
         let doc = serde_json::Value::Object(doc);
 
@@ -445,15 +469,28 @@ async fn export_to_elasticsearch(
         });
 
         bulk_buffer.push(index, doc_id.as_deref(), &doc).await?;
+        indexed += 1;
     }
 
     bulk_buffer.flush().await?;
 
-    println!(
-        "  {} {} documents indexed into «{}»",
+    if indexed == 0 {
+        crate::println_or_exit!(
+            "  {} Query returned no rows — nothing to index",
+            "ℹ".yellow()
+        );
+        return Ok(());
+    }
+    crate::println_or_exit!(
+        "  {} {} documents indexed into «{}»{}",
         "✔ Indexed".green().bold(),
-        rows.len().to_string().yellow(),
-        index
+        indexed.to_string().yellow(),
+        index,
+        if truncated {
+            format!(" (stopped at --limit {}; more rows exist)", args.limit)
+        } else {
+            String::new()
+        }
     );
     Ok(())
 }
@@ -472,19 +509,15 @@ async fn export_to_rabbitmq(
 ) -> Result<()> {
     use crate::downstream::delivery::rabbitmq::Rabbitmq;
     use crate::utils::format::pg_cell_to_json;
+    use futures::TryStreamExt;
     use serde_json::{json, Value};
 
-    let rows = pg_client
-        .query(sql, &[])
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
+    let stream = pg_client
+        .query_raw(sql, params)
         .await
         .with_context(|| "Query failed")?;
-    if rows.is_empty() {
-        println!(
-            "  {} Query returned no rows — nothing to publish",
-            "ℹ".yellow()
-        );
-        return Ok(());
-    }
+    futures::pin_mut!(stream);
 
     let amqp_url = args
         .amqp_url
@@ -493,11 +526,16 @@ async fn export_to_rabbitmq(
     let rabbitmq = Rabbitmq::connect(amqp_url).await?;
     rabbitmq.declare_exchange(&args.exchange).await?;
 
-    let col_count = rows[0].columns().len();
     let mut published = 0usize;
-    for row in &rows {
+    let mut truncated = false;
+    while let Some(row) = stream.try_next().await.with_context(|| "Query failed")? {
+        if args.limit != 0 && published >= args.limit {
+            truncated = true;
+            break;
+        }
+        let col_count = row.columns().len();
         let doc: serde_json::Map<String, Value> = (0..col_count)
-            .map(|i| (row.columns()[i].name().to_owned(), pg_cell_to_json(row, i)))
+            .map(|i| (row.columns()[i].name().to_owned(), pg_cell_to_json(&row, i)))
             .collect();
 
         let body = match &args.event_type {
@@ -514,12 +552,24 @@ async fn export_to_rabbitmq(
         published += 1;
     }
 
-    println!(
-        "  {} {} messages published to «{}» / {}",
+    if published == 0 {
+        crate::println_or_exit!(
+            "  {} Query returned no rows — nothing to publish",
+            "ℹ".yellow()
+        );
+        return Ok(());
+    }
+    crate::println_or_exit!(
+        "  {} {} messages published to «{}» / {}{}",
         "✔ Published".green().bold(),
         published.to_string().yellow(),
         args.exchange,
         args.routing_key,
+        if truncated {
+            format!(" (stopped at --limit {}; more rows exist)", args.limit)
+        } else {
+            String::new()
+        }
     );
     Ok(())
 }
@@ -763,6 +813,9 @@ async fn export_to_iceberg(
     let catalog = crate::utils::iceberg_catalog::local_catalog(warehouse_path).await?;
 
     let table_ident = TableIdent::from_strs([namespace, table_name])?;
+    // Serialize with any replicate sink writing the same table.
+    let _table_lock =
+        crate::utils::iceberg_catalog::lock_table(warehouse_path, &table_ident).await?;
     let ns_ident = table_ident.namespace().clone();
 
     // 6. Create or load table based on mode.
@@ -773,6 +826,11 @@ async fn export_to_iceberg(
             .context("Failed to create namespace")?;
     }
 
+    // Fresh catalog over an existing warehouse: re-register the table
+    // a previous run wrote, or Create/Append/Replace all decide on a
+    // table_exists that is always false.
+    crate::utils::iceberg_catalog::register_existing(&catalog, warehouse_path, &table_ident)
+        .await?;
     let table_exists = catalog.table_exists(&table_ident).await?;
 
     let iceberg_table = match mode {
@@ -814,9 +872,6 @@ async fn export_to_iceberg(
             }
         }
         IcebergMode::Replace => {
-            if table_exists {
-                catalog.drop_table(&table_ident).await?;
-            }
             let table_creation = TableCreation {
                 name: table_name.to_string(),
                 location: None,
@@ -826,18 +881,30 @@ async fn export_to_iceberg(
                 properties: std::collections::HashMap::new(),
                 format_version: FormatVersion::V2,
             };
-            catalog
-                .create_table(&ns_ident, table_creation)
-                .await
-                .context("Failed to create Iceberg table")?
+            // drop_table alone only forgets the registry entry; the
+            // old metadata files would resurrect the old table on
+            // the next register_existing. replace_table deletes the
+            // table directory too (lock held above).
+            crate::utils::iceberg_catalog::replace_table(
+                &catalog,
+                warehouse_path,
+                &table_ident,
+                table_creation,
+            )
+            .await?
         }
     };
 
     // 7. Build writer pipeline.
     let location_generator = DefaultLocationGenerator::new(iceberg_table.metadata().clone())
         .context("Failed to create location generator")?;
-    let file_name_generator =
-        DefaultFileNameGenerator::new(table_name.to_string(), None, DataFileFormat::Parquet);
+    // Unique suffix per run: the generator sequence restarts at 00000,
+    // colliding with files an earlier append already committed.
+    let file_name_generator = DefaultFileNameGenerator::new(
+        table_name.to_string(),
+        Some(uuid::Uuid::new_v4().to_string()),
+        DataFileFormat::Parquet,
+    );
 
     let writer_props = match compression {
         "zstd" => WriterProperties::builder()
@@ -876,6 +943,9 @@ async fn export_to_iceberg(
     let action = tx.fast_append().add_data_files(data_files);
     let tx = action.apply(tx)?;
     let _ = tx.commit(&catalog).await?;
+    // Same durability gap as the replicate sink: the crate does not
+    // fsync the metadata JSON or directories.
+    crate::utils::iceberg_catalog::sync_table(warehouse_path, &table_ident)?;
 
     Ok(())
 }

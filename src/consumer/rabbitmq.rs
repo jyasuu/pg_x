@@ -19,7 +19,9 @@ pub mod rabbitmq {
     use tracing::warn;
 
     use super::super::message_id::{derive_message_id, NativeId};
-    use super::super::r#trait::{BrokerMessage, Consumer, DeliveryTag, RecvOutcome};
+    use super::super::r#trait::{
+        oversize_outcome, BrokerMessage, Consumer, DeliveryTag, RecvOutcome,
+    };
 
     pub struct RabbitMqConsumer {
         #[allow(dead_code)]
@@ -147,6 +149,24 @@ pub mod rabbitmq {
             let mut guard = self.consumer.lock().await;
             match guard.next().await {
                 Some(Ok(delivery)) => {
+                    // Size cap before the payload String copy: an oversize
+                    // delivery is settled by the session as poison, never
+                    // parsed. (Prefetch bounds count, not bytes; RabbitMQ
+                    // ignores AMQP prefetch-size.)
+                    if let Some(outcome) = oversize_outcome(
+                        self.queue.clone(),
+                        delivery.data.len(),
+                        rabbit_message_id(
+                            delivery
+                                .properties
+                                .message_id()
+                                .as_ref()
+                                .map(|s| s.as_str()),
+                        ),
+                        DeliveryTag::from_u64(delivery.delivery_tag),
+                    ) {
+                        return Ok(outcome);
+                    }
                     let payload = String::from_utf8_lossy(&delivery.data).to_string();
                     let mut headers = HashMap::new();
                     headers.insert("x-exchange".to_string(), delivery.exchange.to_string());

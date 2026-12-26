@@ -164,7 +164,7 @@ pub(crate) struct BackfillCursor {
 }
 
 fn load_backfill_state(path: &Path) -> Result<BackfillState> {
-    match std::fs::read_to_string(path) {
+    match crate::utils::fs::read_text_capped(path, crate::utils::fs::OPERATOR_FILE_CAP) {
         Ok(raw) => {
             let state: BackfillState = serde_json::from_str(&raw).with_context(|| {
                 format!(
@@ -202,6 +202,17 @@ fn save_backfill_state(path: &Path, state: &BackfillState) -> Result<()> {
     }
     std::fs::rename(&tmp, path)
         .with_context(|| format!("Failed to replace backfill state {}", path.display()))?;
+    // The cursor is only advanced after delivery + commit; make the
+    // rename itself durable too, or power loss can resurrect the
+    // previous cursor and re-send already-delivered chunks (safe via
+    // event_id dedupe, but the resume guarantee should not depend on
+    // it) — or lose the file and restart the whole backfill.
+    crate::utils::fs::sync_parent_dir(path).with_context(|| {
+        format!(
+            "Failed to fsync backfill state directory {}",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -958,7 +969,14 @@ pub(crate) async fn copy_snapshot(
         // A crash before streaming starts re-runs the backfill, which
         // dedupe makes safe.
         match std::fs::remove_file(path) {
-            Ok(()) => info!(state = %path.display(), "Backfill complete; state file removed"),
+            Ok(()) => {
+                // Make the removal durable so a power loss does not
+                // resurrect a completed cursor (re-running it is
+                // dedupe-safe, but confusing); best-effort like the
+                // removal itself.
+                let _ = crate::utils::fs::sync_parent_dir(path);
+                info!(state = %path.display(), "Backfill complete; state file removed")
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => warn!(
                 state = %path.display(), error = %e,

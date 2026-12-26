@@ -240,7 +240,7 @@ What each sink does with the key, and the resulting guarantee:
 | `kafka` | `pgx-event-id` header (record key stays the table name) | Producer idempotence is enabled (`enable.idempotence`, `acks=all`), so the producer's own retries after a lost ack are deduped by the broker; a redelivery after process restart is a new send and appends again — `consume --idempotent` dedupes on the header |
 | `nats` | `Nats-Msg-Id` = `event_id`, `pgx-event-id` header | JetStream drops duplicates inside the stream's duplicate window; `consume --idempotent` also dedupes |
 | `elasticsearch` | Document `_id` = `event_id` (whole WAL event indexed into `--index`, default `pgx-wal`) | Slot acked only after Elasticsearch confirms the bulk write; redelivery overwrites the same document, so the index converges to one document per change. Marker events (BEGIN/COMMIT/RELATION, only with `--emit-txn-boundaries`/`--emit-schema`) have no `event_id` and are auto-id'd |
-| `parquet` / `iceberg` | `_pgx_event_id` column | Events batch in memory (`--max-rows` / `--flush-interval`), but the slot ack is capped at the last flushed position until a flush writes the batch — a crash redelivers the buffered tail instead of losing it; appended again as another row, dedupe/merge on `_pgx_event_id` when reading. A failed flush rebuffers instead of dropping. Note the iceberg sink's catalog is in-memory: data files are written to the warehouse, but table metadata does not survive a restart |
+| `parquet` / `iceberg` | `_pgx_event_id` column | Events batch in memory (`--max-rows` / `--flush-interval`), but the slot ack is capped at the last flushed position until a flush writes the batch — a crash redelivers the buffered tail instead of losing it; appended again as another row, dedupe/merge on `_pgx_event_id` when reading. A failed flush rebuffers instead of dropping. On restart the sink re-registers the table from the warehouse metadata files, so previously flushed rows stay part of the table; two writers over one warehouse table are serialized by a per-table lock file and each flush re-reads the latest on-disk metadata, so neither drops the other's rows |
 | `postgres` | — (applies SQL to the target) | UPDATE/DELETE re-apply harmlessly; INSERT carries `ON CONFLICT DO NOTHING` (default `--on-conflict do-nothing`), so redelivery after the target committed is a no-op instead of failing on the primary key. `--on-conflict error` restores plain INSERTs that fail the target transaction on any unique conflict. A dead target connection is reconnected in-process with the transaction retried once, and each apply statement is bounded at 30 s (`lock_timeout`/`statement_timeout`) with a 40 s client-side deadline per round-trip, so a target restart, lock wait, or blackholed connection cannot wedge the stream |
 
 The `listen` and `consume` Elasticsearch/KV sinks are covered under
@@ -806,14 +806,25 @@ slow send bounds the stop latency — e.g. a Kafka send against a dead
 broker can take up to its 120 s delivery timeout. Size your container
 stop grace period accordingly.
 
+### Running under systemd
+
+[docs/pgx.service](docs/pgx.service) is a template unit (dedicated
+user, secrets in a `0600` env file, DLQ in the state directory,
+loopback metrics, `TimeoutStopSec` sized for the slow-send caveat
+above, sandboxing on by default) with a walkthrough in
+[docs/systemd.md](docs/systemd.md). No other service is needed:
+progress lives in the replication slot, failed events in the DLQ
+file.
+
 ### Backpressure
 
 Buffers are bounded and blocking by default: when a sink is slower than
 the WAL stream, `--buffer-events` (default 8192 events, env
 `PGX_BUFFER_EVENTS`, config `buffer_events`) fills, the streaming worker
 blocks, and slot lag grows — events are not dropped and memory does not
-grow without bound. The bound is an event count, not bytes, so lower it
-for large-row workloads. Per-path bounds (`listen` channel behavior,
+grow without bound. A fixed 64 MiB byte budget on queued payload applies
+as well, so large rows cannot fill all 8192 slots. Per-path bounds
+(`listen` channel behavior,
 `consume` RabbitMQ prefetch default 100, sink batch limits) and the
 caveats are inventoried in [docs/backpressure.md](docs/backpressure.md).
 
@@ -822,7 +833,10 @@ caveats are inventoried in [docs/backpressure.md](docs/backpressure.md).
 `--metrics-addr 127.0.0.1:9464` (or `PGX_METRICS_ADDR`, or
 `metrics_addr` in the connection's `[connections.<name>.replicate]` config)
 serves a small ops endpoint — hand-rolled HTTP, no extra dependency, and
-nothing is bound when the flag is unset:
+nothing is bound when the flag is unset. At most 32 connections are
+served concurrently; excess connections get an immediate `503` rather
+than another task, so idle/slow peers cannot grow tasks or sockets
+without bound:
 
 | Endpoint   | Meaning                                                                 |
 | ---------- | ----------------------------------------------------------------------- |
@@ -1614,14 +1628,15 @@ applies it through the same applier as `replicate postgres`
 that are not WAL events, and DML that cannot be applied (e.g. an
 UPDATE/DELETE without usable WHERE columns), fail and stay in the DLQ
 rather than being silently dropped; transaction-boundary records are a
-no-op. `parquet`/`iceberg` replay is batch-shaped: all selected records
-are written in one flush (grouped by table, `_pgx_event_id` carried) and
-removed only after that flush succeeds — a failed flush keeps every
-record, and a retry after a partially written flush can rewrite a table
+no-op. `parquet`/`iceberg` replay is batch-shaped: selected records are
+written in bounded chunks (100k rows / 64 MiB payload per flush, grouped
+by table, `_pgx_event_id` carried) and removed only after their chunk's
+flush succeeds — a failed chunk keeps its records (earlier chunks stay
+delivered), and a retry after a partially written flush can rewrite a table
 (dedupe on `_pgx_event_id` when reading, same as streaming redelivery).
 Non-WAL payloads fail individually and stay. Iceberg replay uses the
-same in-memory catalog as `replicate iceberg`: data files land in the
-warehouse, table metadata does not survive the process. A shell command is only ever taken
+same catalog as `replicate iceberg`, re-registering any table a
+previous process already wrote to the warehouse. A shell command is only ever taken
 from your own command line, never from the DLQ file, and the payload is
 passed via environment variables, never interpolated into the command.
 
@@ -1750,7 +1765,7 @@ Add to `claude_desktop_config.json`:
 
 | Tool             | Description                                    | Parameters                         |
 | ---------------- | ---------------------------------------------- | ---------------------------------- |
-| `query`          | Run SQL (read-only by default, max 1000 rows)   | `sql` (required)                   |
+| `query`          | Run SQL (read-only by default, max 1000 rows / 8 MiB) | `sql` (required)                   |
 | `list_tables`    | List database tables, optionally by schema      | `schema` (optional)                |
 | `describe_table` | Show column info for a table                    | `table` (required), `schema` (opt) |
 | `db_info`        | Show PostgreSQL version and current database    | —                                  |
@@ -1792,7 +1807,8 @@ pgx -U postgres://user:pass@localhost:5432/mydb mcp --transport sse --host 0.0.0
 **Safety defaults**
 
 - `query` runs inside a `READ ONLY` transaction with a 30s statement timeout
-  and returns at most 1000 rows. Pass `--allow-write` to permit statements
+  and returns at most 1000 rows / 8 MiB of raw result (cells displayed
+  truncated at 8 KiB). Pass `--allow-write` to permit statements
   that modify data. This is defense in depth: also connect with a database
   role that only has the privileges you intend the assistant to use.
 - Binding to a non-loopback address without `--token` or `--oauth-issuer` is

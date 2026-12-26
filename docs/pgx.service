@@ -1,0 +1,77 @@
+# pgx replicate under systemd — template unit.
+#
+# Install (see docs/systemd.md for the full walkthrough):
+#   install -m 0755 pgx /usr/local/bin/pgx
+#   install -m 0644 docs/pgx.service /etc/systemd/system/pgx.service
+#   install -d -m 0750 /etc/pgx
+#   install -m 0600 /dev/null /etc/pgx/pgx.env   # then fill in, see below
+#   systemctl daemon-reload && systemctl enable --now pgx
+#
+# The example streams publication `my_pub` to a webhook. Edit the
+# ExecStart sink for your deployment (rabbitmq / kafka / nats /
+# elasticsearch / postgres / shell / stdout — see `pgx replicate
+# --help`; webhook needs a build with the `webhook` feature, which is
+# in the default build). Secrets belong in /etc/pgx/pgx.env (mode
+# 0600), not in this unit: DATABASE_URL, WEBHOOK_URL, AMQP_URL,
+# PGX_TLS_* and friends are all read from the environment.
+#
+# /etc/pgx/pgx.env example:
+#   DATABASE_URL=postgres://pgx:secret@db.internal:5432/mydb
+#   WEBHOOK_URL=https://hooks.example.com/orders
+#   PGX_LOG_JSON=1
+
+[Unit]
+Description=pgx PostgreSQL change streaming (replicate)
+Documentation=https://github.com/jyasuu/pg_x
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Dedicated system user; create it or switch to DynamicUser=yes
+# (with DynamicUser, drop User=/Group= and keep StateDirectory=).
+User=pgx
+Group=pgx
+EnvironmentFile=/etc/pgx/pgx.env
+# DLQ and any ~/.pgx state live in the state directory, the only
+# writable path under ProtectSystem=strict below.
+StateDirectory=pgx
+Environment=HOME=/var/lib/pgx
+Environment=PGX_DLQ_PATH=/var/lib/pgx/dlq.jsonl
+# Metrics/health on loopback only (the endpoint has no auth):
+# scrape /metrics, probe /readyz (200 only while streaming).
+Environment=PGX_METRICS_ADDR=127.0.0.1:9464
+ExecStart=/usr/local/bin/pgx replicate --publication my_pub webhook
+# pgx reconnects to PostgreSQL and its sink by itself (forever by
+# default); Restart only covers the process actually exiting.
+Restart=on-failure
+RestartSec=5s
+# SIGTERM is the graceful stop: the in-flight delivery finishes and
+# the slot resumes from the last confirmed LSN on the next start.
+# A single slow send bounds stop latency (a Kafka send against a
+# dead broker can take its full 120 s delivery timeout), so allow
+# more than that before systemd escalates to SIGKILL.
+TimeoutStopSec=150s
+
+# Hardening. pgx needs outbound TCP (PostgreSQL + sink) and its
+# state directory; nothing else. The `shell` sink runs operator
+# commands as this user — if you use it, review these settings
+# against what your command needs (e.g. PrivateDevices,
+# ProtectHome, RestrictAddressFamilies).
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

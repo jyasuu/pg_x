@@ -11,7 +11,9 @@ pub mod kafka {
     use std::collections::HashMap;
 
     use super::super::message_id::{derive_message_id, NativeId};
-    use super::super::r#trait::{BrokerMessage, Consumer, DeliveryTag, RecvOutcome};
+    use super::super::r#trait::{
+        oversize_outcome, BrokerMessage, Consumer, DeliveryTag, RecvOutcome,
+    };
 
     pub struct KafkaConsumer {
         consumer: StreamConsumer,
@@ -20,15 +22,30 @@ pub mod kafka {
     }
 
     impl KafkaConsumer {
-        pub async fn connect(brokers: &str, topic: &str, group_id: &str) -> Result<Self> {
+        /// Consumer configuration, extracted so tests can prove librdkafka
+        /// accepts the fetch-queue bounds without a broker.
+        fn consumer_config(brokers: &str, group_id: &str) -> Result<ClientConfig> {
             let mut config = ClientConfig::new();
             crate::downstream::delivery::kafka::apply_kafka_properties(&mut config)?;
-            let consumer: StreamConsumer = config
+            config
                 .set("bootstrap.servers", brokers)
                 .set("group.id", group_id)
                 .set("enable.auto.commit", "false")
                 .set("auto.offset.reset", "latest")
                 .set("max.poll.interval.ms", "300000")
+                // Bound librdkafka's internal fetch queue: the defaults
+                // buffer up to ~1 GiB (queued.max.messages.kbytes) ahead
+                // of a session that processes one message at a time.
+                // fetch.max.bytes matches the per-message cap; a single
+                // record larger than it is still returned once (broker
+                // progress guarantee) and settled as oversize by recv().
+                .set("queued.max.messages.kbytes", "65536")
+                .set("fetch.max.bytes", "67108864");
+            Ok(config)
+        }
+
+        pub async fn connect(brokers: &str, topic: &str, group_id: &str) -> Result<Self> {
+            let consumer: StreamConsumer = Self::consumer_config(brokers, group_id)?
                 .create()
                 .context("Failed to create Kafka consumer")?;
 
@@ -114,7 +131,33 @@ pub mod kafka {
 
         async fn recv(&self) -> Result<RecvOutcome> {
             match self.consumer.recv().await {
-                Ok(msg) => Ok(RecvOutcome::Message(self.msg_to_broker(&msg))),
+                Ok(msg) => {
+                    // Size cap (payload + key + headers) before copying
+                    // anything into Strings / a JSON tree.
+                    let mut size =
+                        msg.payload().map_or(0, |p| p.len()) + msg.key().map_or(0, |k| k.len());
+                    let mut event_id: Option<String> = None;
+                    if let Some(hdrs) = msg.headers() {
+                        for i in 0..hdrs.count() {
+                            let hdr = hdrs.get(i);
+                            size += hdr.key.len() + hdr.value.map_or(0, |v| v.len());
+                            if hdr.key == "pgx-event-id" {
+                                if let Some(v) = hdr.value.filter(|v| v.len() <= 256) {
+                                    event_id = Some(String::from_utf8_lossy(v).into_owned());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(outcome) = oversize_outcome(
+                        self.topic.clone(),
+                        size,
+                        event_id,
+                        DeliveryTag::kafka(msg.partition(), msg.offset()),
+                    ) {
+                        return Ok(outcome);
+                    }
+                    Ok(RecvOutcome::Message(self.msg_to_broker(&msg)))
+                }
                 Err(e) => Err(e).context("Kafka recv failed"),
             }
         }
@@ -148,6 +191,15 @@ pub mod kafka {
     mod tests {
         use super::KafkaConsumer;
         use crate::consumer::r#trait::DeliveryTag;
+
+        #[tokio::test]
+        async fn consumer_config_fetch_bounds_accepted_by_librdkafka() {
+            let consumer: std::result::Result<super::StreamConsumer, _> =
+                KafkaConsumer::consumer_config("127.0.0.1:1", "pgx-test")
+                    .unwrap()
+                    .create();
+            assert!(consumer.is_ok(), "config rejected: {:?}", consumer.err());
+        }
 
         #[test]
         fn message_id_prefers_record_key() {

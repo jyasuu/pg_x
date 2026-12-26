@@ -29,6 +29,400 @@ Only the latest `main` is supported; see [SECURITY.md](SECURITY.md).
 
 ## [Unreleased]
 
+- CI/Docker fixes: the metrics-lag CI step had a literal placeholder
+  instead of its database URL (shell redirection error); the Docker
+  image build now compiles OpenSSL from vendored source
+  (`rdkafka/ssl-vendored`) because the glibc `libssl-dev` cannot
+  satisfy the musl target's `openssl-sys`.
+
+- `--help`/`--version` output that cannot be written no longer exits
+  0: argument parsing now checks clap's print result, so
+  `pgx --help >/dev/full` reports the failure on stderr and exits 1
+  (usage errors keep exit 2, and `--help | head` ends quietly).
+  The named-connection `-c`/`--conn` flag is no longer global — it
+  collided with `psql -c` (SQL command), panicking debug builds on
+  `pgx psql --help`; put `-c <profile>` before the subcommand, as
+  documented (`pgx -c myprofile psql -c 'select 1'`).
+- One-shot operator commands no longer panic when stdout is
+  unwritable for a non-pipe reason (full disk behind a redirect):
+  their `println!`/`print!` output now goes through a shared writer
+  that reports the failure on stderr and exits 1, and stdout is
+  flushed at exit so an error hiding in the final block buffer fails
+  the command instead of exiting 0 with truncated output.
+  Previously `pgx doctor >/dev/full` panicked ("failed printing to
+  stdout: No space left on device", exit 101). Streaming delivery
+  paths are unchanged: they return write errors to retry/DLQ.
+
+- The consume stdout sink and DLQ replay to stdout now write and
+  flush each message before returning success. Previously both used
+  `println!` (block-buffered on pipes/files): consume could ack a
+  broker message still in the buffer (lost on kill -9) and panicked
+  on a broken pipe instead of requeueing; DLQ replay could remove a
+  record whose line had not left the buffer. Same fix the replicate
+  stdout sink already had, now shared.
+
+- Operator-facing stderr lines no longer panic when stderr is
+  unwritable (full disk behind a log file, broken journal pipe):
+  all `eprintln!` call sites moved to a best-effort writer that drops
+  the line instead. Previously the top-level error report panicked
+  and the panic hook's own print panicked inside the hook, aborting
+  the process (exit 134) instead of exiting 1 — reproduced with
+  stderr redirected to `/dev/full`.
+
+- One-shot operator commands (`query`, `info`, `doctor`, `export`,
+  `graphql`, `profiles`, `dlq`, `psql`) now reset SIGPIPE to the Unix
+  default, so piping into `head` ends quietly instead of panicking
+  inside `println!` ("failed printing to stdout: Broken pipe", exit
+  101). Streaming commands (`replicate`, `listen`, `consume`, `mcp`)
+  deliberately keep SIGPIPE ignored: a closed stdout-sink pipe must
+  surface as a write error into retry/DLQ with the slot unacked, and
+  broker libraries must see EPIPE as a reconnectable error.
+- Config saves and backfill-state cursor updates now fsync the
+  containing directory after the atomic rename (the DLQ and export
+  paths already did): fsyncing the temp file alone does not make the
+  rename durable, so power loss could resurrect the previous config
+  or cursor after success was reported. Backfill completion likewise
+  syncs the directory after removing the state file.
+- DLQ lock stale-breaking now checks owner liveness: a lock left by a
+  dead process breaks immediately (previously the 60s age rule could
+  never trigger inside the 10s wait, so every DLQ operation failed
+  for a minute after a crash), and a live owner's lock is never
+  broken however old it looks (a long scan/fsync holding the lock
+  could previously be broken, letting append race purge's rename).
+  Lock files now carry `pid:token`; drop only removes a lock that is
+  still the holder's own.
+
+- `graphql run --output` now publishes atomically too (same temp +
+  fsync + rename as `export`); it was the last operator file output
+  still truncating the previous result up front.
+
+- `export` JSON/CSV/Excel outputs are now published atomically
+  (temp sibling + fsync + rename + directory fsync). The writers
+  previously created/truncated the target file up front, so a
+  failure or crash mid-export destroyed the previous good export
+  and left a partial file that readers treat as complete. A failed
+  export now leaves the previous file untouched; note the rename
+  replaces a symlink at the output path itself rather than
+  following it, and the published file keeps the previous file's
+  permissions.
+
+- Iceberg flushes are now fsynced before they count as durable for
+  slot ack. The iceberg crate syncs data/manifest file contents on
+  writer close but writes the table metadata JSON with plain
+  `fs::write` and never fsyncs directories, so a power loss could
+  tear or drop the newest metadata file — and every row that flush
+  covered — after the slot was already acked. After each commit
+  (replicate sink, DLQ replay, `export`) pgx now syncs the metadata
+  files and the data/metadata/table/namespace/warehouse
+  directories; a sync failure fails the flush for redelivery
+  instead of acking without durability.
+
+- The parquet sink now publishes each batch atomically: it writes to a
+  temp file, fsyncs, renames into place, and fsyncs the directory
+  before the flush counts as durable for slot ack. Previously it wrote
+  directly to the final `.parquet` name with no fsync, so a crash
+  mid-write left a partial file readers would treat as a batch, and
+  acked rows could be lost on power loss. File names now carry a full
+  uuid instead of 8 hex chars, so same-millisecond flushes from
+  concurrent writers cannot truncate each other.
+
+- `export -m iceberg --iceberg-mode replace` now actually replaces:
+  it previously dropped only the in-memory catalog entry and created
+  a fresh table over the same location, leaving the old table's
+  higher-version metadata files on disk — the next process
+  re-registered the old table and the replacement rows were
+  orphaned. Replace now deletes the table directory (under the
+  per-table lock) before creating the new table.
+
+- Two pgx processes writing the same Iceberg warehouse table no
+  longer drop each other's rows. Each process holds its own
+  in-memory catalog, so a flush used to append on a snapshot that
+  excluded the other writer's commits. Flushes (replicate sink, DLQ
+  replay, `export`) now hold a per-table lock file
+  (`<warehouse>/<namespace>/<table>.pgx-lock`) across
+  register/load/commit and re-register the table from the latest
+  on-disk metadata first, serializing writers on current state. A
+  lock left by a crashed holder is broken after ten minutes; a live
+  holder past 30 s fails the flush loudly instead of corrupting.
+
+- Iceberg tables now survive a restart: the in-memory catalog starts
+  empty every process, so the replicate sink, DLQ replay, and `export`
+  re-register a table from the warehouse metadata files before
+  deciding it does not exist. Previously the first flush after a
+  restart created a fresh table over the same location, orphaning
+  every previously flushed (and slot-acked) row; `export` Create mode
+  likewise never saw an existing table. Data file names also gained a
+  per-flush unique suffix — the deterministic sequence restarted at
+  `00000` every flush and collided with already-committed files.
+
+- DLQ `list` / `purge` / `replay` selection now fold the JSONL log into
+  an index (summary + byte offset per live record, payloads skipped)
+  and load only the selected records, instead of loading every payload
+  up front. Listing a huge DLQ, purging one id, or replaying with
+  `--id`/`--limit` stays bounded by the selection, not the DLQ size.
+
+- DLQ `parquet`/`iceberg` batch replay now flushes in bounded chunks
+  (100k rows / 64 MiB payload per flush) instead of buffering the whole
+  selection in one flush, so replaying a huge DLQ cannot exhaust
+  memory. Records are removed after their chunk's flush succeeds; a
+  failed chunk keeps its records while earlier chunks stay delivered.
+  Large selections now produce multiple files instead of one.
+
+- Soak harness (`scripts/soak_pg.sh`) now echoes each sample to stdout
+  as it is taken and accepts `PGX_SOAK_SAMPLES_FILE` to keep the
+  samples CSV after exit, so a long run killed mid-way (host restart,
+  OOM) still leaves its partial RSS/lag drift evidence instead of only
+  a header line.
+
+- Direct stderr prints outside tracing now redact secrets too: doctor
+  error messages and the MCP OIDC issuer/JWKS status lines (including
+  the JWKS refresh error, whose reqwest Display embeds the URL) pass
+  through the shared secret redactor, closing the last operator-output
+  surface that bypassed the central redacting log writer.
+
+- Log output is now redacted centrally: every tracing event (text and
+  JSON formats) passes through a line-buffering redacting writer
+  before reaching stderr, so a call site that logs a library error
+  verbatim — whose Display can embed a credential URL — cannot leak a
+  secret even without per-call-site redaction. The per-call-site
+  redactors stay as defense in depth.
+
+- Panic messages are now redacted: a custom panic hook keeps the
+  default shape (thread, location, message, backtrace when
+  `RUST_BACKTRACE` is set) but passes the payload through the secret
+  redactor, since a panic inside a client library can embed a
+  credential URL the way its errors do.
+
+- The top-level exit error is now redacted: `main` prints the anyhow
+  chain through the same secret redactor as DLQ `last_error` (without
+  its 500-char cap) instead of the runtime's raw `Error: {:?}` dump,
+  which exposed credential URLs embedded by library errors (reqwest
+  keeps the query string; AMQP/NATS errors keep userinfo). The
+  consume mutation reconnect warning, the other surface printing a
+  full error chain, is redacted the same way.
+
+- Log and error messages no longer print credential-bearing URLs raw:
+  the applier-ready and mutation-connect log lines, and the
+  invalid/connect-failure errors for the database, KV, NATS, webhook,
+  Elasticsearch, and embedding endpoints, now pass through the shared
+  URL redactor (which also masks `api_key`/`token`/`secret` query
+  parameters, not just `password`). `PGX_KAFKA_PROPERTIES` parse errors
+  no longer echo the offending segment, which could be a bare password
+  fragment.
+
+- Profile config writes are now atomic and owner-only: `pgx profiles
+  add/edit/delete` writes `~/.pgx/config.toml` via a mode-`0600` temp
+  file plus rename instead of a plain truncating write at the umask
+  default, so stored connection passwords are not left world-readable
+  and a crash mid-write cannot truncate the only copy. `profiles
+  list/show` and `doctor` now redact passwords with the shared URL
+  redactor (the old first-`@` masker leaked the fragment after an `@`
+  inside a password and ignored `?password=`/key=value forms), and
+  `profiles show` prints only the sink kind instead of a Debug dump
+  that included webhook headers and credential-bearing URLs.
+
+- `pgx psql` candidate lookup now probes each `psql --version` under
+  the same bounded probe as `doctor` (5-second deadline, capped
+  output) and skips candidates that exit non-zero, instead of
+  buffering all output and waiting forever on a wedged `psql` earlier
+  in PATH. The interactive session itself is unchanged.
+
+- `pgx doctor` can no longer hang on what it diagnoses: subprocess
+  probes (`psql --version`, `ldconfig`, `pkg-config`) run under a
+  5-second deadline with capped retained output (a grandchild holding
+  the stdout pipe cannot extend the wait), and the database version /
+  wal_level checks under a 10-second query deadline.
+
+- Embedding provider responses now cap the returned vector at 16,384
+  dimensions and reject non-finite values (including finite f64 values
+  that overflow f32), instead of cloning an arbitrarily large array
+  into the enriched document or silently writing nulls for infinities.
+  Past the cap the embed stage fails under the consume error policy.
+
+- Excel export now writes worksheets in rust_xlsxwriter
+  constant-memory mode: rows flush to a temp file instead of the
+  workbook retaining every cell on top of the already-collected
+  rows. Strings are stored inline rather than in a shared string
+  table, so files with many repeated strings can grow; workbook
+  memory no longer scales with row count. The collected rows
+  themselves remain bounded only by `--limit` (0 = unlimited).
+
+- JSON export now streams the pretty-printed array row by row instead
+  of building a `Value` tree for every row plus the whole output
+  string on top of the already-collected rows. Output bytes are
+  unchanged (byte-identical test against the old formula).
+
+- GraphQL schema/query directory scans are now bounded in total
+  (64 MiB / 4096 files) in addition to the 16 MiB per-file cap; a
+  directory of many just-under-cap files previously buffered without
+  bound. Past the budget the load fails loud naming the totals.
+
+- Operator-supplied files (config, `--file` SQL, GraphQL schema/query
+  files, TLS CA/cert/key/PKCS#12 material, backfill state) are now
+  read with a 16 MiB cap through one shared helper. A mistyped path
+  pointing at a huge file or a device such as `/dev/zero` previously
+  buffered without bound until OOM; it now fails loud naming the path
+  and the cap.
+
+- MCP `query` tool now caps retained results at 8 MiB raw in addition
+  to the existing 1000-row cap, and displays cells truncated at
+  8 KiB. The row cap alone did not bound memory or the model's
+  context: 1000 rows of large text values were retained and formatted
+  unbounded. Truncation notes now name which cap fired.
+
+- Embed template rendering now caps the rendered text at 1 MiB,
+  enforced while rendering. The template is operator-supplied but
+  the document is not: a loop over a document array repeating a
+  large field previously amplified output far beyond the capped
+  input message, materialising an unbounded string. Past the cap
+  the embed stage fails (existing consume error policy applies);
+  1 MiB is far beyond any embedding model's input window.
+
+- GraphQL assembled documents now have a 256 MiB estimated-size
+  budget across all resolvers in one execution. Per-query caps did
+  not bound the total: a non-batched child resolver runs one capped
+  query per parent and nested levels multiply. Rows are charged
+  where they enter from each query; past the budget execution
+  fails loud instead of OOMing.
+
+- GraphQL resolver queries now cap one result at 100,000 rows /
+  64 MiB raw, counted while streaming: a root resolver without LIMIT
+  or a batched child resolver with a huge child set previously
+  collected every row (plus a JSON tree per row, plus clones into
+  the cross-message cache) with no ceiling. Past the cap the query
+  fails loud instead of truncating the assembled document. The
+  DataLoader global cache is likewise capped (256 entries, entries
+  over 100,000 child rows not cached, expired/oldest evicted).
+
+- `query --limit` and `export --limit` are now enforced while reading:
+  results stream row by row and stop at the limit instead of being
+  collected in full and truncated afterwards, so the limit is a real
+  memory bound. `export` to Elasticsearch, RabbitMQ, and Iceberg
+  previously ignored `--limit` entirely; all three now honour it and
+  report when they stopped early. `export --limit 0` still means
+  unlimited (the whole result is held for file formats; ES/RabbitMQ
+  stream publish per row).
+- The WAL worker → delivery buffer now has a fixed 64 MiB byte
+  budget on queued raw payload in addition to `--buffer-events`
+  (default 8192). Previously the count bound alone let thousands of
+  large-TOAST events queue without a memory ceiling; now the worker
+  blocks on whichever bound hits first and backpressure reaches
+  PostgreSQL as slot lag. Keepalive/boundary events are not charged;
+  a single event larger than the budget still passes once the queue
+  drains.
+
+- The parquet/iceberg batch sinks now flush on a fixed 64 MiB
+  buffered-JSON byte budget as well as `max_rows`/`flush_interval`,
+  and `max_rows` counts total rows across tables instead of per
+  table. Previously large rows (or many tables each just under
+  `max_rows`) accumulated without a memory bound inside one flush
+  interval. DLQ batch replay still lands in one flush.
+
+- The `consume --idempotent` dedupe cache is now count-bounded as well
+  as TTL-bounded: at most 500,000 ids across two generations (oldest
+  generation evicted whole, logged, when full), and ids over 1 KiB are
+  not recorded. Previously entries accumulated at message rate × TTL
+  with no ceiling, and a single id could retain megabytes from inside
+  the broker-message cap. At sustained high rate the effective dedupe
+  window shrinks below `--dedup-ttl` instead of memory growing.
+
+- `consume` now caps one broker message at 64 MiB (payload + key +
+  headers, matching the replication framing cap). Oversize messages
+  from RabbitMQ/NATS/Kafka are settled as parse-stage poison without
+  copying or parsing the body: lenient mode dead-letters a size note
+  (body not retained) and nacks without requeue instead of looping on
+  redelivery; strict mode aborts with requeue. Kafka's librdkafka
+  fetch queue is capped at 64 MiB (`queued.max.messages.kbytes`,
+  `fetch.max.bytes` — both now pgx-managed and rejected in
+  `PGX_KAFKA_PROPERTIES`) instead of the ~1 GiB default buffer ahead
+  of the sequential session.
+
+- DLQ reads are now streamed line by line under a 512 MiB per-line cap
+  instead of loading the whole file as one string. A single non-UTF8
+  or oversized corrupt line now counts as one corrupt line and reading
+  resyncs at the next newline, instead of making the entire DLQ (and
+  `dlq replay`) unreadable; the metrics depth scan gets the same bound.
+  The replicate redelivery dedupe check (`append_if_absent_key`) now
+  folds only record ids and idempotency keys instead of loading every
+  live payload on each redelivery during a sink outage.
+
+- HTTP response bodies are now read under hard byte caps instead of
+  buffering without bound: Elasticsearch `_bulk` responses scale with
+  batch size (16 KiB/item, 1–256 MiB; oversize settles the batch as
+  failed for redelivery rather than guessing per-item outcomes),
+  embedding responses cap at 16 MiB, OIDC discovery/JWKS at 1 MiB,
+  and error-message bodies truncate at 64 KiB. A broken or hostile
+  endpoint streaming an endless body can no longer OOM the process
+  inside the request timeout.
+
+- The metrics/health endpoint now caps concurrent connections at 32;
+  excess connections receive an immediate `503` instead of spawning
+  another handler task, so a peer opening idle connections cannot
+  grow tasks/sockets without bound on a non-loopback bind.
+
+- Elasticsearch `_bulk` responses are now parsed into typed
+  status/error fields instead of a full JSON value tree (per-item
+  `_shards`/`_version` bookkeeping is skipped without allocation), and
+  bulk action lines are built by escaping the index/id strings
+  directly. Any response shape the typed parse rejects (non-bool
+  `errors`, non-array `items`, string status, ...) falls back to the
+  previous value-tree walk, so malformed-response and per-item
+  failure semantics are unchanged. Measured on a 500-item response:
+  764 -> 168 us/batch.
+- Elasticsearch replicate sink with `--id-field` configured no longer
+  parses each event into a JSON value tree and re-serializes it just
+  to read the id field: only that one top-level field is scanned out
+  of the already-serialized event JSON (everything else is skipped
+  without allocation) and the document is sent as-is, like the
+  no-`id-field` path. Measured on a workload-sized event: 1520 ->
+  314 ns/event for parse + id + serialize vs the field scan.
+  `_id` derivation semantics are unchanged (string/number id, last
+  duplicate key wins, missing/non-scalar field falls back to the
+  event_id, invalid JSON is an error) and are pinned by an
+  equivalence test against the old value-tree derivation; document
+  bytes are now preserved exactly instead of being normalized by
+  re-serialization.
+
+- SCRAM authentication now caps the server-chosen PBKDF2 iteration
+  count at 1,000,000 (PostgreSQL defaults to 4096) and rejects zero.
+  The count comes from the wire; without a cap a hostile or broken
+  server could make the client burn minutes of CPU hashing before
+  any handshake deadline fired. Backend-message framing and SCRAM
+  message parsing also gained malformed-input tests (hostile lengths
+  rejected from the header alone, mutation sweep never panics).
+
+- Single-feature builds audited (`--no-default-features --features <one>`
+  for every feature): the tls-only build did not compile (the `tls`
+  feature did not enable rustls's `ring` provider; it only worked when
+  reqwest pulled it in) and the webhook-only build did not compile
+  (a DLQ replay helper was cfg-gated away from webhook). Both fixed;
+  rabbitmq/nats/kafka-only clippy warnings (large enum variants,
+  dead code) fixed too, and CI now lints every single-feature
+  combination.
+
+- Elasticsearch replicate sink no longer parses each event into a JSON
+  value tree and re-serializes it when no `--id-field` is configured
+  (the default `_id` is the event_id): the already-serialized event
+  JSON is sent as-is, saving a measured ~1.6 us/event of parse +
+  re-serialize on a workload-sized event. Document bytes are now
+  preserved exactly instead of being normalized by re-serialization.
+  Also fixes the elasticsearch-only build
+  (`--no-default-features --features elasticsearch`), which did not
+  compile; CI now lints that combination.
+
+- systemd deployment template: `docs/pgx.service` plus a walkthrough
+  in `docs/systemd.md` (dedicated user, `0600` env file for secrets,
+  DLQ in the state directory, loopback metrics,
+  `TimeoutStopSec=150s` sized for the 120 s Kafka delivery timeout,
+  sandboxing on by default; verified with `systemd-analyze verify`).
+
+- New opt-in `release-small` Cargo profile (`opt-level = "s"`,
+  inheriting the release profile's LTO/strip): measured 24% smaller
+  minimal binary (5,875,736 -> 4,485,456 bytes) at a measured 28%
+  pipeline-throughput cost, so the default release profile stays
+  opt-level 3. `panic = "abort"` was measured and rejected (task
+  panics must stay recoverable `JoinError`s); see docs/footprint.md.
+
 - Display dependencies (comfy-table, indicatif, colored) moved behind
   the new `pretty` feature (still in `default`, so default builds are
   unchanged). `--no-default-features` builds now render plain tables

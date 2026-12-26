@@ -8,7 +8,7 @@ use chrono::Utc;
 use tracing::{debug, error};
 use uuid::Uuid;
 
-use super::sinks::WalSink;
+use super::sinks::{WalSink, MAX_BUFFERED_BYTES};
 use super::PGX_LSN;
 use crate::replication::event::{ColVal, WalEvent};
 use crate::replication::lsn::Lsn;
@@ -28,11 +28,14 @@ pub(crate) struct ParquetArgs {
 struct AccumulatedEvent {
     lsn: String,
     event: WalEvent,
+    /// Source JSON length, counted against the byte budget.
+    bytes: usize,
 }
 
 pub(crate) struct ParquetSink {
     inner: Mutex<ParquetSinkInner>,
     max_rows: usize,
+    max_buffer_bytes: usize,
     flush_interval: Duration,
     compression: String,
     output_dir: PathBuf,
@@ -40,6 +43,8 @@ pub(crate) struct ParquetSink {
 
 struct ParquetSinkInner {
     buffers: HashMap<(String, String), Vec<AccumulatedEvent>>,
+    /// Sum of `bytes` over every buffered event, all tables.
+    buffered_bytes: usize,
     last_flush: Instant,
     /// Highest WAL position ever buffered; a flush that empties the
     /// buffers makes everything up to here durable.
@@ -54,18 +59,28 @@ impl ParquetSink {
         ParquetSink {
             inner: Mutex::new(ParquetSinkInner {
                 buffers: HashMap::new(),
+                buffered_bytes: 0,
                 last_flush: Instant::now(),
                 max_buffered_lsn: Lsn::ZERO,
                 durable_lsn: Lsn::ZERO,
             }),
             max_rows: args.max_rows,
+            max_buffer_bytes: MAX_BUFFERED_BYTES,
             flush_interval: Duration::from_secs(args.flush_interval),
             compression: args.compression.clone(),
             output_dir: PathBuf::from(&args.output_dir),
         }
     }
 
-    fn accumulate(&self, event: WalEvent, lsn: String) -> Result<()> {
+    /// Override the byte budget. DLQ batch replay sets it unbounded and
+    /// bounds each flush itself by chunking the selection; streaming
+    /// keeps the default bound.
+    pub(crate) fn with_max_buffer_bytes(mut self, max_buffer_bytes: usize) -> Self {
+        self.max_buffer_bytes = max_buffer_bytes;
+        self
+    }
+
+    fn accumulate(&self, event: WalEvent, lsn: String, bytes: usize) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         let key = match &event {
             WalEvent::Insert { schema, table, .. }
@@ -76,11 +91,12 @@ impl ParquetSink {
         if let Ok(parsed) = Lsn::parse(&lsn) {
             inner.max_buffered_lsn = inner.max_buffered_lsn.max(parsed);
         }
+        inner.buffered_bytes = inner.buffered_bytes.saturating_add(bytes);
         inner
             .buffers
             .entry(key)
             .or_default()
-            .push(AccumulatedEvent { lsn, event });
+            .push(AccumulatedEvent { lsn, event, bytes });
         Ok(())
     }
 
@@ -92,10 +108,14 @@ impl ParquetSink {
             if total_rows == 0 {
                 return Ok(());
             }
-            let any_full = inner.buffers.values().any(|v| v.len() >= self.max_rows);
-            if !any_full && elapsed < self.flush_interval {
+            // Total rows across tables, not per table: many tables each
+            // just under max_rows must not multiply the buffer. The byte
+            // budget bounds what row count cannot (large rows).
+            let full = total_rows >= self.max_rows || inner.buffered_bytes >= self.max_buffer_bytes;
+            if !full && elapsed < self.flush_interval {
                 return Ok(());
             }
+            inner.buffered_bytes = 0;
             std::mem::take(&mut inner.buffers)
         };
         self.flush_buffers(buffers)
@@ -104,6 +124,7 @@ impl ParquetSink {
     fn flush_all(&self) -> Result<()> {
         let buffers = {
             let mut inner = self.inner.lock().unwrap();
+            inner.buffered_bytes = 0;
             std::mem::take(&mut inner.buffers)
         };
         self.flush_buffers(buffers)
@@ -145,6 +166,13 @@ impl ParquetSink {
 
     fn rebuffer(&self, pending: Vec<((String, String), Vec<AccumulatedEvent>)>) {
         let mut inner = self.inner.lock().unwrap();
+        inner.buffered_bytes = inner.buffered_bytes.saturating_add(
+            pending
+                .iter()
+                .flat_map(|(_, events)| events)
+                .map(|e| e.bytes)
+                .sum(),
+        );
         for (key, mut events) in pending {
             // Rebuffered events are older than anything accumulated while
             // the flush ran; keep them first.
@@ -164,7 +192,7 @@ impl WalSink for ParquetSink {
         let event: WalEvent = serde_json::from_str(event_json)
             .with_context(|| "Failed to parse WAL event JSON in parquet sink")?;
         let lsn = _env.get(PGX_LSN).cloned().unwrap_or_default();
-        self.accumulate(event, lsn)?;
+        self.accumulate(event, lsn, event_json.len())?;
         self.maybe_flush()
     }
 
@@ -321,14 +349,19 @@ fn flush_table(
         let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)
             .context("Failed to create RecordBatch")?;
 
-        let file_name = format!(
-            "part-{}-{}.parquet",
-            now.format("%Y%m%d%H%M%S%3f"),
-            Uuid::new_v4().to_string().split('-').next().unwrap()
-        );
+        // Write to a temp name and rename into place only after the
+        // writer closed and the file is fsynced: the session acks past
+        // these rows once flush returns Ok, so a crash mid-write must
+        // not leave a partial .parquet that readers treat as a batch,
+        // and the renamed file must survive power loss. The full uuid
+        // keeps concurrent writers (and same-millisecond flushes) from
+        // truncating each other's file.
+        let unique = Uuid::new_v4();
+        let file_name = format!("part-{}-{}.parquet", now.format("%Y%m%d%H%M%S%3f"), unique);
         let file_path = part_dir.join(&file_name);
-        let file = File::create(&file_path)
-            .with_context(|| format!("Failed to create parquet file: {}", file_path.display()))?;
+        let tmp_path = part_dir.join(format!(".{file_name}.tmp-{unique}"));
+        let file = File::create_new(&tmp_path)
+            .with_context(|| format!("Failed to create parquet file: {}", tmp_path.display()))?;
 
         let parquet_compression = match compression {
             "zstd" => ParquetCompression::ZSTD(ZstdLevel::try_new(3).unwrap_or_default()),
@@ -338,12 +371,33 @@ fn flush_table(
         let props = WriterProperties::builder()
             .set_compression(parquet_compression)
             .build();
-        let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))
-            .context("Failed to create ArrowWriter")?;
-        writer
-            .write(&batch)
-            .context("Failed to write RecordBatch to parquet")?;
-        writer.close().context("Failed to close parquet writer")?;
+        let write_result = (|| -> Result<()> {
+            // ArrowWriter::close consumes the file and returns metadata,
+            // so keep a cloned handle for the fsync.
+            let sync_handle = file.try_clone().context("Failed to clone parquet file")?;
+            let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))
+                .context("Failed to create ArrowWriter")?;
+            writer
+                .write(&batch)
+                .context("Failed to write RecordBatch to parquet")?;
+            writer.close().context("Failed to close parquet writer")?;
+            sync_handle
+                .sync_all()
+                .with_context(|| format!("Failed to fsync parquet file: {}", tmp_path.display()))?;
+            std::fs::rename(&tmp_path, &file_path).with_context(|| {
+                format!("Failed to publish parquet file: {}", file_path.display())
+            })?;
+            // Fsync the directory so the rename itself is durable.
+            #[cfg(unix)]
+            File::open(&part_dir)
+                .and_then(|dir| dir.sync_all())
+                .with_context(|| format!("Failed to fsync parquet dir: {}", part_dir.display()))?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_result?;
 
         let row_count = events.len();
         debug!(path = %file_path.display(), rows = row_count, schema = %schema, table = %table, "Wrote parquet file");
@@ -434,6 +488,37 @@ mod tests {
         assert_eq!(ids, ["0/1A2B3C#0", "0/1A2B3C#0"]);
     }
 
+    /// Flush publishes atomically (tmp + fsync + rename): after a
+    /// successful flush only the final .parquet remains, no temp file
+    /// a reader could mistake for a batch.
+    #[tokio::test]
+    async fn flush_publishes_atomically_without_temp_files() {
+        fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sink = ParquetSink::new(&ParquetArgs {
+            output_dir: dir.path().to_string_lossy().into_owned(),
+            max_rows: 100,
+            flush_interval: 3600,
+            compression: "none".to_string(),
+        });
+        let env = HashMap::from([(PGX_LSN.to_string(), "0/2A".to_string())]);
+        sink.send_wal(&insert_json("0/2A#0"), &env).await.unwrap();
+        sink.flush().await.unwrap();
+        let mut files = Vec::new();
+        collect(dir.path(), &mut files);
+        assert_eq!(files.len(), 1, "only the published file: {files:?}");
+        assert_eq!(files[0].extension().unwrap(), "parquet");
+    }
+
     /// Buffered events are not durable: the session ack must stay capped
     /// at the last flushed position until a flush empties the buffers.
     #[tokio::test]
@@ -483,5 +568,29 @@ mod tests {
             !find_parquet(dir.path()).as_os_str().is_empty(),
             "rebuffered event is written by the retry flush"
         );
+    }
+
+    /// Row count and flush interval alone do not bound memory (large
+    /// rows, many tables): reaching the byte budget flushes even when
+    /// neither trigger is near.
+    #[tokio::test]
+    async fn byte_budget_flushes_before_row_or_time_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = insert_json("0/2A#0");
+        let sink = ParquetSink::new(&ParquetArgs {
+            output_dir: dir.path().to_string_lossy().into_owned(),
+            max_rows: 100_000,
+            flush_interval: 3600,
+            compression: "none".to_string(),
+        })
+        .with_max_buffer_bytes(json.len());
+        let env = HashMap::from([(PGX_LSN.to_string(), "0/2A".to_string())]);
+        sink.send_wal(&json, &env).await.unwrap();
+        assert_eq!(
+            sink.durable_lsn(),
+            None,
+            "byte budget reached: flushed without waiting for rows/time"
+        );
+        assert!(!find_parquet(dir.path()).as_os_str().is_empty());
     }
 }

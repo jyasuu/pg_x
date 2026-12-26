@@ -63,8 +63,11 @@ pub(crate) fn extra_ca_pem() -> anyhow::Result<Option<(String, Vec<u8>)>> {
     match extra_ca_path() {
         None => Ok(None),
         Some(path) => {
-            let pem = std::fs::read(&path)
-                .map_err(|e| anyhow::anyhow!("TLS CA bundle {path}: cannot read: {e}"))?;
+            let pem = crate::utils::fs::read_capped(
+                std::path::Path::new(&path),
+                crate::utils::fs::OPERATOR_FILE_CAP,
+            )
+            .map_err(|e| anyhow::anyhow!("TLS CA bundle {path}: cannot read: {e}"))?;
             Ok(Some((path, pem)))
         }
     }
@@ -93,15 +96,65 @@ pub fn http_client(timeout: std::time::Duration) -> anyhow::Result<reqwest::Clie
     let identity = match identity {
         None => None,
         Some((cert_path, key_path)) => {
-            let cert = std::fs::read(&cert_path).map_err(|e| {
-                anyhow::anyhow!("TLS client certificate {cert_path}: cannot read: {e}")
-            })?;
-            let key = std::fs::read(&key_path)
-                .map_err(|e| anyhow::anyhow!("TLS client key {key_path}: cannot read: {e}"))?;
+            let cert = crate::utils::fs::read_capped(
+                std::path::Path::new(&cert_path),
+                crate::utils::fs::OPERATOR_FILE_CAP,
+            )
+            .map_err(|e| anyhow::anyhow!("TLS client certificate {cert_path}: cannot read: {e}"))?;
+            let key = crate::utils::fs::read_capped(
+                std::path::Path::new(&key_path),
+                crate::utils::fs::OPERATOR_FILE_CAP,
+            )
+            .map_err(|e| anyhow::anyhow!("TLS client key {key_path}: cannot read: {e}"))?;
             Some((cert_path, cert, key))
         }
     };
     http_client_with_ca(timeout, extra_ca_pem()?, identity)
+}
+
+/// Read an HTTP response body with a hard byte cap. `Response::text()`
+/// and `.json()` buffer without bound, so a broken or hostile endpoint
+/// streaming an endless body could grow this process until OOM even
+/// though every request already has a timeout (a fast sender fills
+/// memory well inside 30s). Every response body in the binary is read
+/// through here or [`read_text_truncated`] so the cap cannot drift.
+#[cfg(any(feature = "elasticsearch", feature = "embed", feature = "mcp"))]
+pub async fn read_body_capped(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = response.content_length() {
+        if len > cap as u64 {
+            anyhow::bail!("HTTP response body of {len} bytes exceeds {cap}-byte cap");
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > cap {
+            anyhow::bail!("HTTP response body exceeds {cap}-byte cap");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Like [`read_body_capped`] but for error-message bodies: keep the
+/// first `cap` bytes and drop the rest instead of failing, since the
+/// status code already carries the failure. Never returns an error;
+/// a read failure yields whatever arrived.
+#[cfg(any(feature = "elasticsearch", feature = "embed"))]
+pub async fn read_text_truncated(mut response: reqwest::Response, cap: usize) -> String {
+    let mut body = Vec::new();
+    while body.len() < cap {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = (cap - body.len()).min(chunk.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 #[cfg(any(
@@ -257,10 +310,16 @@ fn env_first(names: &[&str]) -> Option<String> {
 pub(crate) fn pgx_identity_paths() -> anyhow::Result<Option<(String, String)>> {
     let identity = resolve_identity(env_first(&["PGX_TLS_CERT"]), env_first(&["PGX_TLS_KEY"]))?;
     if let Some((cert, key)) = &identity {
-        std::fs::read(cert)
-            .map_err(|e| anyhow::anyhow!("TLS client certificate {cert}: cannot read: {e}"))?;
-        std::fs::read(key)
-            .map_err(|e| anyhow::anyhow!("TLS client key {key}: cannot read: {e}"))?;
+        crate::utils::fs::read_capped(
+            std::path::Path::new(cert),
+            crate::utils::fs::OPERATOR_FILE_CAP,
+        )
+        .map_err(|e| anyhow::anyhow!("TLS client certificate {cert}: cannot read: {e}"))?;
+        crate::utils::fs::read_capped(
+            std::path::Path::new(key),
+            crate::utils::fs::OPERATOR_FILE_CAP,
+        )
+        .map_err(|e| anyhow::anyhow!("TLS client key {key}: cannot read: {e}"))?;
     }
     Ok(identity)
 }
@@ -277,9 +336,11 @@ pub(crate) fn broker_p12_identity() -> anyhow::Result<Option<(Vec<u8>, String)>>
     match env_first(&["PGX_TLS_P12"]) {
         None => Ok(None),
         Some(path) => {
-            let der = std::fs::read(&path).map_err(|e| {
-                anyhow::anyhow!("TLS client PKCS#12 bundle {path}: cannot read: {e}")
-            })?;
+            let der = crate::utils::fs::read_capped(
+                std::path::Path::new(&path),
+                crate::utils::fs::OPERATOR_FILE_CAP,
+            )
+            .map_err(|e| anyhow::anyhow!("TLS client PKCS#12 bundle {path}: cannot read: {e}"))?;
             let password = std::env::var("PGX_TLS_P12_PASSWORD").unwrap_or_default();
             Ok(Some((der, password)))
         }
@@ -362,15 +423,20 @@ pub fn client_config() -> anyhow::Result<rustls::ClientConfig> {
     match identity {
         None => Ok(builder.with_no_client_auth()),
         Some((cert_path, key_path)) => {
-            let cert_pem = std::fs::read_to_string(&cert_path).map_err(|e| {
-                anyhow::anyhow!("TLS client certificate {cert_path}: cannot read: {e}")
-            })?;
+            let cert_pem = crate::utils::fs::read_text_capped(
+                std::path::Path::new(&cert_path),
+                crate::utils::fs::OPERATOR_FILE_CAP,
+            )
+            .map_err(|e| anyhow::anyhow!("TLS client certificate {cert_path}: cannot read: {e}"))?;
             let chain = parse_pem_certs(&cert_pem, &cert_path)?
                 .into_iter()
                 .map(rustls::pki_types::CertificateDer::from)
                 .collect();
-            let key_pem = std::fs::read_to_string(&key_path)
-                .map_err(|e| anyhow::anyhow!("TLS client key {key_path}: cannot read: {e}"))?;
+            let key_pem = crate::utils::fs::read_text_capped(
+                std::path::Path::new(&key_path),
+                crate::utils::fs::OPERATOR_FILE_CAP,
+            )
+            .map_err(|e| anyhow::anyhow!("TLS client key {key_path}: cannot read: {e}"))?;
             let key = parse_private_key_pem(&key_pem, &key_path)?;
             builder
                 .with_client_auth_cert(chain, key)
@@ -551,5 +617,46 @@ mod tests {
                 .to_string();
             assert!(err.contains("ca.pem"), "error names the bundle: {err}");
         }
+    }
+
+    #[cfg(any(feature = "elasticsearch", feature = "embed"))]
+    #[tokio::test]
+    async fn capped_body_read_bounds_chunked_and_truncates_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Chunked body with no Content-Length: the streaming cap, not
+        // the header check, has to stop it.
+        async fn serve(payload: Vec<u8>) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let head =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                for chunk in payload.chunks(8192) {
+                    let frame = format!("{:x}\r\n", chunk.len());
+                    if sock.write_all(frame.as_bytes()).await.is_err()
+                        || sock.write_all(chunk).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+            format!("http://{addr}/")
+        }
+        let client = reqwest::Client::new();
+        let url = serve(vec![b'x'; 100_000]).await;
+        let resp = client.get(&url).send().await.unwrap();
+        assert!(super::read_body_capped(resp, 1024).await.is_err());
+        let url = serve(vec![b'y'; 100_000]).await;
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(super::read_text_truncated(resp, 1024).await.len(), 1024);
+        let url = serve(b"hello".to_vec()).await;
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(super::read_body_capped(resp, 1024).await.unwrap(), b"hello");
     }
 }

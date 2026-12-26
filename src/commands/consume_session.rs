@@ -11,7 +11,9 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 use crate::consumer::dedupe::{spawn_dedup_sweeper, DedupCache};
-use crate::consumer::r#trait::{BrokerMessage, ConsumeSink, Consumer, DeliveryTag, RecvOutcome};
+use crate::consumer::r#trait::{
+    ConsumeSink, Consumer, DeliveryTag, RecvOutcome, MAX_BROKER_MESSAGE_BYTES,
+};
 use crate::dlq::{deliver_with_retry, DeliveryOutcome, DlqRecord, DlqStore, RetryPolicy};
 use crate::downstream::contract::ContractMessage;
 use crate::graphql::query::{NamedQuery, QueryLoader};
@@ -121,7 +123,7 @@ impl ConsumeSession {
         let mut session_failed = false;
 
         let processing_result: Result<()> = loop {
-            let maybe_msg: Option<BrokerMessage> = tokio::select! {
+            let maybe_msg: Option<RecvOutcome> = tokio::select! {
                 biased;
 
                 _ = shutdown.wait() => {
@@ -131,7 +133,9 @@ impl ConsumeSession {
 
                 outcome = consumer.recv() => {
                     match outcome {
-                        Ok(RecvOutcome::Message(m)) => Some(m),
+                        Ok(outcome @ (RecvOutcome::Message(_) | RecvOutcome::Oversize(_))) => {
+                            Some(outcome)
+                        }
                         Ok(RecvOutcome::Closed) => {
                             warn!("Consumer ended — no more messages (channel may be closed by broker)");
                             session_failed = true;
@@ -147,7 +151,45 @@ impl ConsumeSession {
             };
 
             let msg = match maybe_msg {
-                Some(m) => m,
+                Some(RecvOutcome::Message(m)) => m,
+                Some(RecvOutcome::Oversize(over)) => {
+                    // Poison by size: settle through the parse-stage policy
+                    // without ever materializing the body. The DLQ record
+                    // carries only a size note — replaying it is a no-op
+                    // marker for the operator, not the lost payload.
+                    let message = format!(
+                        "Broker message exceeds {} byte cap ({} bytes, topic={})",
+                        MAX_BROKER_MESSAGE_BYTES, over.size, over.topic
+                    );
+                    let record = self.dlq_record(
+                        "oversize",
+                        &over.topic,
+                        None,
+                        over.message_id.as_deref(),
+                        Value::String(format!(
+                            "<oversized broker message: {} bytes, body not retained>",
+                            over.size
+                        )),
+                        0,
+                        &message,
+                    );
+                    if let Err(e) = fail(
+                        &self.on_error,
+                        consumer,
+                        over.delivery_tag,
+                        ErrorStage::Parse,
+                        &message,
+                        anyhow!(message.clone()),
+                        self.dlq.as_ref(),
+                        record,
+                    )
+                    .await
+                    {
+                        break Err(e);
+                    }
+                    continue;
+                }
+                Some(RecvOutcome::Closed) => unreachable!(),
                 None if session_failed => break Ok(()),
                 None => unreachable!(),
             };
@@ -523,6 +565,7 @@ mod error_policy_seam_tests {
     // settle protocol each failure stage × error mode produces: nack with or
     // without requeue, and the resulting session outcome.
     use super::*;
+    use crate::consumer::r#trait::BrokerMessage;
     use crate::graphql::query::{FieldSelection, NamedQuery, QueryLoader};
     use async_trait::async_trait;
     use serde_json::{json, Value};
@@ -531,7 +574,7 @@ mod error_policy_seam_tests {
     use tokio::sync::watch;
 
     struct ScriptedConsumer {
-        queue: Mutex<VecDeque<BrokerMessage>>,
+        queue: Mutex<VecDeque<RecvOutcome>>,
         nacks: Mutex<Vec<(DeliveryTag, bool)>>,
         acks: Mutex<Vec<DeliveryTag>>,
     }
@@ -548,7 +591,6 @@ mod error_policy_seam_tests {
                 .lock()
                 .unwrap()
                 .pop_front()
-                .map(RecvOutcome::Message)
                 .unwrap_or(RecvOutcome::Closed))
         }
 
@@ -669,7 +711,7 @@ mod error_policy_seam_tests {
 
     fn scripted(messages: Vec<BrokerMessage>) -> ScriptedConsumer {
         ScriptedConsumer {
-            queue: Mutex::new(VecDeque::from(messages)),
+            queue: Mutex::new(messages.into_iter().map(RecvOutcome::Message).collect()),
             nacks: Mutex::new(Vec::new()),
             acks: Mutex::new(Vec::new()),
         }
@@ -817,6 +859,67 @@ mod error_policy_seam_tests {
         );
         let (exit, nacks) = run_session(sess, scripted(vec![msg(7, "not-json")])).await;
 
+        assert_eq!(nacks, vec![(DeliveryTag::from_u64(7), true)]);
+        assert!(matches!(exit, SessionExit::Fatal(_)));
+    }
+
+    fn oversize(tag: u64) -> RecvOutcome {
+        RecvOutcome::Oversize(crate::consumer::r#trait::OversizeMessage {
+            topic: "events".to_string(),
+            size: MAX_BROKER_MESSAGE_BYTES + 1,
+            message_id: Some("big-1".to_string()),
+            delivery_tag: DeliveryTag::from_u64(tag),
+        })
+    }
+
+    #[tokio::test]
+    async fn lenient_discards_oversize_and_continues() {
+        // Oversize settles as parse-stage poison (nack, no requeue — a
+        // requeue would redeliver the same unprocessable body forever)
+        // and the next message is still processed and acked.
+        let sess = session(
+            ConsumeQueryMode::Simple,
+            ConsumeErrorMode::Lenient,
+            Arc::new(OkSink),
+            Arc::new(OkCompose),
+        );
+        let consumer = ScriptedConsumer {
+            queue: Mutex::new(VecDeque::from(vec![
+                oversize(7),
+                RecvOutcome::Message(msg(8, "{}")),
+            ])),
+            nacks: Mutex::new(Vec::new()),
+            acks: Mutex::new(Vec::new()),
+        };
+        let (tx, rx) = watch::channel(false);
+        let _tx = tx;
+        let mut shutdown = Shutdown::from_receiver(rx);
+        let exit = sess.run(&consumer, &mut shutdown).await;
+        assert!(matches!(exit, SessionExit::ReconnectAfterHealthy));
+        assert_eq!(
+            *consumer.nacks.lock().unwrap(),
+            vec![(DeliveryTag::from_u64(7), false)]
+        );
+        assert_eq!(
+            *consumer.acks.lock().unwrap(),
+            vec![DeliveryTag::from_u64(8)]
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_oversize_aborts_and_requeues() {
+        let sess = session(
+            ConsumeQueryMode::Simple,
+            ConsumeErrorMode::Strict,
+            Arc::new(OkSink),
+            Arc::new(OkCompose),
+        );
+        let consumer = ScriptedConsumer {
+            queue: Mutex::new(VecDeque::from(vec![oversize(7)])),
+            nacks: Mutex::new(Vec::new()),
+            acks: Mutex::new(Vec::new()),
+        };
+        let (exit, nacks) = run_session(sess, consumer).await;
         assert_eq!(nacks, vec![(DeliveryTag::from_u64(7), true)]);
         assert!(matches!(exit, SessionExit::Fatal(_)));
     }

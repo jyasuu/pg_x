@@ -20,14 +20,14 @@ tokio = { version = "1", default-features = false, features = ["macros", "rt-mul
 
 # TLS for the control-plane connection (optional)
 tokio-postgres-rustls = { version = "0.14", optional = true }
-rustls = { version = "0.23", optional = true }
+rustls = { version = "0.23", features = ["ring"], optional = true }
 webpki-roots = { version = "1", optional = true }
 
 # TLS for the replication stream (optional, shares `tls` feature)
 tokio-rustls = { version = "0.26", optional = true }
 
 # Excel output (optional; not in default features)
-rust_xlsxwriter = { version = "0.107", optional = true }
+rust_xlsxwriter = { version = "0.107", optional = true, features = ["constant_memory"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -103,9 +103,12 @@ async-nats = { version = "0.53", default-features = false, features = ["jetstrea
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 tracing = "0.1.44"
 
-# async-memcached uses UnixStream (Unix-only).
+# async-memcached uses UnixStream (Unix-only). libc is for the
+# SIGPIPE disposition reset in main.rs; already in the tree
+# transitively, naming it directly adds no package.
 [target.'cfg(unix)'.dependencies]
 async-memcached = { version = "0.11", optional = true }
+libc = "0.2"
 
 
 [features]
@@ -135,3 +138,13 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+# Size-graded variant for footprint-sensitive deployments:
+# `cargo build --profile release-small`. Measured 2026-12-25 on the
+# minimal build: 5,875,736 -> 4,485,456 bytes (-24%) at a measured
+# pipeline cost (see docs/footprint.md). The default release profile
+# stays opt-level 3; panic stays unwind (a panicking task must not
+# take the whole process down with it).
+[profile.release-small]
+inherits = "release"
+opt-level = "s"

@@ -46,18 +46,28 @@ impl QueryLoader {
     /// Load all `.graphql` query files from `~/.pgx/queries/`.
     pub fn load(schema: &SchemaRegistry) -> Result<Self> {
         let queries_dir = Self::queries_dir()?;
+        Self::load_from_dir_budgeted(&queries_dir, schema, crate::utils::fs::DirBudget::new())
+    }
+
+    fn load_from_dir_budgeted(
+        queries_dir: &std::path::Path,
+        schema: &SchemaRegistry,
+        mut budget: crate::utils::fs::DirBudget,
+    ) -> Result<Self> {
         let mut queries = HashMap::new();
 
         if !queries_dir.exists() {
             return Ok(Self { queries });
         }
 
-        for entry in std::fs::read_dir(&queries_dir).context("Cannot read queries directory")? {
+        for entry in std::fs::read_dir(queries_dir).context("Cannot read queries directory")? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "graphql") {
-                let content = std::fs::read_to_string(&path)
-                    .with_context(|| format!("Cannot read query file: {}", path.display()))?;
+                let content =
+                    crate::utils::fs::read_text_capped(&path, crate::utils::fs::OPERATOR_FILE_CAP)
+                        .with_context(|| format!("Cannot read query file: {}", path.display()))?;
+                budget.charge(&path, content.len())?;
                 let name = path
                     .file_stem()
                     .and_then(|s| s.to_str())

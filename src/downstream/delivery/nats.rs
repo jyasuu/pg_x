@@ -51,9 +51,12 @@ pub struct Nats {
 
 impl Nats {
     pub async fn connect(url: &str) -> Result<Self> {
-        let client = connect_nats(url)
-            .await
-            .with_context(|| format!("Failed to connect to NATS at {url}"))?;
+        let client = connect_nats(url).await.with_context(|| {
+            format!(
+                "Failed to connect to NATS at {}",
+                crate::utils::db::redact_url(url)
+            )
+        })?;
         let jetstream = async_nats::jetstream::new(client.clone());
 
         Ok(Self {

@@ -75,21 +75,21 @@ async fn validate(
     let config = Config::load()?;
 
     // 1. Load schema type definitions
-    println!("Loading schema from: {}", schema_dir.display());
+    crate::println_or_exit!("Loading schema from: {}", schema_dir.display());
     let schema = SchemaRegistry::load_from_dir(&schema_dir)?;
-    println!("  Found {} type definitions", schema.types.len());
+    crate::println_or_exit!("  Found {} type definitions", schema.types.len());
 
     // 2. Load resolver config
     let resolvers = &config.resolvers;
-    println!("  Found {} resolver configurations", resolvers.len());
+    crate::println_or_exit!("  Found {} resolver configurations", resolvers.len());
 
     // 3. Load query files
     let queries = QueryLoader::load(&schema)?;
-    println!("  Found {} named query files", queries.queries.len());
+    crate::println_or_exit!("  Found {} named query files", queries.queries.len());
 
     // 4. Verify every selected field has a resolver
     for (qname, query) in &queries.queries {
-        println!("  Validating query '{}'...", qname);
+        crate::println_or_exit!("  Validating query '{}'...", qname);
         validate_selection(&query.selection, resolvers, qname)?;
     }
 
@@ -119,7 +119,7 @@ async fn validate(
         }
     }
 
-    println!("✓ All validations passed");
+    crate::println_or_exit!("✓ All validations passed");
     Ok(())
 }
 
@@ -211,11 +211,11 @@ async fn run_query(
     };
 
     if let Some(path) = &args.output {
-        std::fs::write(path, &json_str)
+        write_output(path, &json_str)
             .with_context(|| format!("Cannot write output to: {}", path.display()))?;
-        println!("Wrote {} to {}", human_size(json_str.len()), path.display());
+        crate::println_or_exit!("Wrote {} to {}", human_size(json_str.len()), path.display());
     } else {
-        println!("{}", json_str);
+        crate::println_or_exit!("{}", json_str);
     }
 
     Ok(())
@@ -237,5 +237,37 @@ fn human_size(bytes: usize) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Publish `--output` atomically, like the export writers: a direct
+/// `fs::write` truncates the previous result up front, so a failure
+/// mid-write destroys it and leaves a partial file readers treat as
+/// the complete result.
+fn write_output(path: &std::path::Path, contents: &str) -> Result<()> {
+    Ok(crate::utils::fs::write_atomically(path, |tmp| {
+        std::fs::write(tmp, contents)
+    })?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_write_replaces_atomically_without_temp_files() {
+        let dir = std::env::temp_dir().join(format!("pgx-graphql-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("result.json");
+        std::fs::write(&path, "previous").unwrap();
+        write_output(&path, "{\"ok\":true}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"ok\":true}");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("pgx-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

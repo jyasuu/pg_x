@@ -60,7 +60,18 @@ bugs — but they are easy to get wrong, so they are stated plainly:
   flags, environment, or `~/.pgx/config.toml`. Protect that file like a
   password file, prefer environment/secret management over committing
   real credentials, and note that URLs passed as CLI flags are visible
-  in the process list. Connection errors redact URL passwords in logs.
+  in the process list. `pgx profiles add/edit/delete` writes that file
+  atomically at mode `0600` (Unix); a pre-existing file keeps its mode
+  until the next profile write replaces it. Connection errors, log
+  lines, and `profiles list/show` / `doctor` output redact URL
+  passwords (and `api_key`/`token`/`secret` query parameters), the
+  top-level exit error chain and panic messages are redacted the
+  same way, every tracing log line passes through a central
+  redacting writer before reaching stderr (so a call site logging a
+  library error verbatim cannot leak an embedded credential URL),
+  direct stderr prints outside tracing (doctor errors, MCP OIDC
+  issuer/JWKS messages) redact the same way, and
+  `profiles show` prints only the sink kind, never sink settings.
 - **Shell sink**: `--sink shell` / `dlq replay shell` execute the
   operator-supplied command via `sh -c`. Anyone who can set the
   command or the config already has code execution as the `pgx` user;

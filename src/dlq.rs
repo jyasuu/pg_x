@@ -25,7 +25,7 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -259,6 +259,92 @@ pub struct DlqDepth {
     pub oldest_created_at_epoch: Option<i64>,
 }
 
+/// One live record's index entry: display summary plus the byte offset
+/// of its latest line, so listing / selecting records never loads every
+/// payload. Load the full record with [`DlqStore::load`].
+#[derive(Debug, Clone)]
+pub struct DlqIndexEntry {
+    pub id: String,
+    pub created_at: String,
+    pub source: String,
+    pub sink_kind: String,
+    pub sink_target: Option<String>,
+    pub attempts: u32,
+    pub replay_attempts: u32,
+    pub last_error: String,
+    offset: u64,
+    len: u64,
+}
+
+/// Hard cap on one DLQ JSONL line when reading. A legitimate record is
+/// one event payload; 512 MiB is far beyond any sane event while still
+/// bounding what a corrupt or hostile file (e.g. gigabytes with no
+/// newline) can make a reader allocate. Oversized lines count as
+/// corrupt and reading resyncs at the next newline, so one bad line
+/// cannot strand the records after it.
+const MAX_DLQ_LINE_BYTES: usize = 512 * 1024 * 1024;
+
+enum CappedLine {
+    Line(Vec<u8>),
+    Oversized,
+}
+
+/// Read one `\n`-terminated line, allocating at most `cap` bytes for it.
+/// Bytes past the cap are drained without allocation up to the newline.
+fn next_capped_line<R: BufRead>(reader: &mut R, cap: usize) -> std::io::Result<Option<CappedLine>> {
+    Ok(next_capped_line_counted(reader, cap)?.map(|(line, _)| line))
+}
+
+/// Like [`next_capped_line`], plus total bytes consumed from the reader
+/// (line bytes + the newline), so callers can track file offsets.
+fn next_capped_line_counted<R: BufRead>(
+    reader: &mut R,
+    cap: usize,
+) -> std::io::Result<Option<(CappedLine, u64)>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut oversized = false;
+    let mut saw_any = false;
+    let mut consumed: u64 = 0;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(if oversized {
+                Some((CappedLine::Oversized, consumed))
+            } else if saw_any {
+                Some((CappedLine::Line(buf), consumed))
+            } else {
+                None
+            });
+        }
+        saw_any = true;
+        let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos, true),
+            None => (chunk.len(), false),
+        };
+        if !oversized {
+            if buf.len() + take > cap {
+                oversized = true;
+                buf = Vec::new(); // free what we accumulated
+            } else {
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        let n = if done { take + 1 } else { take };
+        consumed += n as u64;
+        reader.consume(n);
+        if done {
+            return Ok(Some((
+                if oversized {
+                    CappedLine::Oversized
+                } else {
+                    CappedLine::Line(buf)
+                },
+                consumed,
+            )));
+        }
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Store
 // ─────────────────────────────────────────────────────────────────────────────
@@ -300,11 +386,10 @@ impl DlqStore {
     pub fn append_if_absent_key(&self, record: &DlqRecord) -> Result<bool> {
         let _guard = self.lock()?;
         if let Some(key) = &record.idempotency_key {
-            let (existing, _) = self.list_locked()?;
-            if existing
-                .iter()
-                .any(|r| r.idempotency_key.as_deref() == Some(key.as_str()))
-            {
+            // Shallow streaming scan (id + key only): this runs on every
+            // redelivery during a sink outage, so it must not load every
+            // live payload the way `list_locked` does.
+            if self.has_live_key_locked(key, MAX_DLQ_LINE_BYTES)? {
                 return Ok(false);
             }
         }
@@ -331,11 +416,46 @@ impl DlqStore {
     }
 
     /// All live records in first-seen order, plus the number of corrupt
-    /// lines skipped (a torn final write after a crash lands here; it is
-    /// reported, never silently treated as a record).
+    /// lines skipped. Test-only: production paths use [`Self::index`]
+    /// plus [`Self::load`] so payloads load only when selected.
+    #[cfg(test)]
     pub fn list(&self) -> Result<(Vec<DlqRecord>, usize)> {
         let _guard = self.lock()?;
         self.list_locked()
+    }
+
+    /// Index live records (summary + line offset) without loading any
+    /// payload, in first-seen order, plus corrupt-line count. Same fold
+    /// semantics as [`Self::list`].
+    pub fn index(&self) -> Result<(Vec<DlqIndexEntry>, usize)> {
+        let _guard = self.lock()?;
+        self.index_locked_capped(MAX_DLQ_LINE_BYTES)
+    }
+
+    /// Load the full record an index entry points at. Fails if the file
+    /// changed under the entry (offset now holds a different record),
+    /// rather than silently returning the wrong payload.
+    pub fn load(&self, entry: &DlqIndexEntry) -> Result<DlqRecord> {
+        let _guard = self.lock()?;
+        self.load_locked(entry)
+    }
+
+    fn load_locked(&self, entry: &DlqIndexEntry) -> Result<DlqRecord> {
+        let mut file = std::fs::File::open(&self.path)
+            .with_context(|| format!("Cannot read DLQ file {}", self.path.display()))?;
+        file.seek(SeekFrom::Start(entry.offset))
+            .with_context(|| format!("Cannot read DLQ file {}", self.path.display()))?;
+        let mut buf = vec![0u8; entry.len as usize];
+        file.read_exact(&mut buf)
+            .with_context(|| format!("DLQ file {} changed since indexing", self.path.display()))?;
+        match serde_json::from_slice::<DlqLine>(&buf) {
+            Ok(DlqLine::Record { record }) if record.id == entry.id => Ok(*record),
+            _ => anyhow::bail!(
+                "DLQ file {} changed since indexing (record {} no longer at its offset); re-run",
+                self.path.display(),
+                entry.id
+            ),
+        }
     }
 
     /// Count live records without loading payloads: stream the JSONL
@@ -347,6 +467,10 @@ impl DlqStore {
     /// (or being blocked by) a writer for up to the lock timeout.
     /// A missing file is depth zero, not an error.
     pub fn depth(&self) -> Result<DlqDepth> {
+        self.depth_capped(MAX_DLQ_LINE_BYTES)
+    }
+
+    fn depth_capped(&self, max_line_bytes: usize) -> Result<DlqDepth> {
         #[derive(Deserialize)]
         struct DepthLine {
             kind: String,
@@ -372,13 +496,23 @@ impl DlqStore {
         };
         let mut live: HashMap<String, Option<i64>> = HashMap::new();
         let mut corrupt = 0u64;
-        for line in std::io::BufReader::new(file).lines() {
-            let line =
-                line.with_context(|| format!("Cannot read DLQ file {}", self.path.display()))?;
-            if line.trim().is_empty() {
+        let mut reader = std::io::BufReader::new(file);
+        while let Some(line) = next_capped_line(&mut reader, max_line_bytes)
+            .with_context(|| format!("Cannot read DLQ file {}", self.path.display()))?
+        {
+            let line = match line {
+                CappedLine::Line(bytes) => bytes,
+                // Oversized lines are corrupt for gauge purposes; the
+                // reader has already resynced to the next line.
+                CappedLine::Oversized => {
+                    corrupt += 1;
+                    continue;
+                }
+            };
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
-            match serde_json::from_str::<DepthLine>(&line) {
+            match serde_json::from_slice::<DepthLine>(&line) {
                 Ok(DepthLine {
                     kind,
                     record: Some(record),
@@ -410,9 +544,9 @@ impl DlqStore {
     /// Returns how many live records were removed.
     pub fn purge(&self) -> Result<usize> {
         let _guard = self.lock()?;
-        let (records, _) = self.list_locked()?;
+        let (entries, _) = self.index_locked_capped(MAX_DLQ_LINE_BYTES)?;
         self.rewrite_locked(&[])?;
-        Ok(records.len())
+        Ok(entries.len())
     }
 
     /// Async wrapper: the fsync must not block a runtime worker thread.
@@ -432,37 +566,181 @@ impl DlqStore {
 
     // ── internals (callers hold the lock) ───────────────────────────────────
 
+    #[cfg(test)]
     fn list_locked(&self) -> Result<(Vec<DlqRecord>, usize)> {
-        if !self.path.exists() {
-            return Ok((Vec::new(), 0));
+        self.list_locked_capped(MAX_DLQ_LINE_BYTES)
+    }
+
+    #[cfg(test)]
+    fn list_locked_capped(&self, max_line_bytes: usize) -> Result<(Vec<DlqRecord>, usize)> {
+        let (entries, corrupt) = self.index_locked_capped(max_line_bytes)?;
+        let mut records = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            records.push(self.load_locked(entry)?);
         }
-        let raw = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("Cannot read DLQ file {}", self.path.display()))?;
+        Ok((records, corrupt))
+    }
+
+    /// Fold the log into index entries: shallow-parse each line (payload
+    /// skipped via `IgnoredAny`, never built into a `Value` tree) and
+    /// keep only the summary + offset of each live record's latest line.
+    /// Peak memory is one line plus summaries, however large the DLQ.
+    fn index_locked_capped(&self, max_line_bytes: usize) -> Result<(Vec<DlqIndexEntry>, usize)> {
+        #[derive(Deserialize)]
+        struct IndexLine {
+            kind: String,
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
+            record: Option<IndexRecord>,
+        }
+        #[derive(Deserialize)]
+        struct IndexRecord {
+            id: String,
+            // Required-but-unused fields mirror `DlqRecord` so a line
+            // missing them counts corrupt here exactly as in `list`.
+            #[allow(dead_code)]
+            version: u32,
+            created_at: String,
+            #[allow(dead_code)]
+            updated_at: String,
+            source: String,
+            sink_kind: String,
+            #[serde(default)]
+            sink_target: Option<String>,
+            #[allow(dead_code)]
+            payload: serde::de::IgnoredAny,
+            attempts: u32,
+            #[serde(default)]
+            replay_attempts: u32,
+            last_error: String,
+        }
+
+        let file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Cannot read DLQ file {}", self.path.display()))
+            }
+        };
         let mut order: Vec<String> = Vec::new();
-        let mut live: BTreeMap<String, DlqRecord> = BTreeMap::new();
+        let mut live: BTreeMap<String, DlqIndexEntry> = BTreeMap::new();
         let mut corrupt = 0usize;
-        for line in raw.lines() {
-            if line.trim().is_empty() {
+        let mut offset: u64 = 0;
+        let mut reader = std::io::BufReader::new(file);
+        while let Some((line, consumed)) = next_capped_line_counted(&mut reader, max_line_bytes)
+            .with_context(|| format!("Cannot read DLQ file {}", self.path.display()))?
+        {
+            let line_offset = offset;
+            offset += consumed;
+            let line = match line {
+                CappedLine::Line(bytes) => bytes,
+                CappedLine::Oversized => {
+                    corrupt += 1;
+                    continue;
+                }
+            };
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
-            match serde_json::from_str::<DlqLine>(line) {
-                Ok(DlqLine::Record { record }) => {
+            match serde_json::from_slice::<IndexLine>(&line) {
+                Ok(IndexLine {
+                    kind,
+                    record: Some(record),
+                    ..
+                }) if kind == "record" => {
                     if !live.contains_key(&record.id) {
                         order.push(record.id.clone());
                     }
-                    live.insert(record.id.clone(), *record);
+                    live.insert(
+                        record.id.clone(),
+                        DlqIndexEntry {
+                            id: record.id,
+                            created_at: record.created_at,
+                            source: record.source,
+                            sink_kind: record.sink_kind,
+                            sink_target: record.sink_target,
+                            attempts: record.attempts,
+                            replay_attempts: record.replay_attempts,
+                            last_error: record.last_error,
+                            offset: line_offset,
+                            len: line.len() as u64,
+                        },
+                    );
                 }
-                Ok(DlqLine::Tombstone { id, .. }) => {
+                Ok(IndexLine {
+                    kind, id: Some(id), ..
+                }) if kind == "tombstone" => {
                     live.remove(&id);
                 }
-                Err(_) => corrupt += 1,
+                _ => corrupt += 1,
             }
         }
-        let records = order
+        let entries = order
             .into_iter()
             .filter_map(|id| live.remove(&id))
             .collect();
-        Ok((records, corrupt))
+        Ok((entries, corrupt))
+    }
+
+    /// Whether any live record carries `key`, folding the log with a
+    /// shallow parse (record id + idempotency key, tombstones applied)
+    /// so payloads are never loaded. Corrupt/oversized lines are
+    /// skipped, matching `list_locked` semantics: an unreadable line
+    /// cannot prove the key is present, so the caller appends.
+    fn has_live_key_locked(&self, key: &str, max_line_bytes: usize) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct KeyLine {
+            kind: String,
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
+            record: Option<KeyRecord>,
+        }
+        #[derive(Deserialize)]
+        struct KeyRecord {
+            id: String,
+            #[serde(default)]
+            idempotency_key: Option<String>,
+        }
+
+        let file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Cannot read DLQ file {}", self.path.display()))
+            }
+        };
+        let mut live: HashMap<String, Option<String>> = HashMap::new();
+        let mut reader = std::io::BufReader::new(file);
+        while let Some(line) = next_capped_line(&mut reader, max_line_bytes)
+            .with_context(|| format!("Cannot read DLQ file {}", self.path.display()))?
+        {
+            let CappedLine::Line(line) = line else {
+                continue;
+            };
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            match serde_json::from_slice::<KeyLine>(&line) {
+                Ok(KeyLine {
+                    kind,
+                    record: Some(record),
+                    ..
+                }) if kind == "record" => {
+                    live.insert(record.id, record.idempotency_key);
+                }
+                Ok(KeyLine {
+                    kind, id: Some(id), ..
+                }) if kind == "tombstone" => {
+                    live.remove(&id);
+                }
+                _ => {}
+            }
+        }
+        Ok(live.values().any(|k| k.as_deref() == Some(key)))
     }
 
     fn append_line_locked(&self, line: &DlqLine) -> Result<()> {
@@ -526,6 +804,10 @@ impl DlqStore {
     }
 
     fn lock(&self) -> Result<LockGuard<'_>> {
+        self.lock_with_timeout(Duration::from_secs(10))
+    }
+
+    fn lock_with_timeout(&self, timeout: Duration) -> Result<LockGuard<'_>> {
         let guard = self
             .mutex
             .lock()
@@ -547,11 +829,21 @@ impl DlqStore {
             return Ok(LockGuard {
                 _mutex: guard,
                 lock_path: None,
+                token: String::new(),
             });
         }
         ensure_parent_dir(&self.path)?;
         let lock_path = lock_path_for(&self.path);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // Owner identity written into the lock file: pid (for liveness
+        // checks by contenders) plus a per-acquisition token (so Drop
+        // only removes a lock file that is still ours).
+        static LOCK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let token = format!(
+            "{}:{}",
+            std::process::id(),
+            LOCK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let deadline = std::time::Instant::now() + timeout;
         loop {
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
@@ -562,23 +854,31 @@ impl DlqStore {
             }
             match opts.open(&lock_path) {
                 Ok(mut f) => {
-                    let _ = writeln!(f, "{}", std::process::id());
+                    let _ = writeln!(f, "{token}");
                     return Ok(LockGuard {
                         _mutex: guard,
                         lock_path: Some(lock_path),
+                        token,
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Break locks left behind by a crashed process.
-                    if let Ok(meta) = std::fs::metadata(&lock_path) {
-                        if let Ok(modified) = meta.modified() {
-                            if modified.elapsed().unwrap_or_default() > Duration::from_secs(60) {
-                                warn!(lock = %lock_path.display(),
-                                    "Removing stale DLQ lock file");
-                                let _ = std::fs::remove_file(&lock_path);
-                                continue;
-                            }
-                        }
+                    // Break locks left behind by a crashed process, but
+                    // never a live owner's lock: mtime alone is not proof
+                    // of death (a huge DLQ scan or slow fsync can hold
+                    // the lock past any age threshold, and breaking it
+                    // lets append race purge's rename and lose records).
+                    // A dead owner pid breaks immediately; the age rule
+                    // remains only when liveness cannot be determined.
+                    let owner_alive = lock_owner_alive(&lock_path);
+                    let aged = std::fs::metadata(&lock_path)
+                        .and_then(|m| m.modified())
+                        .map(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(60))
+                        .unwrap_or(false);
+                    if owner_alive == Some(false) || (owner_alive.is_none() && aged) {
+                        warn!(lock = %lock_path.display(),
+                            "Removing stale DLQ lock file");
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
                     }
                     if std::time::Instant::now() >= deadline {
                         anyhow::bail!(
@@ -602,13 +902,42 @@ impl DlqStore {
 struct LockGuard<'a> {
     _mutex: std::sync::MutexGuard<'a, ()>,
     lock_path: Option<PathBuf>,
+    token: String,
 }
 
 impl Drop for LockGuard<'_> {
     fn drop(&mut self) {
         if let Some(p) = &self.lock_path {
-            let _ = std::fs::remove_file(p);
+            // Only remove the lock file if it is still ours; if it was
+            // broken as stale and re-acquired by another process,
+            // removing it would unguard that owner's critical section.
+            let ours = std::fs::read_to_string(p)
+                .map(|c| c.trim() == self.token)
+                .unwrap_or(false);
+            if ours {
+                let _ = std::fs::remove_file(p);
+            }
         }
+    }
+}
+
+/// Whether the process named in a DLQ lock file is still alive.
+/// `None` when it cannot be determined (unparsable content, or a
+/// platform without `/proc`); callers then fall back to lock age.
+/// Legacy lock files contain a bare pid, current ones `pid:token`.
+fn lock_owner_alive(lock_path: &Path) -> Option<bool> {
+    let content = std::fs::read_to_string(lock_path).ok()?;
+    let pid: u32 = content.trim().split(':').next()?.parse().ok()?;
+    if pid == std::process::id() {
+        return Some(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some(Path::new(&format!("/proc/{pid}")).exists())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -648,21 +977,9 @@ fn tighten_permissions(path: &Path) {
 }
 
 fn sync_parent_dir(path: &Path) {
-    #[cfg(unix)]
-    {
-        if let Some(parent) = path.parent() {
-            let dir = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            if let Ok(f) = std::fs::File::open(dir) {
-                let _ = f.sync_all();
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+    // Best-effort: the append/rewrite already fsynced the file; a
+    // directory-sync failure must not fail a DLQ write that landed.
+    let _ = crate::utils::fs::sync_parent_dir(path);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -692,6 +1009,20 @@ pub fn sanitize_target(target: &str) -> Option<String> {
 /// Error messages from HTTP/AMQP clients routinely embed the full URL,
 /// including passwords and tokens.
 pub fn redact_secrets(s: &str) -> String {
+    let mut out = redact_secrets_full(s);
+    const MAX: usize = 500;
+    if out.chars().count() > MAX {
+        out = out.chars().take(MAX).collect::<String>() + "…";
+    }
+    out
+}
+
+/// [`redact_secrets`] without the length cap, for operator-facing error
+/// chains where truncating would hide the cause (top-level exit message,
+/// log lines). Library errors (reqwest, lapin, …) routinely embed the
+/// full credential URL in their Display, so any surface printing an
+/// error chain must pass through here.
+pub fn redact_secrets_full(s: &str) -> String {
     let mut out = redact_url_userinfo(s);
     for key in [
         "password",
@@ -708,10 +1039,6 @@ pub fn redact_secrets(s: &str) -> String {
     }
     // Standalone "Bearer <token>" (e.g. an echoed Authorization header).
     out = redact_bearer(&out);
-    const MAX: usize = 500;
-    if out.chars().count() > MAX {
-        out = out.chars().take(MAX).collect::<String>() + "…";
-    }
     out
 }
 
@@ -903,6 +1230,36 @@ mod tests {
         assert!(records.is_empty());
     }
 
+    #[test]
+    fn index_summaries_and_load_latest_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let a = record(json!({"n": 1}));
+        let b = record(json!({"n": 2}));
+        store.append(&a).unwrap();
+        store.append(&b).unwrap();
+        // Update: index must point at the latest line, order preserved.
+        let mut a2 = a.clone();
+        a2.payload = json!({"n": 10});
+        a2.replay_attempts = 2;
+        store.update(&a2).unwrap();
+        store.remove(&b.id).unwrap();
+
+        let (entries, corrupt) = store.index().unwrap();
+        assert_eq!(corrupt, 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, a.id);
+        assert_eq!(entries[0].replay_attempts, 2);
+        let loaded = store.load(&entries[0]).unwrap();
+        assert_eq!(loaded.payload, json!({"n": 10}));
+
+        // A stale entry (file rewritten under it) fails loudly instead
+        // of returning whatever record now sits at the offset.
+        store.purge().unwrap();
+        store.append(&record(json!({"n": 99}))).unwrap();
+        assert!(store.load(&entries[0]).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn file_and_parent_permissions_are_private() {
@@ -932,6 +1289,26 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn redact_secrets_full_masks_chain_without_truncating() {
+        // A top-level anyhow chain as printed on exit: context line plus
+        // a library error embedding the credential URL, longer than the
+        // DLQ 500-char cap. The full variant must mask every secret and
+        // keep the tail (the actual cause) intact.
+        let chain = format!(
+            "Webhook POST failed to http://alice:s3cretPW@127.0.0.1:1/hook?token=tok123\n\nCaused by:\n    error sending request for url (http://127.0.0.1:1/hook?token=tok123): {}\n    amqp://bob:hunter2@broker/vhost Authorization: Bearer abc123",
+            "x".repeat(600)
+        );
+        let out = redact_secrets_full(&chain);
+        for secret in ["s3cretPW", "tok123", "hunter2", "abc123"] {
+            assert!(!out.contains(secret), "leaked {secret}: {out}");
+        }
+        assert!(out.ends_with("Authorization:***"), "{out}");
+        assert!(out.chars().count() > 500, "must not truncate: {out}");
+        // The capped variant still truncates for DLQ storage.
+        assert!(redact_secrets(&chain).chars().count() <= 501);
     }
 
     #[test]
@@ -1080,6 +1457,62 @@ mod tests {
         }
     }
     #[test]
+    fn non_utf8_line_is_one_corrupt_line_not_a_dead_dlq() {
+        // Previously `list` used read_to_string on the whole file, so a
+        // single non-UTF8 corrupt line made every record unreadable and
+        // replay impossible; `depth` errored the same way via lines().
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let a = record(json!(1));
+        let b = record(json!(2));
+        store.append(&a).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(store.path())
+            .unwrap();
+        f.write_all(&[0xff, 0xfe, b'\n']).unwrap();
+        drop(f);
+        store.append(&b).unwrap();
+
+        let (records, corrupt) = store.list().unwrap();
+        assert_eq!(corrupt, 1);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].id, a.id);
+        assert_eq!(records[1].id, b.id);
+        let depth = store.depth().unwrap();
+        assert_eq!(depth.live, 2);
+        assert_eq!(depth.corrupt_lines, 1);
+    }
+
+    #[test]
+    fn oversized_line_counts_corrupt_and_resyncs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let a = record(json!(1));
+        let b = record(json!(2));
+        store.append(&a).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(store.path())
+            .unwrap();
+        // No newline for 8 KiB: with a 1 KiB cap this must be drained,
+        // counted corrupt once, and not swallow the following record.
+        writeln!(f, "{}", "x".repeat(8192)).unwrap();
+        drop(f);
+        store.append(&b).unwrap();
+
+        let (records, corrupt) = store.list_locked_capped(1024).unwrap();
+        assert_eq!(corrupt, 1);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].id, b.id);
+        let depth = store.depth_capped(1024).unwrap();
+        assert_eq!(depth.live, 2);
+        assert_eq!(depth.corrupt_lines, 1);
+        // The shallow key scan resyncs the same way.
+        assert!(!store.has_live_key_locked("nope", 1024).unwrap());
+    }
+
+    #[test]
     fn legacy_dlq_line_without_newer_fields_loads() {
         // Frozen v1 shape before sink_target / idempotency_key /
         // replay_attempts / metadata existed. Upgrading must not strand
@@ -1110,5 +1543,36 @@ mod tests {
         assert_eq!(corrupt, 0);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].id, "future-1");
+    }
+
+    #[test]
+    fn dead_owner_lock_breaks_and_live_owner_lock_is_never_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let lock_path = lock_path_for(store.path());
+
+        // A lock left by a dead process breaks immediately, not after
+        // the old 60s age rule (which the 10s wait could never reach,
+        // so every DLQ op failed for a minute after a crash).
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(&lock_path, "4000000000:0\n").unwrap();
+            let guard = store
+                .lock_with_timeout(Duration::from_millis(500))
+                .expect("dead owner's lock must break");
+            drop(guard);
+            assert!(!lock_path.exists(), "own lock removed on drop");
+        }
+
+        // A live owner's lock is never broken, however old it looks:
+        // breaking it would let append race purge's rename.
+        std::fs::write(&lock_path, format!("{}:other\n", std::process::id())).unwrap();
+        let err = store
+            .lock_with_timeout(Duration::from_millis(200))
+            .err()
+            .expect("live owner's lock must not break");
+        assert!(err.to_string().contains("Timed out waiting"), "{err}");
+        assert!(lock_path.exists(), "live owner's lock untouched");
     }
 }

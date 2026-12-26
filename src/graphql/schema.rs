@@ -78,6 +78,10 @@ impl SchemaRegistry {
     /// Uses a global two-pass across all files: first collect type names for
     /// forward-reference validation, then parse each file's bodies.
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
+        Self::load_from_dir_budgeted(dir, crate::utils::fs::DirBudget::new())
+    }
+
+    fn load_from_dir_budgeted(dir: &Path, mut budget: crate::utils::fs::DirBudget) -> Result<Self> {
         let mut registry = SchemaRegistry::new();
 
         if !dir.exists() {
@@ -93,8 +97,10 @@ impl SchemaRegistry {
             let entry = entry?;
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "graphql") {
-                let content = std::fs::read_to_string(&path)
-                    .with_context(|| format!("Cannot read schema file: {}", path.display()))?;
+                let content =
+                    crate::utils::fs::read_text_capped(&path, crate::utils::fs::OPERATOR_FILE_CAP)
+                        .with_context(|| format!("Cannot read schema file: {}", path.display()))?;
+                budget.charge(&path, content.len())?;
                 collect_type_names(&content, &mut global_type_names);
                 all_sdls.push(content);
             }
@@ -392,5 +398,31 @@ fn tokenize_fields(line: &str) -> Vec<String> {
 impl Default for SchemaRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_dir_scan_is_bounded_by_total_budget() {
+        let dir = std::env::temp_dir().join(format!("pgx-schema-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.graphql"), "type A { id: ID }").unwrap();
+        std::fs::write(dir.join("b.graphql"), "type B { id: ID }").unwrap();
+
+        // Each file is under any per-file cap; the directory total is
+        // what must bound the scan.
+        let err = SchemaRegistry::load_from_dir_budgeted(
+            &dir,
+            crate::utils::fs::DirBudget::with_caps(10, 100),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
+
+        let registry = SchemaRegistry::load_from_dir(&dir).unwrap();
+        assert_eq!(registry.types.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

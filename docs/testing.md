@@ -1,24 +1,26 @@
 # Testing inventory
 
 What the test suite proves, and — just as important — what it does not.
-Counts as of 2026-12-25 (`cargo test --all-features -- --list`).
+Counts as of 2026-12-26 (`cargo test --all-features -- --list`).
 
 ## Shape of the suite
 
-459 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
-integration directory. 456 run by default, 3 are `#[ignore]`d
+531 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
+integration directory. 525 run by default, 6 are `#[ignore]`d
 benchmarks/performance probes (see `docs/benchmarks.md`).
 
 | Area | Tests | What they cover |
 |---|---|---|
-| `commands` | 207 | replicate (filter 28, applier 21, session 13, snapshot/backfill 12, sinks, transforms, metrics, bench), consume (GraphQL mutate sink, sink resolution, embed config, error policy, dedupe ordering), dlq replay, mcp |
-| `replication` | 76 | event JSON + golden-format compatibility (25), client, pgoutput decoder, proto parsing, slot health, LSN math |
-| `utils` | 63 | config parsing (20), session loop, formatting, signal handling, error classification, backoff, credential redaction |
-| `consumer` | 28 | kafka/rabbitmq/nats message handling, kv, message-id, dedupe |
-| `downstream` | 37 | ES bulk buffer incl. confirmed-push ack semantics (8), webhook/kafka/elasticsearch/shell delivery key propagation, webhook blackhole timeout, shell hanging-command timeout |
-| `embed` | 20 | template rendering, wire formats |
-| `graphql` | 17 | batching, connection pool, executor, query building |
-| `dlq` | 10 | JSONL store: append/update/tombstone folding, depth scan, corrupt lines |
+| `commands` | 221 | replicate 117 (filter 28, applier 22, session 15, sinks 13, snapshot/backfill 12, transforms, metrics, bench), consume 58 + consume_session 16 (GraphQL mutate sink, sink resolution, embed config, error policy, dedupe ordering), dlq replay 15, mcp 8, listen/profiles/psql |
+| `replication` | 82 | event JSON + golden-format compatibility (25), client, pgoutput decoder, proto parsing, slot health, LSN math |
+| `utils` | 81 | config parsing (21), session loop, formatting, signal handling, error classification, backoff, credential redaction, bounded file/probe helpers |
+| `consumer` | 33 | kafka/rabbitmq/nats message handling, kv, message-id, dedupe |
+| `downstream` | 47 | ES bulk buffer incl. confirmed-push ack semantics, raw-document push and typed `_bulk` response parsing with Value fallback (15), webhook/kafka/elasticsearch/shell delivery key propagation, webhook blackhole timeout, shell hanging-command timeout |
+| `embed` | 23 | template rendering, wire formats |
+| `graphql` | 22 | batching, connection pool, executor, query building |
+| `dlq` | 15 | JSONL store: append/update/tombstone folding, depth scan, corrupt lines, index summaries + offset load |
+| `panic_hook_tests` | 2 | panic message credential redaction |
+| `sigpipe_tests` | 4 | one-shot SIGPIPE reset vs streaming keep-ignored, help/version write-failure exit, psql -c vs connection -c |
 | `tests` | 1 | crate-level smoke |
 
 Mock-server tests (real TCP, fake downstream): Elasticsearch bulk
@@ -49,10 +51,12 @@ mean they executed:
 | `applier_reconnects_after_backend_termination_and_bounds_lock_wait` | `PGX_TEST_TARGET_URL` | Postgres sink applier reconnects after backend termination; lock wait bounded |
 | `mutate_sink_reconnects_after_backend_termination` | `PGX_TEST_TARGET_URL` | graphql-mutate sink reconnects after backend termination, cache invalidated |
 | `pool_reconnects_after_backend_termination` | `PGX_TEST_TARGET_URL` | GraphQL query pool slot reconnects after backend termination, cache invalidated |
+| `query_rowset_capped_env_gated` | `PGX_TEST_TARGET_URL` | `query`/`export --limit` enforced while streaming, connection reusable after early stop |
+| `pool_result_cap_env_gated` | `PGX_TEST_TARGET_URL` | GraphQL resolver result row/byte cap fails loud, pooled connection reusable after refusal |
 
-The seven PostgreSQL tests are wired into the CI `integration` job,
+The nine PostgreSQL tests are wired into the CI `integration` job,
 which sets both URL env vars against its PostgreSQL service container
-and asserts exactly 7 passed, so a renamed test cannot silently drop
+and asserts exactly 9 passed, so a renamed test cannot silently drop
 out of the filter. The three broker replay tests plus the RabbitMQ
 publisher-confirm test are wired the same way against the
 RabbitMQ/Elasticsearch service containers and the NATS container the
@@ -245,16 +249,27 @@ of them skipped vacuously).
 - **Fuzzing / soak**: protocol parsing has a deterministic mutation
   sweep (every truncation of valid pgoutput/CopyData/DataRow messages
   plus 20k seeded byte mutations must error, never panic; hostile wire
-  counts are rejected before allocation), but no coverage-guided
-  fuzzing. `scripts/soak_pg.sh` is the long-run harness (sustained
+  counts are rejected before allocation; backend-message framing
+  rejects hostile lengths from the header alone, and SCRAM
+  server-first/server-final parsing has its own mutation sweep plus a
+  hard cap on the server-chosen iteration count), but no
+  coverage-guided fuzzing (needs a nightly toolchain + cargo-fuzz,
+  neither present in the dev environment; the deterministic sweeps
+  cover the known corpus neighbourhood). `scripts/soak_pg.sh` is the long-run harness (sustained
   writes, RSS + slot-lag sampling, completeness / single-session /
   drained-lag assertions, RSS-growth budget asserted on runs
   >= 300s); CI runs only its 60s smoke form. A local 600s run
   against PostgreSQL 16.16 (200 rows/s, 120k rows, stdout sink)
   passed on 2026-12-25: no loss/dup, one session, lag drained,
   RSS median growth first-third to last-third 66 KiB
-  (10642 -> 10708 KiB, budget 64 MiB). Multi-hour (default 3600s)
-  drift remains unmeasured.
+  (10642 -> 10708 KiB, budget 64 MiB). The full default 3600s run
+  also passed locally on 2026-12-26 against PostgreSQL 16.16
+  (200 rows/s, 720k rows, stdout sink): no loss/dup, unique
+  event_ids, zero delivery failures, one session, final lag drained
+  (344,264 B < 1 MiB), RSS median first-third 5,632 KiB to
+  last-third 4,176 KiB (growth -1,456 KiB, i.e. no growth after
+  warm-up). Longer-than-1-hour and broker-sink soak remain
+  unmeasured.
 
 The operator-facing view of the same evidence — per failure mode and
 per sink, graded by what backs each claim — is

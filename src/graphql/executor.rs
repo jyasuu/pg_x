@@ -1,6 +1,60 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// Total assembled-document budget across every resolver query in one
+/// `execute` call. The per-query cap in the pool (100k rows / 64 MiB raw)
+/// does not bound the sum: a non-batched child resolver runs one capped
+/// query per parent, and nested levels multiply again, so the assembled
+/// document was unbounded even though each query was capped. Rows are
+/// charged once, where they enter from the runner, by estimated in-memory
+/// size; exceeding the budget fails loud instead of OOMing.
+const MAX_DOCUMENT_BYTES: usize = 256 * 1024 * 1024;
+
+struct DocBudget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl DocBudget {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            limit,
+        })
+    }
+
+    fn charge<'a>(&self, rows: impl IntoIterator<Item = &'a Value>) -> Result<()> {
+        let cost: usize = rows.into_iter().map(estimated_bytes).sum();
+        let used = self.used.fetch_add(cost, Ordering::Relaxed) + cost;
+        if used > self.limit {
+            anyhow::bail!(
+                "assembled GraphQL document exceeds {} byte budget ({} bytes charged) — narrow resolvers with LIMIT/WHERE or batch_by",
+                self.limit, used
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Rough in-memory size of a JSON value: string payloads plus per-node
+/// overhead. An estimate is enough — the budget bounds order of magnitude,
+/// not exact RSS.
+fn estimated_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 32,
+        Value::String(s) => 32 + s.len(),
+        Value::Array(items) => 32 + items.iter().map(estimated_bytes).sum::<usize>(),
+        Value::Object(map) => {
+            32 + map
+                .iter()
+                .map(|(k, val)| 32 + k.len() + estimated_bytes(val))
+                .sum::<usize>()
+        }
+    }
+}
 
 use super::batch::batch_key;
 use super::dataloader::DataLoader;
@@ -17,7 +71,15 @@ pub async fn execute(
     runner: &dyn QueryRunner,
     max_depth: u32,
 ) -> Result<Value> {
-    execute_batched(query, variables, resolvers, runner, max_depth).await
+    execute_batched(
+        query,
+        variables,
+        resolvers,
+        runner,
+        max_depth,
+        DocBudget::new(MAX_DOCUMENT_BYTES),
+    )
+    .await
 }
 
 /// Recursively resolve child fields for a single parent row.
@@ -28,8 +90,18 @@ async fn resolve_children(
     resolvers: &HashMap<String, ResolverConfig>,
     runner: &dyn QueryRunner,
     max_depth: u32,
+    budget: &Arc<DocBudget>,
 ) -> Result<()> {
-    resolve_children_with_depth(parent_obj, child_fields, resolvers, runner, max_depth, 0).await
+    resolve_children_with_depth(
+        parent_obj,
+        child_fields,
+        resolvers,
+        runner,
+        max_depth,
+        0,
+        budget,
+    )
+    .await
 }
 
 /// Resolve sibling child fields concurrently.
@@ -41,6 +113,7 @@ async fn resolve_children_with_depth(
     runner: &dyn QueryRunner,
     max_depth: u32,
     depth: u32,
+    budget: &Arc<DocBudget>,
 ) -> Result<()> {
     if depth > max_depth {
         anyhow::bail!(
@@ -93,6 +166,7 @@ async fn resolve_children_with_depth(
                     runner,
                     max_depth,
                     depth + 1,
+                    budget,
                 )
                 .await?;
                 Ok::<_, anyhow::Error>((field_name, resolver, per_parent))
@@ -163,6 +237,7 @@ async fn resolve_field_for_parents(
     runner: &dyn QueryRunner,
     max_depth: u32,
     next_depth: u32,
+    budget: &Arc<DocBudget>,
 ) -> Result<Vec<Vec<Value>>> {
     let field_name = field
         .field_name
@@ -185,6 +260,8 @@ async fn resolve_field_for_parents(
             }
         }
         loader.execute(runner).await?;
+        // Charge the batched rows once here; nested fetches charge their own.
+        budget.charge(loader.cached_values())?;
 
         let mut per_parent = Vec::with_capacity(parents.len());
         for obj in parents {
@@ -193,7 +270,7 @@ async fn resolve_field_for_parents(
             for mut child in loader.get_children(&key) {
                 if !children.is_empty() {
                     resolve_children_with_depth(
-                        &mut child, children, resolvers, runner, max_depth, next_depth,
+                        &mut child, children, resolvers, runner, max_depth, next_depth, budget,
                     )
                     .await?;
                 }
@@ -205,12 +282,14 @@ async fn resolve_field_for_parents(
     } else {
         // Non-batched mode: one query per parent, run concurrently.
         let child_fields = children.clone();
+        let budget = Arc::clone(budget);
         let tasks: Vec<_> = parents
             .iter()
             .map(|obj| {
                 let param_value = obj.get(param_name).cloned().unwrap_or(Value::Null);
                 let field_name = field_name.clone();
                 let children = child_fields.clone();
+                let budget = Arc::clone(&budget);
                 async move {
                     let rows = runner
                         .run_rows_array(&resolver.sql, &[batch_key(&param_value)])
@@ -218,12 +297,14 @@ async fn resolve_field_for_parents(
                         .with_context(|| {
                             format!("Child resolver SQL failed for '{}'", field_name)
                         })?;
+                    budget.charge(rows.iter())?;
 
                     let mut resolved = Vec::new();
                     for mut child in rows {
                         if !children.is_empty() {
                             resolve_children_with_depth(
                                 &mut child, &children, resolvers, runner, max_depth, next_depth,
+                                &budget,
                             )
                             .await?;
                         }
@@ -249,6 +330,7 @@ async fn execute_batched(
     resolvers: &HashMap<String, ResolverConfig>,
     runner: &dyn QueryRunner,
     max_depth: u32,
+    budget: Arc<DocBudget>,
 ) -> Result<Value> {
     let root_selection = &query.selection;
     let root_fields = &root_selection.children;
@@ -289,6 +371,7 @@ async fn execute_batched(
             .run_rows(&resolver.sql, &[batch_key(&param_value)])
             .await
             .with_context(|| format!("Resolver SQL failed for '{}'", field_name))?;
+        budget.charge(rows.iter())?;
 
         for obj in rows {
             root_values.push(obj);
@@ -302,12 +385,21 @@ async fn execute_batched(
                 resolvers,
                 runner,
                 max_depth,
+                &budget,
             )
             .await?;
         } else if !field.children.is_empty() {
             // Single root row — use direct resolver (no batching needed)
             for root_val in &mut root_values {
-                resolve_children(root_val, &field.children, resolvers, runner, max_depth).await?;
+                resolve_children(
+                    root_val,
+                    &field.children,
+                    resolvers,
+                    runner,
+                    max_depth,
+                    &budget,
+                )
+                .await?;
             }
         }
     }
@@ -330,6 +422,7 @@ async fn resolve_children_batched(
     resolvers: &HashMap<String, ResolverConfig>,
     runner: &dyn QueryRunner,
     max_depth: u32,
+    budget: &Arc<DocBudget>,
 ) -> Result<()> {
     for field in child_fields {
         let field_name = field
@@ -368,6 +461,7 @@ async fn resolve_children_batched(
             runner,
             max_depth,
             0,
+            budget,
         )
         .await?;
 
@@ -589,5 +683,36 @@ mod tests {
             json!({"mat_no": 1, "sizes": {"mat_no": 1, "size_code": "S"}}),
             "a single root row returns an object and a single non-batched child is folded"
         );
+    }
+    #[tokio::test]
+    async fn document_budget_bounds_non_batched_amplification() {
+        // Each per-parent child query is individually small; the sum across
+        // parents is what must be bounded.
+        let big = "x".repeat(200);
+        let sizes: Vec<Value> = (0..10)
+            .map(|_| json!({"mat_no": 1, "size_code": big}))
+            .collect();
+        for batch_by in [None, Some("mat_no")] {
+            let query = fixture_query("sizes");
+            let resolvers = resolvers(batch_by);
+            let runner = runner_for(tables(
+                &[json!({"mat_no": 1}), json!({"mat_no": 2})],
+                &sizes,
+            ));
+            let err = execute_batched(
+                &query,
+                &HashMap::new(),
+                &resolvers,
+                &runner,
+                10,
+                DocBudget::new(1_500),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("byte budget"),
+                "batch_by = {batch_by:?}: {err}"
+            );
+        }
     }
 }

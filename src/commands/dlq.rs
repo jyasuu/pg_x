@@ -269,30 +269,33 @@ pub async fn run(args: DlqArgs, cfg: Option<&DlqConfig>) -> Result<()> {
 }
 
 fn list(store: &DlqStore, args: &ListArgs) -> Result<()> {
-    let (records, corrupt) = store.list()?;
+    // Index only (summaries + offsets): listing a huge DLQ must not load
+    // every payload. JSON output loads just the shown records.
+    let (entries, corrupt) = store.index()?;
     if corrupt > 0 {
         warn!(corrupt, path = %store.path().display(),
             "Skipped corrupt DLQ lines (torn write?)");
     }
-    let shown: Vec<&DlqRecord> = records
+    let shown: Vec<_> = entries
         .iter()
         .take(args.limit.unwrap_or(usize::MAX))
         .collect();
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&shown)?);
+        let records: Vec<DlqRecord> = shown.iter().map(|e| store.load(e)).collect::<Result<_>>()?;
+        crate::println_or_exit!("{}", serde_json::to_string_pretty(&records)?);
         return Ok(());
     }
-    if records.is_empty() {
-        println!("DLQ is empty ({})", store.path().display());
+    if entries.is_empty() {
+        crate::println_or_exit!("DLQ is empty ({})", store.path().display());
         return Ok(());
     }
-    println!(
+    crate::println_or_exit!(
         "{} dead-lettered event(s) in {}",
-        records.len(),
+        entries.len(),
         store.path().display()
     );
     for r in shown {
-        println!(
+        crate::println_or_exit!(
             "{}  {}  source={} sink={}{} attempts={} replay_attempts={} error={}",
             r.id,
             r.created_at,
@@ -313,12 +316,12 @@ fn list(store: &DlqStore, args: &ListArgs) -> Result<()> {
 fn purge(store: &DlqStore, args: &PurgeArgs) -> Result<()> {
     match &args.id {
         Some(id) => {
-            let (records, _) = store.list()?;
-            if !records.iter().any(|r| &r.id == id) {
+            let (entries, _) = store.index()?;
+            if !entries.iter().any(|r| &r.id == id) {
                 anyhow::bail!("No DLQ record with id {id}");
             }
             store.remove(id)?;
-            println!("Purged DLQ record {id}");
+            crate::println_or_exit!("Purged DLQ record {id}");
             Ok(())
         }
         None => {
@@ -329,7 +332,7 @@ fn purge(store: &DlqStore, args: &PurgeArgs) -> Result<()> {
                 );
             }
             let n = store.purge()?;
-            println!("Purged {n} DLQ record(s)");
+            crate::println_or_exit!("Purged {n} DLQ record(s)");
             Ok(())
         }
     }
@@ -341,27 +344,30 @@ async fn replay(store: &Arc<DlqStore>, args: &ReplayArgs) -> Result<()> {
         base_ms: args.retry_base_ms.unwrap_or(500),
         max_ms: args.retry_max_ms.unwrap_or(30_000),
     };
-    let (records, corrupt) = store.list()?;
+    // Select from the index, then load only the selected payloads:
+    // `--id` / `--limit` replay of a huge DLQ stays bounded.
+    let (entries, corrupt) = store.index()?;
     if corrupt > 0 {
         warn!(corrupt, "Skipped corrupt DLQ lines during replay");
     }
-    let selected: Vec<DlqRecord> = records
-        .into_iter()
+    let selected: Vec<DlqRecord> = entries
+        .iter()
         .filter(|r| args.id.as_deref().is_none_or(|id| r.id == id))
         .take(args.limit.unwrap_or(usize::MAX))
-        .collect();
+        .map(|e| store.load(e))
+        .collect::<Result<_>>()?;
     if selected.is_empty() {
-        println!("Nothing to replay");
+        crate::println_or_exit!("Nothing to replay");
         return Ok(());
     }
 
-    // Parquet/iceberg are batch sinks: one flush for the whole selection,
-    // records removed only after it succeeds (per-record removal would
+    // Parquet/iceberg are batch sinks: bounded chunks, records removed
+    // only after their chunk's flush succeeds (per-record removal would
     // either write a file per record or remove records still buffered).
     #[cfg(any(feature = "parquet", feature = "iceberg"))]
     if let Some(batch_sink) = prepare_batch_replay_sink(args.sink.as_ref()).await? {
         let summary = replay_batch(store, &selected, &policy, batch_sink).await;
-        println!(
+        crate::println_or_exit!(
             "Replayed {} record(s): {} delivered, {} failed (kept in DLQ)",
             selected.len(),
             summary.delivered,
@@ -380,7 +386,7 @@ async fn replay(store: &Arc<DlqStore>, args: &ReplayArgs) -> Result<()> {
     })
     .await;
 
-    println!(
+    crate::println_or_exit!(
         "Replayed {} record(s): {} delivered, {} failed (kept in DLQ)",
         selected.len(),
         summary.delivered,
@@ -452,24 +458,27 @@ where
 }
 
 /// Build the batch sink for `parquet`/`iceberg` replay, or `None` for
-/// per-record sinks. `max_rows`/`flush_interval` are set so nothing
-/// flushes early: the whole selection lands in one flush.
+/// per-record sinks. `max_rows`/`flush_interval`/byte budget are set so
+/// nothing flushes early: `replay_batch` chunks the selection itself
+/// (bounded rows/bytes per flush) and calls `flush` per chunk.
 #[cfg(any(feature = "parquet", feature = "iceberg"))]
 async fn prepare_batch_replay_sink(
     sink: Option<&ReplaySink>,
 ) -> Result<Option<Arc<dyn crate::commands::replicate::WalSink>>> {
     Ok(match sink {
         #[cfg(feature = "parquet")]
-        Some(ReplaySink::Parquet(a)) => Some(
-            Arc::new(crate::commands::replicate::ParquetSink::new(
+        Some(ReplaySink::Parquet(a)) => Some(Arc::new(
+            crate::commands::replicate::ParquetSink::new(
                 &crate::commands::replicate::ParquetArgs {
                     output_dir: a.output_dir.clone(),
                     max_rows: usize::MAX,
                     flush_interval: 3600,
                     compression: a.compression.clone(),
                 },
-            )) as Arc<dyn crate::commands::replicate::WalSink>,
-        ),
+            )
+            .with_max_buffer_bytes(usize::MAX),
+        )
+            as Arc<dyn crate::commands::replicate::WalSink>),
         #[cfg(feature = "iceberg")]
         Some(ReplaySink::Iceberg(a)) => {
             // The memory catalog does not create the warehouse directory.
@@ -484,7 +493,8 @@ async fn prepare_batch_replay_sink(
                         compression: a.compression.clone(),
                     },
                 )
-                .await?,
+                .await?
+                .with_max_buffer_bytes(usize::MAX),
             )
                 as Arc<dyn crate::commands::replicate::WalSink>)
         }
@@ -492,13 +502,50 @@ async fn prepare_batch_replay_sink(
     })
 }
 
+/// Chunk bounds for batch replay, mirroring the streaming sinks'
+/// defaults: one flush holds at most this many rows / payload bytes, so
+/// replaying a huge DLQ cannot buffer the whole selection in memory.
+/// A single record larger than the byte bound forms its own chunk.
+#[cfg(any(feature = "parquet", feature = "iceberg"))]
+const BATCH_REPLAY_MAX_ROWS: usize = 100_000;
+#[cfg(any(feature = "parquet", feature = "iceberg"))]
+const BATCH_REPLAY_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Split `records` into chunk ranges bounded by rows and estimated
+/// payload bytes (serialized JSON length). Pure for testability.
+#[cfg(any(feature = "parquet", feature = "iceberg"))]
+fn batch_replay_chunks(
+    records: &[DlqRecord],
+    max_rows: usize,
+    max_bytes: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0usize;
+    for (i, record) in records.iter().enumerate() {
+        let size = serde_json::to_string(&record.payload).map_or(0, |j| j.len());
+        if i > start && (i - start >= max_rows || bytes.saturating_add(size) > max_bytes) {
+            chunks.push(start..i);
+            start = i;
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(size);
+    }
+    if start < records.len() {
+        chunks.push(start..records.len());
+    }
+    chunks
+}
+
 /// Batch replay for parquet/iceberg: parse every selected record as a WAL
 /// event first (non-WAL payloads fail individually and stay), then write
-/// the rest in one flush. Records are removed only after the flush
-/// succeeds; a failed flush (after retries) keeps every record with
-/// `replay_attempts` incremented. A retry after a partially written flush
-/// can rewrite a table — rows carry `_pgx_event_id`, dedupe on read, the
-/// same contract as streaming redelivery.
+/// the rest in bounded chunks (see `BATCH_REPLAY_MAX_*`), one flush per
+/// chunk. Records are removed only after their chunk's flush succeeds; a
+/// failed chunk (after retries) keeps its records with
+/// `replay_attempts` incremented, earlier chunks stay delivered. A retry
+/// after a partially written flush can rewrite a table — rows carry
+/// `_pgx_event_id`, dedupe on read, the same contract as streaming
+/// redelivery.
 #[cfg(any(feature = "parquet", feature = "iceberg"))]
 async fn replay_batch(
     store: &Arc<DlqStore>,
@@ -527,50 +574,50 @@ async fn replay_batch(
             }
         }
     }
-    if valid.is_empty() {
-        return summary;
-    }
-    let outcome = deliver_with_retry(policy, sink.name(), || {
-        let sink = Arc::clone(&sink);
-        let valid = valid.clone();
-        async move {
-            for record in &valid {
-                let mut env = HashMap::new();
-                if let Some(lsn) = record.metadata.get("lsn") {
-                    env.insert(crate::commands::replicate::PGX_LSN.to_string(), lsn.clone());
+    for range in batch_replay_chunks(&valid, BATCH_REPLAY_MAX_ROWS, BATCH_REPLAY_MAX_BYTES) {
+        let chunk = &valid[range];
+        let outcome = deliver_with_retry(policy, sink.name(), || {
+            let sink = Arc::clone(&sink);
+            let chunk: Vec<DlqRecord> = chunk.to_vec();
+            async move {
+                for record in &chunk {
+                    let mut env = HashMap::new();
+                    if let Some(lsn) = record.metadata.get("lsn") {
+                        env.insert(crate::commands::replicate::PGX_LSN.to_string(), lsn.clone());
+                    }
+                    sink.send_wal(&serde_json::to_string(&record.payload)?, &env)
+                        .await?;
                 }
-                sink.send_wal(&serde_json::to_string(&record.payload)?, &env)
-                    .await?;
+                sink.flush().await
             }
-            sink.flush().await
-        }
-    })
-    .await;
-    match outcome {
-        DeliveryOutcome::Delivered { .. } => {
-            for record in &valid {
-                match store.remove(&record.id) {
-                    Ok(()) => summary.delivered += 1,
-                    Err(e) => {
-                        warn!(id = %record.id, error = %e,
-                            "Replay delivered but DLQ removal failed; record kept and may redeliver");
-                        summary.failed += 1;
+        })
+        .await;
+        match outcome {
+            DeliveryOutcome::Delivered { .. } => {
+                for record in chunk {
+                    match store.remove(&record.id) {
+                        Ok(()) => summary.delivered += 1,
+                        Err(e) => {
+                            warn!(id = %record.id, error = %e,
+                                "Replay delivered but DLQ removal failed; record kept and may redeliver");
+                            summary.failed += 1;
+                        }
                     }
                 }
             }
-        }
-        DeliveryOutcome::Failed { error, .. } => {
-            for record in &valid {
-                let mut updated = record.clone();
-                updated.replay_attempts += 1;
-                updated.last_error = crate::dlq::redact_secrets(&format!("{error:#}"));
-                if let Err(e) = store.update(&updated) {
-                    warn!(id = %record.id, error = %e,
-                        "Failed to update DLQ record after failed replay");
+            DeliveryOutcome::Failed { error, .. } => {
+                for record in chunk {
+                    let mut updated = record.clone();
+                    updated.replay_attempts += 1;
+                    updated.last_error = crate::dlq::redact_secrets(&format!("{error:#}"));
+                    if let Err(e) = store.update(&updated) {
+                        warn!(id = %record.id, error = %e,
+                            "Failed to update DLQ record after failed replay");
+                    }
+                    summary.failed += 1;
                 }
-                summary.failed += 1;
+                warn!(error = %error, "DLQ batch replay chunk failed; records kept");
             }
-            warn!(error = %error, "DLQ batch replay failed; records kept");
         }
     }
     summary
@@ -604,7 +651,7 @@ enum PreparedSink {
     Shell(ReplayShellArgs),
     #[cfg(feature = "rabbitmq")]
     Rabbitmq {
-        client: crate::downstream::delivery::rabbitmq::Rabbitmq,
+        client: Box<crate::downstream::delivery::rabbitmq::Rabbitmq>,
         exchange: String,
         routing_key: String,
     },
@@ -615,7 +662,7 @@ enum PreparedSink {
     },
     #[cfg(feature = "nats")]
     Nats {
-        client: crate::downstream::delivery::nats::Nats,
+        client: Box<crate::downstream::delivery::nats::Nats>,
         subject: String,
     },
     #[cfg(feature = "elasticsearch")]
@@ -623,7 +670,7 @@ enum PreparedSink {
         client: crate::downstream::delivery::elasticsearch::Elasticsearch,
         index: String,
     },
-    Postgres(tokio::sync::Mutex<crate::commands::replicate::PostgresApplier>),
+    Postgres(Box<tokio::sync::Mutex<crate::commands::replicate::PostgresApplier>>),
 }
 
 async fn prepare_replay_sink(sink: Option<&ReplaySink>) -> Result<PreparedSink> {
@@ -639,7 +686,7 @@ async fn prepare_replay_sink(sink: Option<&ReplaySink>) -> Result<PreparedSink> 
                 crate::downstream::delivery::rabbitmq::Rabbitmq::connect(&a.amqp_url).await?;
             client.declare_exchange(&a.exchange).await?;
             PreparedSink::Rabbitmq {
-                client,
+                client: Box::new(client),
                 exchange: a.exchange.clone(),
                 routing_key: a.routing_key.clone(),
             }
@@ -656,7 +703,7 @@ async fn prepare_replay_sink(sink: Option<&ReplaySink>) -> Result<PreparedSink> 
                 client.ensure_stream(&a.stream, &a.subject).await?;
             }
             PreparedSink::Nats {
-                client,
+                client: Box::new(client),
                 subject: a.subject.clone(),
             }
         }
@@ -680,9 +727,9 @@ async fn prepare_replay_sink(sink: Option<&ReplaySink>) -> Result<PreparedSink> 
                 batch_size: 1,
                 on_conflict: a.on_conflict,
             };
-            PreparedSink::Postgres(tokio::sync::Mutex::new(
+            PreparedSink::Postgres(Box::new(tokio::sync::Mutex::new(
                 crate::commands::replicate::PostgresApplier::connect(&args).await?,
-            ))
+            )))
         }
     })
 }
@@ -695,7 +742,8 @@ async fn prepare_replay_sink(sink: Option<&ReplaySink>) -> Result<PreparedSink> 
     feature = "rabbitmq",
     feature = "kafka",
     feature = "nats",
-    feature = "elasticsearch"
+    feature = "elasticsearch",
+    feature = "webhook"
 ))]
 fn replay_event_id(record: &DlqRecord) -> &str {
     record
@@ -723,8 +771,10 @@ fn replay_wal_event(record: &DlqRecord) -> Result<crate::replication::event::Wal
 async fn deliver_to_replay_sink(sink: &PreparedSink, record: &DlqRecord) -> Result<()> {
     match sink {
         PreparedSink::Stdout => {
-            println!("{}", serde_json::to_string(&replay_body(record))?);
-            Ok(())
+            // Flush before Ok: replay removes the record on Ok, and
+            // `println!` is block-buffered on pipes/files, so a crash
+            // could lose a record already removed from the DLQ.
+            crate::utils::write_stdout_line(&serde_json::to_string(&replay_body(record))?)
         }
         #[cfg(feature = "webhook")]
         PreparedSink::Webhook(a) => {
@@ -827,7 +877,7 @@ async fn deliver_to_replay_sink(sink: &PreparedSink, record: &DlqRecord) -> Resu
 /// operator, not the DLQ file.
 async fn deliver_to_original_sink(record: &DlqRecord) -> Result<()> {
     if record.sink_kind == "stdout" {
-        println!("{}", serde_json::to_string(&replay_body(record))?);
+        crate::utils::write_stdout_line(&serde_json::to_string(&replay_body(record))?)?;
         return Ok(());
     }
     #[cfg(feature = "webhook")]
@@ -1372,7 +1422,43 @@ mod tests {
         n
     }
 
-    /// Parquet replay writes the whole selection in one batch flush and
+    /// Batch replay chunks are bounded by rows and payload bytes; a
+    /// single oversized record forms its own chunk instead of being
+    /// dropped or merged unboundedly.
+    #[cfg(any(feature = "parquet", feature = "iceberg"))]
+    #[test]
+    fn batch_replay_chunks_are_bounded() {
+        let rec = |n: usize| {
+            DlqRecord::new(
+                "replicate",
+                "parquet",
+                json!({"data": "x".repeat(n)}),
+                1,
+                "down",
+            )
+        };
+        let records = vec![rec(10), rec(10), rec(10), rec(10)];
+        assert_eq!(
+            batch_replay_chunks(&records, 2, usize::MAX),
+            vec![0..2, 2..4],
+            "row bound"
+        );
+        let one = serde_json::to_string(&records[0].payload).unwrap().len();
+        assert_eq!(
+            batch_replay_chunks(&records, 100, one * 2),
+            vec![0..2, 2..4],
+            "byte bound"
+        );
+        let big = vec![rec(1000), rec(1)];
+        assert_eq!(
+            batch_replay_chunks(&big, 100, 10),
+            vec![0..1, 1..2],
+            "oversized record alone"
+        );
+        assert!(batch_replay_chunks(&[], 100, 100).is_empty());
+    }
+
+    /// Parquet replay writes the selection in bounded batch flushes and
     /// removes records only after it succeeds; a non-WAL record fails
     /// individually and stays.
     #[cfg(feature = "parquet")]

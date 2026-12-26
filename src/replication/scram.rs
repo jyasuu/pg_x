@@ -94,6 +94,13 @@ impl ScramClient {
     }
 }
 
+/// Upper bound on the server-chosen PBKDF2 iteration count. PostgreSQL
+/// defaults to 4096; the count comes from the wire, so without a cap a
+/// hostile or broken server can make the client burn minutes of CPU in
+/// `hi_sha256` before any deadline fires. 1e6 iterations is ~1s of
+/// HMAC-SHA256 and far above any sane server configuration.
+const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
+
 fn parse_server_first(s: &str) -> ReplResult<(String, String, u32)> {
     let mut r = None;
     let mut salt = None;
@@ -107,10 +114,16 @@ fn parse_server_first(s: &str) -> ReplResult<(String, String, u32)> {
             iters = v.parse::<u32>().ok();
         }
     }
+    let iters = iters.ok_or_else(|| ReplError::Auth("SCRAM: missing iterations (i=)".into()))?;
+    if iters == 0 || iters > MAX_SCRAM_ITERATIONS {
+        return Err(ReplError::Auth(format!(
+            "SCRAM: unreasonable iteration count {iters} (max {MAX_SCRAM_ITERATIONS})"
+        )));
+    }
     Ok((
         r.ok_or_else(|| ReplError::Auth("SCRAM: missing nonce (r=)".into()))?,
         salt.ok_or_else(|| ReplError::Auth("SCRAM: missing salt (s=)".into()))?,
-        iters.ok_or_else(|| ReplError::Auth("SCRAM: missing iterations (i=)".into()))?,
+        iters,
     ))
 }
 
@@ -141,4 +154,68 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
 
 fn xor_bytes(a: &[u8], b: &[u8]) -> Vec<u8> {
     a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server_first(iters: &str) -> String {
+        format!("r=clientnonceSERVERNONCE,s=c2FsdA==,i={iters}")
+    }
+
+    #[test]
+    fn unreasonable_iteration_counts_are_rejected_before_hashing() {
+        // The count is server-chosen; u32::MAX would pin a CPU in
+        // hi_sha256. Rejection must happen at parse time.
+        for bad in ["0", "1000001", "4294967295"] {
+            let err = parse_server_first(&server_first(bad)).unwrap_err();
+            assert!(err.to_string().contains("iteration"), "{bad}: {err}");
+        }
+        assert_eq!(parse_server_first(&server_first("4096")).unwrap().2, 4096);
+        assert_eq!(
+            parse_server_first(&server_first("1000000")).unwrap().2,
+            1_000_000
+        );
+    }
+
+    #[test]
+    fn malformed_server_messages_never_panic() {
+        let client = ScramClient {
+            client_nonce_b64: "clientnonce".into(),
+            client_first_bare: "n=u,r=clientnonce".into(),
+            client_first: "n,,n=u,r=clientnonce".into(),
+        };
+        // Deterministic sweep: truncations and seeded mutations of a
+        // valid server-first / server-final must return Ok/Err, and a
+        // mutated iteration count must never start a long hash loop
+        // (mutations that keep i= small are fine; the cap rejects the
+        // rest before hashing).
+        let valid_first = server_first("1");
+        let valid_final = "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let mut state: u64 = 0x9e3779b97f4a7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2_000 {
+            let mut bytes = valid_first.as_bytes().to_vec();
+            let pos = (next() as usize) % bytes.len();
+            bytes[pos] = (next() % 128) as u8;
+            if let Ok(s) = std::str::from_utf8(&bytes) {
+                let _ = client.client_final("pw", s);
+            }
+            let mut bytes = valid_final.as_bytes().to_vec();
+            let pos = (next() as usize) % bytes.len();
+            bytes[pos] = (next() % 128) as u8;
+            if let Ok(s) = std::str::from_utf8(&bytes) {
+                let _ = ScramClient::verify_server_final(s, &[0u8; 32], "auth");
+            }
+        }
+        for cut in 0..valid_first.len() {
+            let _ = client.client_final("pw", &valid_first[..cut]);
+        }
+    }
 }

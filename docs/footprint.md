@@ -64,3 +64,25 @@ Notes:
   CDC build. Without `pretty`, query tables render as plain aligned
   columns, export progress is a stderr line, and color call sites are
   identity (no ANSI in piped output). Default build is unchanged.
+
+- Release profile grading (measured 2026-12-25, minimal build,
+  x86_64): the default `release` profile is opt-level 3 + LTO +
+  strip (5,875,736 bytes). `opt-level = "s"` shrinks it to
+  4,485,456 bytes (-24%) and `"z"` to 4,180,216 bytes (-29%), but
+  the pipeline bench (`bench_serialize_and_pipeline`, 200k events)
+  drops from 774k to 558k events/sec at `"s"` (-28%; JSON
+  serialization alone 300 -> 843 ns/event). That is still far above
+  the sequential ack-after-confirm sink ceiling, so `"s"` is offered
+  as the opt-in `release-small` profile
+  (`cargo build --profile release-small`) for footprint-sensitive
+  deployments rather than made the default. `panic = "abort"` would
+  save a further ~13% (5,101,272 bytes at opt-level 3) but is
+  rejected: a panicking spawned task currently surfaces as a
+  `JoinError` the session can log and recover from, and abort would
+  turn any task panic into a whole-process exit. A static musl build
+  (`--target x86_64-unknown-linux-musl`, opt-level 3) measures
+  6,015,816 bytes (+2.4% over glibc) and runs with no dynamic
+  loader, so a scratch/distroless image is possible; no image is
+  built or verified here (containers cannot run in the development
+  environment), and the kafka feature's librdkafka still needs its
+  own static story.

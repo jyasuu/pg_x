@@ -14,7 +14,7 @@ use std::sync::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -41,8 +41,22 @@ use super::{
 /// streaming worker and the delivery loop. When full, the worker blocks
 /// on send, so backpressure propagates to PostgreSQL instead of dropping
 /// events or growing memory without bound. This bounds event *count*,
-/// not bytes: a few very large (TOAST) rows can still be large.
+/// not bytes; the byte side is bounded separately by
+/// `DEFAULT_BUFFER_BYTES` (see `emit`).
 pub const DEFAULT_BUFFER_EVENTS: usize = 8192;
+
+/// Default byte budget for events queued between the WAL worker and
+/// the delivery loop. The count bound alone lets 8192 large-TOAST
+/// events queue without a memory ceiling; this budget makes the
+/// worker block once 64 MiB of raw pgoutput payload is queued, so
+/// backpressure reaches PostgreSQL as slot lag instead of RSS.
+/// Overshoot is at most the event the worker is holding while it
+/// waits for budget plus the one delivery is processing (each at
+/// most the 64 MiB framing cap).
+pub const DEFAULT_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Semaphore granularity for the byte budget: one permit per KiB.
+const BUFFER_BYTE_UNIT: usize = 1024;
 
 #[derive(Clone)]
 pub struct ReplicationConfig {
@@ -74,6 +88,9 @@ pub struct ReplicationConfig {
     /// detection never gets a chance to run.
     pub connect_timeout_secs: u64,
     pub buffer_events: usize,
+    /// Byte budget for the queued-event channel (see
+    /// `DEFAULT_BUFFER_BYTES`). Internal: not a CLI knob.
+    pub buffer_bytes: usize,
 }
 
 impl std::fmt::Debug for ReplicationConfig {
@@ -94,6 +111,7 @@ impl std::fmt::Debug for ReplicationConfig {
             .field("dead_peer_timeout_secs", &self.dead_peer_timeout_secs)
             .field("connect_timeout_secs", &self.connect_timeout_secs)
             .field("buffer_events", &self.buffer_events)
+            .field("buffer_bytes", &self.buffer_bytes)
             .finish()
     }
 }
@@ -116,6 +134,7 @@ impl Default for ReplicationConfig {
             dead_peer_timeout_secs: 60,
             connect_timeout_secs: 30,
             buffer_events: DEFAULT_BUFFER_EVENTS,
+            buffer_bytes: DEFAULT_BUFFER_BYTES,
         }
     }
 }
@@ -149,7 +168,31 @@ pub enum ReplicationEvent {
     },
 }
 
-pub type ReplicationEventReceiver = mpsc::Receiver<ReplResult<ReplicationEvent>>;
+/// One queued event plus the byte-budget permit that accounts for
+/// its payload. The permit is released when the delivery loop takes
+/// the event out of the channel (or the channel is dropped).
+pub struct QueuedReplicationEvent {
+    pub event: ReplResult<ReplicationEvent>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+pub type ReplicationEventReceiver = mpsc::Receiver<QueuedReplicationEvent>;
+pub type ReplicationEventSender = mpsc::Sender<QueuedReplicationEvent>;
+
+/// Permits (KiB units) charged for one event's payload, capped at
+/// the whole budget so a single event larger than the budget can
+/// still pass once the queue drains instead of deadlocking.
+/// KeepAlive/Begin/Commit carry no payload and are charged nothing:
+/// they must not queue behind a full byte budget (the count bound
+/// still applies to them).
+fn buffer_permits(event: &ReplResult<ReplicationEvent>, budget_bytes: usize) -> u32 {
+    let payload = match event {
+        Ok(ReplicationEvent::XLogData { data, .. }) => data.len(),
+        _ => return 0,
+    };
+    let budget_units = (budget_bytes / BUFFER_BYTE_UNIT).max(1);
+    payload.div_ceil(BUFFER_BYTE_UNIT).max(1).min(budget_units) as u32
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared progress (atomic, cheap to update from user code)
@@ -200,6 +243,9 @@ pub struct ReplicationClient {
 impl ReplicationClient {
     /// Connect and start the background streaming worker.
     pub async fn connect(cfg: ReplicationConfig) -> anyhow::Result<Self> {
+        if cfg.buffer_bytes == 0 {
+            anyhow::bail!("buffer_bytes must be at least 1 (got 0)");
+        }
         if cfg.buffer_events == 0 {
             anyhow::bail!(
                 "buffer_events must be at least 1 (got 0); a zero-capacity                  channel would panic and can never make progress"
@@ -232,8 +278,8 @@ impl ReplicationClient {
     /// - `Err(e)` — replication error
     pub async fn recv(&mut self) -> anyhow::Result<Option<ReplicationEvent>> {
         match self.rx.recv().await {
-            Some(Ok(ev)) => Ok(Some(ev)),
-            Some(Err(e)) => Err(anyhow::anyhow!("{e}")),
+            Some(QueuedReplicationEvent { event: Ok(ev), .. }) => Ok(Some(ev)),
+            Some(QueuedReplicationEvent { event: Err(e), .. }) => Err(anyhow::anyhow!("{e}")),
             None => self.collect_worker_result().await,
         }
     }
@@ -310,7 +356,10 @@ pub struct ReplicationProtocol<S> {
     cfg: ReplicationConfig,
     progress: Arc<SharedProgress>,
     stop_rx: watch::Receiver<bool>,
-    out: mpsc::Sender<ReplResult<ReplicationEvent>>,
+    out: ReplicationEventSender,
+    /// Byte budget for queued XLogData payloads; permits travel with
+    /// the queued event and are released on receive.
+    buffer_budget: Arc<Semaphore>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
@@ -319,8 +368,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
         cfg: ReplicationConfig,
         progress: Arc<SharedProgress>,
         stop_rx: watch::Receiver<bool>,
-        out: mpsc::Sender<ReplResult<ReplicationEvent>>,
+        out: ReplicationEventSender,
     ) -> Self {
+        let budget_units = (cfg.buffer_bytes / BUFFER_BYTE_UNIT).max(1);
         Self {
             stream: BufReader::with_capacity(128 * 1024, stream),
             read_buf: BytesMut::with_capacity(4096),
@@ -328,6 +378,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
             progress,
             stop_rx,
             out,
+            buffer_budget: Arc::new(Semaphore::new(budget_units)),
         }
     }
 
@@ -778,7 +829,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
     }
 
     async fn emit(&self, ev: ReplResult<ReplicationEvent>) {
-        if self.out.send(ev).await.is_err() {
+        // Charge the byte budget before queueing: when 64 MiB of raw
+        // payload is already queued, the worker blocks here (and so
+        // stops reading the socket) until delivery drains, instead
+        // of queueing up to `buffer_events` large-TOAST events.
+        let permits = buffer_permits(&ev, self.cfg.buffer_bytes);
+        let permit = if permits > 0 {
+            self.buffer_budget
+                .clone()
+                .acquire_many_owned(permits)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let queued = QueuedReplicationEvent {
+            event: ev,
+            _permit: permit,
+        };
+        if self.out.send(queued).await.is_err() {
             // Channel closed — client disconnected
         }
     }
@@ -992,7 +1061,7 @@ struct Worker {
     cfg: ReplicationConfig,
     progress: Arc<SharedProgress>,
     stop_rx: watch::Receiver<bool>,
-    out: mpsc::Sender<ReplResult<ReplicationEvent>>,
+    out: ReplicationEventSender,
 }
 
 impl Worker {
@@ -1000,7 +1069,7 @@ impl Worker {
         cfg: ReplicationConfig,
         progress: Arc<SharedProgress>,
         stop_rx: watch::Receiver<bool>,
-        out: mpsc::Sender<ReplResult<ReplicationEvent>>,
+        out: ReplicationEventSender,
     ) -> Self {
         Self {
             cfg,
@@ -1081,6 +1150,80 @@ mod tests {
         assert_eq!(DEFAULT_BUFFER_EVENTS, 8192);
     }
 
+    #[test]
+    fn buffer_permits_charge_payload_capped_at_budget() {
+        let xlog = |n: usize| {
+            Ok(ReplicationEvent::XLogData {
+                wal_start: Lsn::ZERO,
+                wal_end: Lsn::ZERO,
+                data: bytes::Bytes::from(vec![0u8; n]),
+            })
+        };
+        // KiB units, rounded up, at least one.
+        assert_eq!(buffer_permits(&xlog(1), 64 * 1024), 1);
+        assert_eq!(buffer_permits(&xlog(1024), 64 * 1024), 1);
+        assert_eq!(buffer_permits(&xlog(1025), 64 * 1024), 2);
+        // A single event larger than the budget is capped at the
+        // whole budget so it can pass once the queue drains.
+        assert_eq!(buffer_permits(&xlog(1 << 20), 4096), 4);
+        // Payload-free events are never charged.
+        assert_eq!(
+            buffer_permits(
+                &Ok(ReplicationEvent::KeepAlive { wal_end: Lsn::ZERO }),
+                4096
+            ),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn emit_blocks_on_byte_budget_until_delivery_drains() {
+        // 4 KiB budget: two 3 KiB events cannot both be queued; the
+        // second emit blocks until the first is received (permit
+        // released), even though the count channel has room.
+        let (client, _server) = duplex();
+        let (tx, mut rx) = mpsc::channel(16);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let progress = Arc::new(SharedProgress::new(Lsn::ZERO));
+        let cfg = ReplicationConfig {
+            buffer_bytes: 4096,
+            ..ReplicationConfig::default()
+        };
+        let proto = Arc::new(ReplicationProtocol::new(client, cfg, progress, stop_rx, tx));
+        let xlog = |n: usize| {
+            Ok(ReplicationEvent::XLogData {
+                wal_start: Lsn::ZERO,
+                wal_end: Lsn::ZERO,
+                data: bytes::Bytes::from(vec![0u8; n]),
+            })
+        };
+        proto.emit(xlog(3072)).await;
+        let p2 = Arc::clone(&proto);
+        let second = tokio::spawn(async move { p2.emit(xlog(3072)).await });
+        // Give the second emit a chance to (incorrectly) complete.
+        tokio::task::yield_now().await;
+        assert!(!second.is_finished(), "second emit must wait for budget");
+        // A keepalive is not charged and passes the full budget.
+        proto
+            .emit(Ok(ReplicationEvent::KeepAlive { wal_end: Lsn::ZERO }))
+            .await;
+        // Drain: first XLogData, then the keepalive; receiving the
+        // first releases its permit and unblocks the second emit.
+        assert!(matches!(
+            rx.recv().await.map(|q| q.event),
+            Some(Ok(ReplicationEvent::XLogData { .. }))
+        ));
+        assert!(matches!(
+            rx.recv().await.map(|q| q.event),
+            Some(Ok(ReplicationEvent::KeepAlive { .. }))
+        ));
+        second.await.unwrap();
+        assert!(matches!(
+            rx.recv().await.map(|q| q.event),
+            Some(Ok(ReplicationEvent::XLogData { .. }))
+        ));
+    }
+
     fn duplex() -> (DuplexStream, DuplexStream) {
         tokio::io::duplex(64 * 1024)
     }
@@ -1090,7 +1233,7 @@ mod tests {
         password: &str,
     ) -> (
         ReplicationProtocol<DuplexStream>,
-        mpsc::Receiver<ReplResult<ReplicationEvent>>,
+        ReplicationEventReceiver,
         watch::Sender<bool>,
     ) {
         let (tx, rx) = mpsc::channel(16);
@@ -1356,7 +1499,7 @@ mod tests {
 
         // KeepAlive event emitted; reply feedback already sent
         assert!(matches!(
-            rx.recv().await,
+            rx.recv().await.map(|q| q.event),
             Some(Ok(ReplicationEvent::KeepAlive { wal_end })) if wal_end == Lsn(0xDEAD)
         ));
 
@@ -1378,14 +1521,14 @@ mod tests {
 
         // Begin boundary surfaced as a typed event
         assert!(matches!(
-            rx.recv().await,
+            rx.recv().await.map(|q| q.event),
             Some(Ok(ReplicationEvent::Begin { xid, commit_time, .. }))
                 if xid == 42 && commit_time == 123
         ));
 
         // Raw pgoutput forwarded verbatim
         assert!(matches!(
-            rx.recv().await,
+            rx.recv().await.map(|q| q.event),
             Some(Ok(ReplicationEvent::XLogData { data, .. }))
                 if data.as_ref() == b"\x1a\x00\x00\x00"
         ));
@@ -1500,7 +1643,7 @@ mod tests {
         write_backend_msg(&mut server, b'd', &k).await;
 
         assert!(matches!(
-            rx.recv().await,
+            rx.recv().await.map(|q| q.event),
             Some(Ok(ReplicationEvent::KeepAlive { .. }))
         ));
         let (tag, fbody) = read_msg(&mut server).await;

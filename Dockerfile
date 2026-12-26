@@ -7,7 +7,9 @@ COPY . .
 
 RUN rustup target add x86_64-unknown-linux-musl
 ENV CC_x86_64_unknown_linux_musl=musl-gcc
-RUN cargo build --release --all-features  --target=x86_64-unknown-linux-musl
+# rdkafka ssl pulls openssl-sys; the glibc libssl-dev cannot satisfy the
+# musl target, so build OpenSSL from vendored source for this image only.
+RUN cargo build --release --all-features --features rdkafka/ssl-vendored --target=x86_64-unknown-linux-musl
 
 FROM alpine AS runtime
 

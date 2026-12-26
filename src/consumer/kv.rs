@@ -64,12 +64,17 @@ impl KvConsumeSink {
     }
 
     async fn open(url: &str, timeout: Duration) -> Result<KvConnection> {
-        let parsed = url::Url::parse(url).with_context(|| format!("Invalid KV URL: {}", url))?;
+        let parsed = url::Url::parse(url)
+            .with_context(|| format!("Invalid KV URL: {}", crate::utils::db::redact_url(url)))?;
 
         match parsed.scheme() {
             s if s.starts_with("redis") => {
-                let client = redis::Client::open(url)
-                    .with_context(|| format!("Failed to open Redis client: {}", url))?;
+                let client = redis::Client::open(url).with_context(|| {
+                    format!(
+                        "Failed to open Redis client: {}",
+                        crate::utils::db::redact_url(url)
+                    )
+                })?;
                 let c = tokio::time::timeout(timeout, client.get_multiplexed_async_connection())
                     .await
                     .map_err(|_| anyhow::anyhow!("Timed out connecting to Redis"))?

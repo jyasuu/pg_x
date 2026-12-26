@@ -13,91 +13,114 @@ pub struct RowSet {
 }
 
 impl RowSet {
-    /// Convert raw `tokio_postgres::Row` slice into a `RowSet`.
-    /// `limit = 0` means no limit.
-    pub fn from_pg_rows(rows: &[Row], limit: usize) -> Result<Self> {
-        if rows.is_empty() {
-            return Ok(RowSet {
-                columns: vec![],
-                rows: vec![],
-                col_is_numeric: vec![],
-            });
+    pub fn empty() -> Self {
+        RowSet {
+            columns: vec![],
+            rows: vec![],
+            col_is_numeric: vec![],
         }
+    }
 
-        // Column names from the first row's columns()
-        let columns: Vec<String> = rows[0]
-            .columns()
-            .iter()
-            .map(|c| c.name().to_owned())
-            .collect();
-
-        let take = if limit == 0 {
-            rows.len()
-        } else {
-            limit.min(rows.len())
-        };
-
-        let mut col_is_numeric: Vec<bool> = Vec::with_capacity(columns.len());
-        let mut result_rows: Vec<Vec<String>> = Vec::with_capacity(take);
-
-        for (ri, row) in rows.iter().enumerate() {
-            if result_rows.len() >= take {
-                break;
-            }
-            let cells: Vec<String> = (0..columns.len())
-                .map(|i| pg_cell_to_string(row, i))
+    /// Append one streamed row, taking column metadata from the first row.
+    pub fn push_pg_row(&mut self, row: &Row) {
+        if self.columns.is_empty() && self.rows.is_empty() {
+            self.columns = row.columns().iter().map(|c| c.name().to_owned()).collect();
+            self.col_is_numeric = row
+                .columns()
+                .iter()
+                .map(|c| {
+                    matches!(
+                        c.type_().name(),
+                        "int2" | "int4" | "int8" | "oid" | "float4" | "float8" | "numeric"
+                    )
+                })
                 .collect();
-            if ri == 0 {
-                col_is_numeric = (0..columns.len())
-                    .map(|i| {
-                        let ct = row.columns()[i].type_().name();
-                        matches!(
-                            ct,
-                            "int2" | "int4" | "int8" | "oid" | "float4" | "float8" | "numeric"
-                        )
-                    })
-                    .collect();
-            }
-            result_rows.push(cells);
         }
+        let cells: Vec<String> = (0..self.columns.len())
+            .map(|i| pg_cell_to_string(row, i))
+            .collect();
+        self.rows.push(cells);
+    }
 
-        Ok(RowSet {
-            columns,
-            rows: result_rows,
-            col_is_numeric,
-        })
+    /// Convert one row to a `serde_json::Value` object. Numeric columns
+    /// are serialized as JSON numbers, not strings.
+    pub fn row_to_json_value(&self, row: &[String]) -> Value {
+        let obj: serde_json::Map<String, Value> = self
+            .columns
+            .iter()
+            .zip(row.iter())
+            .enumerate()
+            .map(|(ci, (k, v))| {
+                let val = if v == "\0NULL" {
+                    Value::Null
+                } else if self.col_is_numeric.get(ci).copied().unwrap_or(false) {
+                    v.parse::<f64>()
+                        .map(Value::from)
+                        .unwrap_or_else(|_| Value::String(v.clone()))
+                } else {
+                    Value::String(v.clone())
+                };
+                (k.clone(), val)
+            })
+            .collect();
+        Value::Object(obj)
     }
 
     /// Convert to a `serde_json::Value` array of objects.
-    /// Numeric columns are serialized as JSON numbers, not strings.
     pub fn to_json_value(&self) -> Value {
-        let objects: Vec<Value> = self
-            .rows
-            .iter()
-            .map(|row| {
-                let obj: serde_json::Map<String, Value> = self
-                    .columns
-                    .iter()
-                    .zip(row.iter())
-                    .enumerate()
-                    .map(|(ci, (k, v))| {
-                        let val = if v == "\0NULL" {
-                            Value::Null
-                        } else if self.col_is_numeric.get(ci).copied().unwrap_or(false) {
-                            v.parse::<f64>()
-                                .map(Value::from)
-                                .unwrap_or_else(|_| Value::String(v.clone()))
-                        } else {
-                            Value::String(v.clone())
-                        };
-                        (k.clone(), val)
-                    })
-                    .collect();
-                Value::Object(obj)
-            })
-            .collect();
-        Value::Array(objects)
+        Value::Array(
+            self.rows
+                .iter()
+                .map(|row| self.row_to_json_value(row))
+                .collect(),
+        )
     }
+}
+
+/// Stream a query into a `RowSet`, stopping at `limit` rows (0 = no limit)
+/// instead of collecting the whole result first and truncating after.
+/// Returns whether at least one more row existed beyond the limit; the
+/// stream is dropped at that point, so the server stops sending and the
+/// connection stays usable for the next query.
+pub async fn query_rowset_capped(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    limit: usize,
+) -> Result<(RowSet, bool), tokio_postgres::Error> {
+    use futures::TryStreamExt;
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
+    let stream = client.query_raw(sql, params).await?;
+    futures::pin_mut!(stream);
+    let mut rowset = RowSet::empty();
+    while let Some(row) = stream.try_next().await? {
+        if limit != 0 && rowset.rows.len() >= limit {
+            return Ok((rowset, true));
+        }
+        rowset.push_pg_row(&row);
+    }
+    Ok((rowset, false))
+}
+
+/// Like [`query_rowset_capped`] but keeps raw rows (Iceberg export builds
+/// one Arrow batch from them). The limit still stops the stream early.
+#[cfg(any(feature = "iceberg", test))]
+pub async fn query_rows_capped(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    limit: usize,
+) -> Result<(Vec<Row>, bool), tokio_postgres::Error> {
+    use futures::TryStreamExt;
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
+    let stream = client.query_raw(sql, params).await?;
+    futures::pin_mut!(stream);
+    let mut rows = Vec::new();
+    while let Some(row) = stream.try_next().await? {
+        if limit != 0 && rows.len() >= limit {
+            return Ok((rows, true));
+        }
+        rows.push(row);
+    }
+    Ok((rows, false))
 }
 
 /// A PostgreSQL `numeric` column decoded from its binary wire format into an
@@ -406,6 +429,38 @@ mod tests {
         };
         let v = rs.to_json_value();
         assert_eq!(v[0]["val"], serde_json::Value::Null);
+    }
+
+    /// Real-PG proof (PGX_TEST_SOURCE_URL): the capped stream stops at
+    /// the limit, reports truncation only when a further row exists, and
+    /// leaves the connection usable after an early stop.
+    #[tokio::test]
+    async fn query_rowset_capped_env_gated() {
+        let Ok(url) = std::env::var("PGX_TEST_SOURCE_URL") else {
+            return;
+        };
+        let client = crate::utils::db::connect(&url, false)
+            .await
+            .expect("connect PGX_TEST_SOURCE_URL");
+        let sql = "SELECT g AS id FROM generate_series(1, 10) g";
+
+        let (rs, truncated) = query_rowset_capped(&client, sql, 3).await.unwrap();
+        assert_eq!(rs.columns, vec!["id".to_string()]);
+        assert_eq!(rs.rows.len(), 3);
+        assert!(truncated);
+
+        // Same connection still works after dropping a truncated stream.
+        let (rs, truncated) = query_rowset_capped(&client, sql, 10).await.unwrap();
+        assert_eq!(rs.rows.len(), 10);
+        assert!(!truncated, "exact-limit result is not truncated");
+
+        let (rs, truncated) = query_rowset_capped(&client, sql, 0).await.unwrap();
+        assert_eq!(rs.rows.len(), 10);
+        assert!(!truncated);
+
+        let (rows, truncated) = query_rows_capped(&client, sql, 2).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(truncated);
     }
 
     /// Build a `numeric` binary payload from its logical fields.

@@ -19,6 +19,16 @@ use super::{PGX_LSN, PGX_OP, PGX_SCHEMA};
 use crate::replication::lsn::Lsn;
 use crate::utils::config::DownstreamSinkKind;
 
+/// Byte budget for the batching sinks (parquet / iceberg): flush once
+/// the buffered events' JSON reaches this size, whatever `max_rows`
+/// and `flush_interval` say. Row-count and time triggers alone do not
+/// bound memory — 100k rows of large TOAST values, or many tables each
+/// just under `max_rows`, accumulate without limit inside one flush
+/// interval. One event can overshoot the budget by at most the 64 MiB
+/// replication framing cap, so worst-case buffered JSON stays ~128 MiB.
+#[cfg(any(feature = "parquet", feature = "iceberg"))]
+pub(crate) const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
+
 #[async_trait::async_trait]
 pub(crate) trait WalSink: Send + Sync {
     fn name(&self) -> &str;
@@ -258,14 +268,15 @@ struct ElasticsearchWalSink {
 #[cfg(feature = "elasticsearch")]
 fn es_doc_id(
     id_field: Option<&str>,
-    doc: &serde_json::Value,
+    event_json: &str,
     env: &HashMap<String, String>,
-) -> Option<String> {
-    crate::downstream::delivery::elasticsearch::Elasticsearch::doc_id(
+) -> Result<Option<String>> {
+    crate::downstream::delivery::elasticsearch::Elasticsearch::doc_id_from_json(
         id_field,
-        doc,
+        event_json,
         env.get(PGX_EVENT_ID).map(|s| s.as_str()),
     )
+    .context("WAL event is not valid JSON")
 }
 
 #[cfg(feature = "elasticsearch")]
@@ -276,13 +287,17 @@ impl WalSink for ElasticsearchWalSink {
     }
 
     async fn send_wal(&self, event_json: &str, env: &HashMap<String, String>) -> Result<()> {
-        let doc: serde_json::Value =
-            serde_json::from_str(event_json).context("WAL event is not valid JSON")?;
-        let doc_id = es_doc_id(self.id_field.as_deref(), &doc, env);
         // Ack-safe: push returns only after Elasticsearch confirms the
         // bulk write, so the slot is never acked past an event that
-        // exists only in this process's memory.
-        self.es.push(&self.index, doc_id.as_deref(), &doc).await
+        // exists only in this process's memory. The compact JSON we
+        // serialized ourselves goes out as-is either way — with an
+        // `id_field`, only that one field is scanned out of it; the
+        // document is never parsed into a Value tree and re-serialized
+        // per event.
+        let doc_id = es_doc_id(self.id_field.as_deref(), event_json, env)?;
+        self.es
+            .push_raw(&self.index, doc_id.as_deref(), event_json)
+            .await
     }
 }
 
@@ -964,19 +979,23 @@ mod tests {
     #[cfg(feature = "elasticsearch")]
     #[test]
     fn es_doc_id_defaults_to_event_id() {
-        let doc = serde_json::json!({"op": "insert", "event_id": "0/1A2B3C#0"});
+        let doc = r#"{"op":"insert","event_id":"0/1A2B3C#0"}"#;
         assert_eq!(
-            es_doc_id(None, &doc, &env_with_id()).as_deref(),
+            es_doc_id(None, doc, &env_with_id()).unwrap().as_deref(),
             Some("0/1A2B3C#0")
         );
         // Marker events carry no event_id: auto-id, not an error.
-        assert_eq!(es_doc_id(None, &doc, &HashMap::new()), None);
+        assert_eq!(es_doc_id(None, doc, &HashMap::new()).unwrap(), None);
         // Explicit id_field wins over the event_id.
-        let doc = serde_json::json!({"id": 42});
         assert_eq!(
-            es_doc_id(Some("id"), &doc, &env_with_id()).as_deref(),
+            es_doc_id(Some("id"), r#"{"id":42}"#, &env_with_id())
+                .unwrap()
+                .as_deref(),
             Some("42")
         );
+        // Invalid JSON with an id_field is an error, not a silent
+        // fallback to the event_id.
+        assert!(es_doc_id(Some("id"), "{not json", &env_with_id()).is_err());
     }
 
     #[cfg(feature = "elasticsearch")]

@@ -69,7 +69,15 @@ pub fn write_excel(
         let sheet_count = total_rows.div_ceil(DATA_ROWS_PER_SHEET);
 
         for sheet_idx in 0..sheet_count.max(1) {
-            let ws = wb.add_worksheet();
+            // Constant-memory mode: rows are written strictly in order
+            // below, so the workbook flushes each row to a temp file
+            // instead of retaining every cell on top of the already
+            // collected RowSet. Strings are stored inline (no shared
+            // string table), which can grow the file when many strings
+            // repeat; memory stays bounded regardless of row count.
+            let ws = wb
+                .add_worksheet_with_constant_memory()
+                .context("Create worksheet")?;
 
             let name = if sheet_idx == 0 {
                 base_sheet_name.clone()
@@ -164,8 +172,44 @@ pub fn write_excel(
         }
     }
 
-    wb.save(path)
-        .with_context(|| format!("Cannot save Excel file: {}", path.display()))?;
+    // Atomic publish: a failed export must not truncate the previous
+    // file or leave a partial one behind (see utils::fs).
+    crate::utils::fs::write_atomically(path, |tmp| {
+        wb.save(tmp)
+            .with_context(|| format!("Cannot save Excel file: {}", path.display()))
+    })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_memory_write_with_all_sheet_options() {
+        // Autofit/freeze/autofilter are applied after the data rows;
+        // this pins that worksheet configuration still works in
+        // constant-memory mode (only cell writes must be row-ordered).
+        let rowset = RowSet {
+            columns: vec!["id".into(), "name".into(), "active".into()],
+            rows: (0..1000)
+                .map(|i| vec![i.to_string(), format!("name-{i}"), (i % 2 == 0).to_string()])
+                .collect(),
+            col_is_numeric: vec![true, false, false],
+        };
+        let path = std::env::temp_dir().join(format!(
+            "pgx-excel-constant-memory-{}.xlsx",
+            std::process::id()
+        ));
+        write_excel(&[("data", &rowset)], &path, true, true, true).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(&bytes[..2], b"PK", "xlsx is a zip archive");
+        assert!(
+            bytes.len() > 1000,
+            "1000 rows written: {} bytes",
+            bytes.len()
+        );
+    }
 }

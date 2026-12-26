@@ -104,6 +104,11 @@ impl DataLoader {
         Ok(())
     }
 
+    /// All resolved child rows, for size accounting without cloning.
+    pub fn cached_values(&self) -> impl Iterator<Item = &Value> {
+        self.cached.values().flat_map(|rows| rows.iter())
+    }
+
     /// Get children for a specific parent key.
     pub fn get_children(&self, key: &str) -> Vec<Value> {
         self.cached.get(key).cloned().unwrap_or_default()

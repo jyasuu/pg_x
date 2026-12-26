@@ -12,7 +12,9 @@ pub mod nats {
     use futures::StreamExt;
     use std::collections::HashMap;
 
-    use super::super::r#trait::{BrokerMessage, Consumer, DeliveryTag, RecvOutcome};
+    use super::super::r#trait::{
+        oversize_outcome, BrokerMessage, Consumer, DeliveryTag, RecvOutcome,
+    };
 
     /// NATS JetStream pull consumer. A durable pull consumer reuses the
     /// server-side cursor across restarts, and explicit acks give the same
@@ -37,7 +39,12 @@ pub mod nats {
         ) -> Result<Self> {
             let client = crate::downstream::delivery::nats::connect_nats(url)
                 .await
-                .with_context(|| format!("Failed to connect to NATS at {url}"))?;
+                .with_context(|| {
+                    format!(
+                        "Failed to connect to NATS at {}",
+                        crate::utils::db::redact_url(url)
+                    )
+                })?;
             let jetstream = async_nats::jetstream::new(client.clone());
 
             let stream_handle = if create_stream {
@@ -132,6 +139,38 @@ pub mod nats {
                         .map_err(Self::err)
                         .context("JetStream message missing ack info")?;
                     let seq = info.stream_sequence;
+                    // Size cap before the payload String copy. The message
+                    // must enter `pending` first so the session's nack
+                    // (term) can settle it.
+                    let header_bytes: usize = msg
+                        .message
+                        .headers
+                        .as_ref()
+                        .map(|hdrs| {
+                            hdrs.iter()
+                                .map(|(k, vals)| {
+                                    k.to_string().len()
+                                        + vals.iter().map(|v| v.as_str().len()).sum::<usize>()
+                                })
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    if let Some(outcome) = oversize_outcome(
+                        self.stream.clone(),
+                        msg.message.payload.len() + header_bytes,
+                        Self::nats_message_id(
+                            msg.message
+                                .headers
+                                .as_ref()
+                                .and_then(|hdrs| hdrs.get("Nats-Msg-Id"))
+                                .map(|v| v.as_str()),
+                            seq,
+                        ),
+                        DeliveryTag::from_u64(seq),
+                    ) {
+                        self.pending.lock().unwrap().insert(seq, msg);
+                        return Ok(outcome);
+                    }
                     let payload = String::from_utf8_lossy(&msg.message.payload).to_string();
 
                     let mut headers = HashMap::new();

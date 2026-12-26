@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -76,6 +77,27 @@ impl BulkBuffer {
         let action = bulk_action_line("index", index, id);
         let doc_str = serde_json::to_string(doc)?;
         self.enqueue_confirmed(vec![action, doc_str]).await
+    }
+
+    /// Ack-safe push of an already-serialized document. The replicate
+    /// path produces compact event JSON itself; parsing it into a
+    /// `Value` tree only to re-serialize it here would allocate the
+    /// whole document again per event. The caller guarantees valid
+    /// JSON; a newline would break NDJSON framing, so it is rejected
+    /// instead of corrupting the bulk body.
+    pub async fn push_confirmed_raw(
+        self: &Arc<Self>,
+        index: &str,
+        id: Option<&str>,
+        doc_json: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !doc_json.contains('\n'),
+            "raw ES document must be single-line JSON"
+        );
+        let action = bulk_action_line("index", index, id);
+        self.enqueue_confirmed(vec![action, doc_json.to_string()])
+            .await
     }
 
     /// Buffer a delete of document `id` from `index`. Deleting a document
@@ -166,17 +188,23 @@ impl BulkBuffer {
                 // retries them; confirmed items report the failure to
                 // their waiter so the caller nacks/redelivers instead of
                 // the document living only in this process's memory.
-                let msg = format!("ES _bulk POST failed to {url}: {e}");
+                let msg = format!(
+                    "ES _bulk POST failed to {}: {e}",
+                    crate::utils::db::redact_url(&url)
+                );
                 self.settle_failed(items, &msg).await;
                 return Err(e).with_context(|| {
-                    format!("ES _bulk POST failed to {url}; {item_count} item(s) not confirmed")
+                    format!(
+                        "ES _bulk POST failed to {}; {item_count} item(s) not confirmed",
+                        crate::utils::db::redact_url(&url)
+                    )
                 });
             }
         };
 
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            let text = crate::utils::tls::read_text_truncated(response, 64 * 1024).await;
             let msg = format!("ES _bulk failed (HTTP {status}): {text}");
             self.settle_failed(items, &msg).await;
             anyhow::bail!("{msg}; {item_count} item(s) not confirmed");
@@ -187,16 +215,43 @@ impl BulkBuffer {
         // be silently dropped while the caller acks the message as
         // delivered. Requeue only the failed items instead of dropping
         // them (a delete of a missing document is success, not failure).
-        let text = response.text().await.unwrap_or_default();
-        let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
-            settle_ok(items);
-            return Ok(()); // unparseable body: HTTP status already checked
+        // Cap scales with the batch: a real _bulk response is a few
+        // hundred bytes per item, so 16 KiB/item is generous headroom
+        // for error reasons while still bounding a broken/hostile ES.
+        // Oversize settles everything as failed (redelivery is safe:
+        // _id is stable) rather than guessing per-item outcomes.
+        let cap = (item_count.saturating_mul(16 * 1024)).clamp(1024 * 1024, 256 * 1024 * 1024);
+        let text = match crate::utils::tls::read_body_capped(response, cap).await {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                let msg = format!("ES _bulk response unreadable: {e}");
+                self.settle_failed(items, &msg).await;
+                anyhow::bail!("{msg}; {item_count} item(s) not confirmed");
+            }
         };
-        if parsed.get("errors").and_then(Value::as_bool) != Some(true) {
+        // Typed parse first: a real _bulk response is mostly per-item
+        // bookkeeping (_shards, _version, ...) that a Value tree would
+        // allocate in full only to read status/error. Any shape the
+        // typed form rejects falls back to the Value walk below, so
+        // malformed-response semantics are exactly what they were.
+        let (has_errors, failed) = match parse_bulk_response(&text) {
+            BulkParse::Typed { errors, failed } => (errors, failed),
+            BulkParse::Fallback => {
+                let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+                    settle_ok(items);
+                    return Ok(()); // unparseable body: HTTP status already checked
+                };
+                (
+                    parsed.get("errors").and_then(Value::as_bool) == Some(true),
+                    failed_items(&parsed),
+                )
+            }
+        };
+        if !has_errors {
             settle_ok(items);
             return Ok(());
         }
-        let Some(failed) = failed_items(&parsed) else {
+        let Some(failed) = failed else {
             // errors:true but no item list to identify the failures:
             // settle everything as failed rather than guess which
             // items landed (redelivery/upsert makes retry safe).
@@ -261,12 +316,118 @@ fn settle_ok(items: Vec<BulkItem>) {
 }
 
 /// One `_bulk` action line, JSON-escaped (ids may contain quotes etc.).
+/// Built by escaping the two strings directly instead of allocating a
+/// Value tree per event; `op` is an internal constant ("index"/"delete").
 fn bulk_action_line(op: &str, index: &str, id: Option<&str>) -> String {
-    let mut meta = serde_json::json!({ "_index": index });
-    if let Some(id) = id {
-        meta["_id"] = Value::String(id.to_string());
+    let index = serde_json::to_string(index).expect("string escaping cannot fail");
+    match id {
+        Some(id) => {
+            let id = serde_json::to_string(id).expect("string escaping cannot fail");
+            format!(r#"{{"{op}":{{"_index":{index},"_id":{id}}}}}"#)
+        }
+        None => format!(r#"{{"{op}":{{"_index":{index}}}}}"#),
     }
-    serde_json::json!({ op: meta }).to_string()
+}
+
+/// Typed `_bulk` response: only the fields failure detection reads.
+/// Everything else ES returns per item is skipped by the deserializer
+/// without allocation, unlike a `Value` tree of the whole response.
+#[derive(Deserialize)]
+struct BulkResponse {
+    #[serde(default)]
+    errors: Option<bool>,
+    #[serde(default)]
+    items: Option<Vec<BulkItemEntry>>,
+}
+
+/// One response item: a single-key object `{"index": {...}}`. Pairs are
+/// kept in wire order so the first entry wins exactly as in the Value
+/// walk; a non-object item is `None` (skipped, index preserved).
+struct BulkItemEntry(Option<(String, BulkItemResult)>);
+
+impl<'de> Deserialize<'de> for BulkItemEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BulkItemEntry;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a bulk item object")
+            }
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<BulkItemEntry, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut first = None;
+                while let Some((op, result)) = map.next_entry::<String, BulkItemResult>()? {
+                    if first.is_none() {
+                        first = Some((op, result));
+                    }
+                }
+                Ok(BulkItemEntry(first))
+            }
+            // Non-object items carry no result to judge; the Value walk
+            // skipped them the same way. Any other shape that reaches
+            // here (seq, string, number, ...) is consumed by serde_json
+            // only via deserialize_any, so reject it and let the caller
+            // fall back to the Value walk for exact semantics.
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct BulkItemResult {
+    #[serde(default)]
+    status: Option<u64>,
+    #[serde(default)]
+    error: Option<BulkItemError>,
+}
+
+#[derive(Deserialize)]
+struct BulkItemError {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+enum BulkParse {
+    Typed {
+        errors: bool,
+        failed: Option<Vec<(usize, String)>>,
+    },
+    /// Shape the typed form does not accept; caller re-reads as Value.
+    Fallback,
+}
+
+fn parse_bulk_response(text: &str) -> BulkParse {
+    let Ok(resp) = serde_json::from_str::<BulkResponse>(text) else {
+        return BulkParse::Fallback;
+    };
+    let failed = resp.items.map(|items| {
+        let mut failed = Vec::new();
+        for (idx, BulkItemEntry(entry)) in items.into_iter().enumerate() {
+            let Some((op, result)) = entry else { continue };
+            let status = result.status.unwrap_or(0);
+            if op == "delete" && status == 404 {
+                continue;
+            }
+            if result.error.is_none() && status < 300 {
+                continue;
+            }
+            let reason = result
+                .error
+                .and_then(|e| e.reason)
+                .unwrap_or_else(|| "unknown error".to_string());
+            failed.push((idx, format!("{op} -> HTTP {status}: {reason}")));
+        }
+        failed
+    });
+    BulkParse::Typed {
+        errors: resp.errors == Some(true),
+        failed,
+    }
 }
 
 /// Failed items of a `_bulk` response as `(index, reason)` pairs, or
@@ -390,6 +551,61 @@ mod tests {
         assert_eq!(failed[0].0, 2);
     }
 
+    #[test]
+    fn typed_bulk_response_matches_value_walk() {
+        // Realistic ES shape: extra per-item bookkeeping the typed
+        // parse must skip, delete-of-missing 404, status-only failure.
+        let text = r#"{"took":3,"errors":true,"items":[
+            {"index":{"_index":"idx","_id":"1","_version":1,"result":"created","_shards":{"total":2,"successful":1,"failed":0},"status":201}},
+            {"index":{"_index":"idx","_id":"2","status":400,"error":{"type":"mapper_parsing_exception","reason":"bad field","caused_by":{"type":"x","reason":"y"}}}},
+            {"delete":{"_index":"idx","_id":"3","result":"not_found","status":404}},
+            {"index":{"_index":"idx","_id":"4","status":429}},
+            {}
+        ]}"#;
+        let BulkParse::Typed { errors, failed } = parse_bulk_response(text) else {
+            panic!("realistic response must take the typed path");
+        };
+        assert!(errors);
+        let failed = failed.unwrap();
+        let value_failed = failed_items(&serde_json::from_str::<Value>(text).unwrap()).unwrap();
+        assert_eq!(failed, value_failed);
+        assert_eq!(failed.len(), 2);
+        // No errors / no items shapes.
+        let BulkParse::Typed { errors, failed } =
+            parse_bulk_response(r#"{"errors":false,"items":[]}"#)
+        else {
+            panic!("typed");
+        };
+        assert!(!errors && failed.unwrap().is_empty());
+        let BulkParse::Typed { errors, failed } = parse_bulk_response(r#"{"errors":true}"#) else {
+            panic!("typed");
+        };
+        assert!(errors && failed.is_none());
+    }
+
+    #[test]
+    fn odd_bulk_response_shapes_fall_back_to_value_walk() {
+        // Each of these is judged by the old Value walk, whose
+        // semantics must not change: non-bool errors, non-array items,
+        // string status, non-object error/item, duplicate fields.
+        for text in [
+            r#"{"errors":"yes","items":[]}"#,
+            r#"{"errors":true,"items":{}}"#,
+            r#"{"errors":true,"items":[{"index":{"status":"400"}}]}"#,
+            r#"{"errors":true,"items":[{"index":{"status":400,"error":"boom"}}]}"#,
+            r#"{"errors":true,"items":[42]}"#,
+            r#"{"errors":true,"errors":false,"items":[]}"#,
+            r#"{"errors":true,"items":[{"index":{"status":400,"status":201}}]}"#,
+            "not json",
+            "[1,2]",
+        ] {
+            assert!(
+                matches!(parse_bulk_response(text), BulkParse::Fallback),
+                "{text} must fall back"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn failed_flush_requeues_documents() {
         // Nothing listens on this port: the POST fails at transport level.
@@ -485,6 +701,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversize_bulk_response_settles_failed_not_ok() {
+        // A broken/hostile ES streaming an unbounded 200 body must not
+        // OOM the process or be guessed as success: the item settles
+        // as failed so the caller redelivers (stable _id).
+        let body: &'static str = Box::leak("x".repeat(2 * 1024 * 1024).into_boxed_str());
+        let url = mock_es(body, 0).await;
+        let buffer = BulkBuffer::new(reqwest::Client::new(), url, 500);
+        let err = buffer
+            .push_confirmed("idx", Some("1"), &json!({"a": 1}))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("cap"), "{err:#}");
+        assert!(buffer.inner.lock().await.items.is_empty());
+    }
+
+    #[tokio::test]
     async fn confirmed_push_failure_is_reported_not_requeued() {
         // Nothing listens: the caller must learn of the failure (and
         // nack/redeliver); the item must not sit in memory as if the
@@ -526,5 +758,85 @@ mod tests {
         let err = rx_bad.await.unwrap().unwrap_err();
         assert!(err.contains("bad field"), "{err}");
         assert!(buffer.inner.lock().await.items.is_empty());
+    }
+    #[tokio::test]
+    async fn confirmed_raw_push_waits_for_es_answer() {
+        let url = mock_es(r#"{"errors":false,"items":[{"index":{"status":201}}]}"#, 0).await;
+        let buffer = BulkBuffer::new(reqwest::Client::new(), url, 500);
+        buffer
+            .push_confirmed_raw("idx", Some("1"), r#"{"a":1}"#)
+            .await
+            .unwrap();
+        assert!(buffer.inner.lock().await.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_raw_push_rejects_newline_framing() {
+        let buffer = BulkBuffer::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1:1".to_string(),
+            500,
+        );
+        let err = buffer
+            .push_confirmed_raw("idx", Some("1"), "{\n\"a\":1}")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("single-line"), "{err}");
+        assert!(buffer.inner.lock().await.items.is_empty());
+    }
+
+    /// Cost the raw path removes: Value-tree parse + re-serialize of a
+    /// workload-sized event vs copying the already-serialized string.
+    /// Ignored; run with `cargo test --release es_raw -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "perf measurement, run manually in release"]
+    fn es_raw_vs_value_roundtrip_perf() {
+        let event = r#"{"op":"insert","lsn":"0/1A2B3C","event_id":"0/1A2B3C#0","schema":"public","table":"orders","new":{"id":42,"customer":"alice","amount":"19.99","status":"paid","note":"hello world","created_at":"2026-12-25T10:00:00Z"}}"#;
+        let n = 200_000;
+        let start = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..n {
+            let v: Value = serde_json::from_str(std::hint::black_box(event)).unwrap();
+            sink += serde_json::to_string(&v).unwrap().len();
+        }
+        let value_ns = start.elapsed().as_nanos() / n;
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            sink += std::hint::black_box(event.to_string()).len();
+        }
+        let raw_ns = start.elapsed().as_nanos() / n;
+        println!("value roundtrip {value_ns}ns/event, raw copy {raw_ns}ns/event (sink {sink})");
+    }
+
+    /// Cost the typed parse removes: Value tree of a 500-item _bulk
+    /// response vs typed fields only. Ignored; run with
+    /// `cargo test --release bulk_response -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "perf measurement, run manually in release"]
+    fn bulk_response_typed_vs_value_perf() {
+        let item = r#"{"index":{"_index":"orders","_id":"42","_version":1,"result":"created","_shards":{"total":2,"successful":1,"failed":0},"_seq_no":7,"_primary_term":1,"status":201}}"#;
+        let text = format!(
+            r#"{{"took":12,"errors":false,"items":[{}]}}"#,
+            vec![item; 500].join(",")
+        );
+        let n = 2_000;
+        let start = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..n {
+            let v: Value = serde_json::from_str(std::hint::black_box(&text)).unwrap();
+            sink += failed_items(&v).unwrap().len();
+        }
+        let value_ns = start.elapsed().as_nanos() / n;
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            match parse_bulk_response(std::hint::black_box(&text)) {
+                BulkParse::Typed { failed, .. } => sink += failed.unwrap().len(),
+                BulkParse::Fallback => panic!("typed path expected"),
+            }
+        }
+        let typed_ns = start.elapsed().as_nanos() / n;
+        println!(
+            "500-item bulk response: value {value_ns}ns/batch, typed {typed_ns}ns/batch (sink {sink})"
+        );
     }
 }

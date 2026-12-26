@@ -97,16 +97,40 @@ pub fn parse_openai_response(body: &Value) -> Result<Vec<f32>> {
     parse_float_array(embedding)
 }
 
+/// Largest embedding dimension accepted from a provider response. Real
+/// models top out well below this (current large models are ~3k); the cap
+/// exists because the 16 MiB response-body cap alone still allows millions
+/// of numbers, which would then be cloned into the enriched document as a
+/// `Value` tree several times larger. Past the cap the embed stage fails
+/// and the consume error policy applies, same as an oversize render.
+#[cfg(feature = "embed")]
+pub const MAX_EMBEDDING_DIM: usize = 16_384;
+
 #[cfg(feature = "embed")]
 fn parse_float_array(value: &Value) -> Result<Vec<f32>> {
     let arr = value
         .as_array()
         .ok_or_else(|| anyhow!("expected a float array"))?;
+    if arr.len() > MAX_EMBEDDING_DIM {
+        bail!(
+            "embedding dimension {} exceeds the {MAX_EMBEDDING_DIM} cap",
+            arr.len()
+        );
+    }
     arr.iter()
         .map(|x| {
-            x.as_f64()
-                .map(|f| f as f32)
-                .ok_or_else(|| anyhow!("expected a numeric embedding value"))
+            let f = x
+                .as_f64()
+                .ok_or_else(|| anyhow!("expected a numeric embedding value"))?;
+            // serde_json already rejects numbers beyond f64 range, but a
+            // finite f64 like 1e300 still overflows f32 to infinity, which
+            // would silently become null in the enriched document (and is
+            // rejected by pgvector), so fail at the source instead.
+            let f = f as f32;
+            if !f.is_finite() {
+                bail!("embedding value is not finite");
+            }
+            Ok(f)
         })
         .collect()
 }
@@ -157,13 +181,22 @@ impl Embed for EmbedClient {
             .json(&body)
             .send()
             .await
-            .with_context(|| format!("embedding request failed to {url}"))?;
+            .with_context(|| {
+                format!(
+                    "embedding request failed to {}",
+                    crate::utils::db::redact_url(&url)
+                )
+            })?;
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            bail!("embedding API {url} returned HTTP {status}: {text}");
+            let text = crate::utils::tls::read_text_truncated(response, 64 * 1024).await;
+            bail!(
+                "embedding API {} returned HTTP {status}: {text}",
+                crate::utils::db::redact_url(&url)
+            );
         }
-        let body: Value = response.json().await?;
+        let bytes = crate::utils::tls::read_body_capped(response, 16 * 1024 * 1024).await?;
+        let body: Value = serde_json::from_slice(&bytes)?;
         parse(&body)
     }
 }
@@ -189,8 +222,51 @@ pub fn interpolate(template: &str, doc: &Value) -> Result<String> {
         },
     );
     env.add_global("doc", minijinja::Value::from_serialize(doc));
-    env.render_str(template, doc)
-        .map_err(|e| anyhow!("invalid embed template: {e}"))
+    // The template is operator-supplied but the document is not: a loop
+    // over a document array repeating a large field amplifies output far
+    // beyond the (already capped) input message. Render through a capped
+    // writer so the render aborts at the cap instead of materialising an
+    // unbounded string first. 1 MiB is far beyond any embedding model's
+    // input window; longer text would only be truncated downstream.
+    const MAX_RENDERED_BYTES: usize = 1024 * 1024;
+    struct CappedWriter {
+        buf: Vec<u8>,
+        cap: usize,
+        exceeded: bool,
+    }
+    impl std::io::Write for CappedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.buf.len() + bytes.len() > self.cap {
+                self.exceeded = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "rendered embed text exceeds 1 MiB cap",
+                ));
+            }
+            self.buf.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let tmpl = env
+        .template_from_str(template)
+        .map_err(|e| anyhow!("invalid embed template: {e}"))?;
+    let mut writer = CappedWriter {
+        buf: Vec::new(),
+        cap: MAX_RENDERED_BYTES,
+        exceeded: false,
+    };
+    // minijinja collapses writer errors into a generic I/O error, so the
+    // cap breach is reported from the writer's own flag.
+    if let Err(e) = tmpl.render_captured_to(doc, &mut writer) {
+        if writer.exceeded {
+            bail!("rendered embed text exceeds 1 MiB cap");
+        }
+        return Err(anyhow!("invalid embed template: {e}"));
+    }
+    String::from_utf8(writer.buf).map_err(|e| anyhow!("embed template rendered non-UTF-8: {e}"))
 }
 
 /// The default template for embedding `field`: `{{field}}`.
@@ -249,6 +325,19 @@ mod wire_format_tests {
     #[test]
     fn parse_rejects_non_numeric_values() {
         assert!(parse_float_array(&json!(["x", 1])).is_err());
+    }
+
+    #[test]
+    fn parse_caps_dimension_and_rejects_non_finite() {
+        let at_cap = json!(vec![0.5; MAX_EMBEDDING_DIM]);
+        assert_eq!(parse_float_array(&at_cap).unwrap().len(), MAX_EMBEDDING_DIM);
+        let over_cap = json!(vec![0.5; MAX_EMBEDDING_DIM + 1]);
+        let err = parse_float_array(&over_cap).unwrap_err();
+        assert!(format!("{err:#}").contains("cap"), "got: {err:#}");
+        // 1e300 is finite f64 but overflows f32 to infinity; it must fail
+        // here rather than become null downstream. (Beyond-f64 numbers
+        // like 1e999 are already rejected by serde_json at body parse.)
+        assert!(parse_float_array(&json!([1e300])).is_err());
     }
 
     #[test]
@@ -313,6 +402,23 @@ mod template_tests {
     #[test]
     fn malformed_template_fails() {
         assert!(interpolate("{{unclosed", &doc()).is_err());
+    }
+
+    #[test]
+    fn loop_amplification_is_capped() {
+        // Small document, template loop repeats a field: output would be
+        // ~2 MiB from a ~2 KiB document without the cap.
+        let doc = json!({ "content": "x".repeat(1024), "items": vec![0; 2048] });
+        let err = interpolate("{% for i in items %}{{content}}{% endfor %}", &doc).unwrap_err();
+        assert!(format!("{err:#}").contains("1 MiB"), "got: {err:#}");
+    }
+
+    #[test]
+    fn render_at_cap_boundary() {
+        let doc = json!({ "content": "x".repeat(1024 * 1024) });
+        assert_eq!(interpolate("{{content}}", &doc).unwrap().len(), 1024 * 1024);
+        let doc = json!({ "content": "x".repeat(1024 * 1024 + 1) });
+        assert!(interpolate("{{content}}", &doc).is_err());
     }
 
     #[test]

@@ -85,7 +85,8 @@ mod transforms;
     feature = "rabbitmq",
     feature = "nats",
     feature = "kafka",
-    feature = "webhook"
+    feature = "webhook",
+    feature = "elasticsearch"
 ))]
 pub(crate) use replicate_session::PGX_EVENT_ID;
 #[cfg(any(
@@ -259,8 +260,9 @@ pub struct ReplicateArgs {
     /// worker and the delivery loop (default 8192, minimum 1). When the
     /// buffer is full the worker blocks, so a slow sink backpressures
     /// PostgreSQL (slot lag grows) instead of dropping events or growing
-    /// memory. Bounds event count, not bytes. Lower it to cap memory with
-    /// large rows; raise it to absorb bursts. See docs/backpressure.md.
+    /// memory. A fixed 64 MiB byte budget bounds queued payload as well,
+    /// so large rows cannot fill all 8192 slots. Raise it to absorb
+    /// bursts of small rows. See docs/backpressure.md.
     #[arg(long = "buffer-events", env = "PGX_BUFFER_EVENTS")]
     pub buffer_events: Option<usize>,
 
@@ -529,7 +531,12 @@ pub struct PostgresArgs {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn parse_postgres_url(url: &str) -> Result<(String, u16, String, String, String)> {
-    let parsed = url::Url::parse(url).with_context(|| format!("Invalid database URL: {url}"))?;
+    let parsed = url::Url::parse(url).with_context(|| {
+        format!(
+            "Invalid database URL: {}",
+            crate::utils::db::redact_url(url)
+        )
+    })?;
 
     let host = parsed.host_str().unwrap_or("127.0.0.1").to_string();
     let port = parsed.port().unwrap_or(5432);
@@ -817,7 +824,7 @@ pub async fn run(
     let pg_applier: Option<PostgresApplier> = match &args.downstream {
         ReplicateDownstreamCommand::Postgres(pg_args) => {
             let applier = PostgresApplier::connect(pg_args).await?;
-            info!(target = %pg_args.target_url.as_deref().unwrap_or("<config>"), "PostgreSQL applier ready");
+            info!(target = %pg_args.target_url.as_deref().map(crate::utils::db::redact_url).unwrap_or_else(|| "<config>".to_string()), "PostgreSQL applier ready");
             Some(applier)
         }
         _ => None,

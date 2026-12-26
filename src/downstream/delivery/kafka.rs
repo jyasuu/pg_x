@@ -35,6 +35,11 @@ const PROTECTED_PROPERTIES: &[&str] = &[
     "group.id",
     "enable.auto.commit",
     "auto.offset.reset",
+    // Consumer fetch-queue bounds (see KafkaConsumer::connect): raising
+    // them re-opens the ~1 GiB librdkafka buffer ahead of a sequential
+    // session, so pgx owns them like the guarantee keys above.
+    "queued.max.messages.kbytes",
+    "fetch.max.bytes",
 ];
 
 /// Parse `PGX_KAFKA_PROPERTIES`: semicolon-separated librdkafka
@@ -51,11 +56,11 @@ pub fn parse_kafka_properties(raw: &str) -> Result<Vec<(String, String)>> {
             continue;
         }
         let (key, value) = segment.split_once('=').ok_or_else(|| {
-            anyhow::anyhow!("PGX_KAFKA_PROPERTIES: expected key=value, got {segment:?}")
+            anyhow::anyhow!("PGX_KAFKA_PROPERTIES: expected key=value in a segment (value not shown: it may contain a password)")
         })?;
         let key = key.trim();
         if key.is_empty() {
-            anyhow::bail!("PGX_KAFKA_PROPERTIES: empty key in {segment:?}");
+            anyhow::bail!("PGX_KAFKA_PROPERTIES: empty key in a segment (value not shown)");
         }
         if PROTECTED_PROPERTIES.contains(&key) {
             anyhow::bail!(
@@ -224,6 +229,12 @@ mod tests {
         assert!(parse_kafka_properties("").unwrap().is_empty());
         assert!(parse_kafka_properties("security.protocol").is_err());
         assert!(parse_kafka_properties("=SSL").is_err());
+        // Error messages must not echo the segment: a malformed segment
+        // can be a bare password fragment.
+        let e = parse_kafka_properties("s3cret-fragment").unwrap_err();
+        assert!(!format!("{e}").contains("s3cret"), "{e}");
+        let e = parse_kafka_properties("=s3cret").unwrap_err();
+        assert!(!format!("{e}").contains("s3cret"), "{e}");
     }
 
     #[test]
