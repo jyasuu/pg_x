@@ -631,6 +631,15 @@ pub(crate) async fn copy_snapshot(
             )?;
     }
 
+    // COPY renders values with this session's output settings; pin the
+    // canonical forms (see CANONICAL_VALUE_SETTINGS) so snapshot and
+    // backfill rows match the streamed text form regardless of source
+    // database/role defaults. After SET TRANSACTION SNAPSHOT, which
+    // must be the transaction's first statement.
+    txn.batch_execute(&crate::replication::canonical_value_settings_sql(true))
+        .await
+        .context("Failed to pin canonical value settings for snapshot copy")?;
+
     let tables = publication_tables(&txn, publications).await?;
     let tables: Vec<(PublicationTable, Option<String>)> = match backfill {
         Some(specs) => select_backfill_tables(tables, specs)?,

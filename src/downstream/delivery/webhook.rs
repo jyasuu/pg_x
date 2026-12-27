@@ -14,6 +14,21 @@ use std::time::Duration;
 /// A bounded attempt turns that into an ordinary retryable failure.
 pub const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Cap on a receiver-supplied `Retry-After` delay. A receiver asking
+/// for minutes (or a hostile/buggy one asking for days) must not park
+/// the stream indefinitely: beyond the cap the attempt fails as an
+/// ordinary error and the caller's redelivery/backoff takes over.
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
+
+/// Parse a `Retry-After` delta-seconds value, capped. The HTTP-date
+/// form is not honoured (falls back to plain backoff): delta-seconds
+/// is what rate limiters send, and guessing at a date parse that
+/// disagrees with the receiver's clock helps no one.
+fn retry_after_delay(value: &str) -> Option<Duration> {
+    let secs: u64 = value.trim().parse().ok()?;
+    Some(Duration::from_secs(secs).min(RETRY_AFTER_CAP))
+}
+
 /// The shared webhook HTTP client. Every webhook path (replicate sink,
 /// consume/listen delivery, DLQ replay) builds its client here so the
 /// timeout cannot drift between them.
@@ -58,7 +73,9 @@ impl Webhook {
     }
 
     /// POST `body` as JSON to `url`, merging `headers`. Retries with
-    /// exponential backoff on transport errors and non-2xx responses.
+    /// exponential backoff on transport errors and non-2xx responses,
+    /// honouring a 429/503 `Retry-After` (delta-seconds, capped) when
+    /// it asks for a longer wait than the backoff ladder.
     pub async fn post(
         &self,
         url: &str,
@@ -81,20 +98,32 @@ impl Webhook {
                 );
             }
 
-            let result = self
-                .client
-                .post(url)
-                .headers(hmap)
-                .json(body)
-                .send()
-                .await
-                .and_then(|r| r.error_for_status());
+            let mut retry_after = None;
+            let result = match self.client.post(url).headers(hmap).json(body).send().await {
+                Ok(response) => {
+                    // A 429/503 receiver stating when to come back is
+                    // giving the only backoff that will work; retrying
+                    // on the fixed 200 ms ladder just burns the retry
+                    // budget against the rate limiter and then hammers
+                    // it again on stream redelivery.
+                    if matches!(response.status().as_u16(), 429 | 503) {
+                        retry_after = response
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(retry_after_delay);
+                    }
+                    response.error_for_status().map(|_| ())
+                }
+                Err(e) => Err(e),
+            };
 
             match result {
                 Ok(_) => return Ok(()),
                 Err(_) if attempt < self.retries => {
                     attempt += 1;
-                    let delay = std::time::Duration::from_millis(100 * 2u64.pow(attempt));
+                    let backoff = std::time::Duration::from_millis(100 * 2u64.pow(attempt));
+                    let delay = retry_after.map_or(backoff, |ra| ra.max(backoff));
                     tokio::time::sleep(delay).await;
                 }
                 Err(e) => {
@@ -315,6 +344,40 @@ mod tests {
         let err = super::validate_headers(&dup).unwrap_err();
         assert!(err.to_string().contains("duplicate"), "{err}");
         assert!(!err.to_string().contains("Bearer"), "value leaked: {err}");
+    }
+
+    #[test]
+    fn retry_after_parsing_caps_and_rejects_non_delta() {
+        use super::retry_after_delay;
+        use std::time::Duration;
+        assert_eq!(retry_after_delay("2"), Some(Duration::from_secs(2)));
+        assert_eq!(retry_after_delay(" 5 "), Some(Duration::from_secs(5)));
+        // A receiver asking for a day gets the cap, not a parked stream.
+        assert_eq!(retry_after_delay("86400"), Some(Duration::from_secs(30)));
+        // HTTP-date form and garbage fall back to plain backoff.
+        assert_eq!(retry_after_delay("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(retry_after_delay("-1"), None);
+        assert_eq!(retry_after_delay(""), None);
+    }
+
+    #[tokio::test]
+    async fn honours_retry_after_on_429() {
+        // The receiver says come back in 1 s; the fixed ladder would
+        // retry after 200 ms and burn the budget against the limiter.
+        let (url, hits, _) =
+            spawn_responder(vec!["429 Too Many Requests\r\nRetry-After: 1", "200 OK"]);
+        let webhook = Webhook::with_retries(2);
+        let started = std::time::Instant::now();
+        webhook
+            .post(&url, &HashMap::new(), &json!(1), None)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "retry came before Retry-After elapsed: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

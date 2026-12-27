@@ -475,11 +475,27 @@ impl ReplicateSession {
 
                             log_event(&event, &lsn_str);
 
-                            if forward {
+                            // Relation events teach the applier each
+                            // table's replica-identity key columns (needed
+                            // to address UPDATEs that carry no old tuple);
+                            // they reach the applier even when
+                            // --emit-schema keeps them from the sinks.
+                            if matches!(event, WalEvent::Relation { .. }) {
                                 if let Some(applier) = applier.as_deref_mut() {
                                     if let Err(e) = applier.handle_event(&event).await {
                                         error!(error = %e, "PG applier event failed");
                                         break;
+                                    }
+                                }
+                            }
+
+                            if forward {
+                                if let Some(applier) = applier.as_deref_mut() {
+                                    if !matches!(event, WalEvent::Relation { .. }) {
+                                        if let Err(e) = applier.handle_event(&event).await {
+                                            error!(error = %e, "PG applier event failed");
+                                            break;
+                                        }
                                     }
                                 }
 
@@ -870,6 +886,7 @@ mod tests {
     struct ApplierLog {
         began: usize,
         commits: usize,
+        relations: usize,
         events: Vec<WalEvent>,
     }
 
@@ -885,6 +902,12 @@ mod tests {
         }
         async fn handle_event(&mut self, event: &WalEvent) -> Result<()> {
             let mut log = self.log.lock().unwrap();
+            if matches!(event, WalEvent::Relation { .. }) {
+                // Key-column learning, not a DML delivery: counted apart
+                // so fail_on indexes DML events only.
+                log.relations += 1;
+                return Ok(());
+            }
             if Some(log.events.len()) == self.fail_on {
                 drop(log);
                 anyhow::bail!("applier failed");
@@ -1194,6 +1217,9 @@ mod tests {
         assert_eq!(log.began, 1);
         assert_eq!(log.commits, 1);
         assert_eq!(log.events.len(), 2);
+        // The Relation reached the applier (key-column learning) even
+        // though --emit-schema is off and the sink never saw it.
+        assert_eq!(log.relations, 1);
         assert_eq!(h.sink_sent().len(), 2);
     }
 

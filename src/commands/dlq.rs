@@ -1266,23 +1266,43 @@ mod tests {
     /// twice (crash after apply, before DLQ removal) is a no-op.
     #[test]
     fn postgres_replay_insert_is_idempotent_by_default() {
-        use crate::commands::replicate::{statement_for, OnConflict, SchemaMap};
+        use crate::commands::replicate::{
+            statement_for, KeyColumns, OnConflict, SchemaMap, TargetShape,
+        };
         let event = replay_wal_event(&insert_record()).unwrap();
-        let sql = statement_for(&event, &SchemaMap::new(), OnConflict::DoNothing)
-            .unwrap()
-            .expect("insert must produce a statement");
-        assert!(sql.contains("ON CONFLICT DO NOTHING"), "sql: {sql}");
-        let strict = statement_for(&event, &SchemaMap::new(), OnConflict::Error)
-            .unwrap()
-            .unwrap();
-        assert!(!strict.contains("ON CONFLICT"), "sql: {strict}");
+        let stmt = statement_for(
+            &event,
+            &SchemaMap::new(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+        )
+        .unwrap()
+        .expect("insert must produce a statement");
+        assert!(
+            stmt.sql.contains("ON CONFLICT DO NOTHING"),
+            "sql: {}",
+            stmt.sql
+        );
+        let strict = statement_for(
+            &event,
+            &SchemaMap::new(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::Error,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!strict.sql.contains("ON CONFLICT"), "sql: {}", strict.sql);
     }
 
     /// Non-WAL payloads and unapplicable DML fail loudly so the record
     /// stays in the DLQ; boundary events are a no-op success.
     #[test]
     fn postgres_replay_rejects_non_wal_and_unapplicable() {
-        use crate::commands::replicate::{statement_for, OnConflict, SchemaMap};
+        use crate::commands::replicate::{
+            statement_for, KeyColumns, OnConflict, SchemaMap, TargetShape,
+        };
         let consume = DlqRecord::new("consume", "webhook", json!({"a": 1}), 4, "down");
         assert!(replay_wal_event(&consume).is_err());
 
@@ -1295,7 +1315,14 @@ mod tests {
             "down",
         );
         let event = replay_wal_event(&update_no_old).unwrap();
-        let err = statement_for(&event, &SchemaMap::new(), OnConflict::DoNothing).unwrap_err();
+        let err = statement_for(
+            &event,
+            &SchemaMap::new(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("WHERE"), "err: {err}");
 
         let begin = DlqRecord::new(
@@ -1306,11 +1333,15 @@ mod tests {
             "down",
         );
         let event = replay_wal_event(&begin).unwrap();
-        assert!(
-            statement_for(&event, &SchemaMap::new(), OnConflict::DoNothing)
-                .unwrap()
-                .is_none()
-        );
+        assert!(statement_for(
+            &event,
+            &SchemaMap::new(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing
+        )
+        .unwrap()
+        .is_none());
     }
 
     /// Real-target proof, run when PGX_TEST_TARGET_URL points at a

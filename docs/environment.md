@@ -29,6 +29,7 @@ other processes of the same user — prefer a config profile
 |---|---|
 | `PGX_TLS_CA` | CA bundle (PEM) for PostgreSQL TLS; also roots `amqps://` / `tls://` / `wss://` broker connections |
 | `PGX_TLS_CERT` / `PGX_TLS_KEY` | Client certificate/key pair (PEM): PostgreSQL mTLS, and client identity on TLS broker/webhook/ES endpoints |
+| `PGX_TLS_P12` / `PGX_TLS_P12_PASSWORD` | PKCS#12 client identity for the RabbitMQ `amqps://` sink (lapin accepts no PEM identity); plain `amqp://` ignores it |
 | `PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY` | libpq spellings of the three above, honored as fallbacks |
 
 ## Sink and source endpoints
@@ -89,7 +90,8 @@ names are rejected, since pgx would overwrite them per event.
 
 `PGX_PAYLOAD` (full event JSON), `PGX_OP`, `PGX_SCHEMA`, `PGX_TABLE`,
 `PGX_TABLES`, `PGX_LSN`, `PGX_NEW`, `PGX_OLD`, `PGX_XID`,
-`PGX_EVENT_ID`, `PGX_SOURCE`; DLQ replay adds `PGX_DLQ_ID`,
+`PGX_EVENT_ID`, `PGX_SOURCE`, `PGX_PID`, `PGX_EVENT_TYPE`,
+`PGX_SCHEMA_VERSION`; DLQ replay adds `PGX_DLQ_ID`,
 `PGX_SINK_KIND`, `PGX_CHANNEL`, `PGX_TOPIC`.
 
 ## Test and benchmark only

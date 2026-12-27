@@ -34,6 +34,31 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
+/// Ways a Postgres-sink event can fail to land without failing delivery.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ApplierDivergence {
+    SkippedEvent,
+    ZeroRowUpdate,
+}
+
+impl ApplierDivergence {
+    pub(crate) const ALL: [Self; 2] = [Self::SkippedEvent, Self::ZeroRowUpdate];
+
+    fn index(self) -> usize {
+        match self {
+            Self::SkippedEvent => 0,
+            Self::ZeroRowUpdate => 1,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SkippedEvent => "skipped_event",
+            Self::ZeroRowUpdate => "zero_row_update",
+        }
+    }
+}
+
 /// Counters/gauges shared between the session, the slot monitor, and the
 /// HTTP responder. All updates are relaxed atomics: metrics must never
 /// add synchronization to the delivery path.
@@ -48,6 +73,11 @@ pub(crate) struct Metrics {
     /// persists.
     delivery_failures_by_class: [AtomicU64; 3],
     dlq_written: AtomicU64,
+    /// Postgres-applier divergences by kind (skipped_event /
+    /// zero_row_update): the target silently missing a row is the one
+    /// failure delivery counters cannot see, so it gets its own series
+    /// to alert on instead of only a WARN line.
+    applier_divergences: [AtomicU64; 2],
     sessions_started: AtomicU64,
     ready: AtomicBool,
     slot_seen: AtomicBool,
@@ -90,6 +120,7 @@ impl Metrics {
             delivery_failures: AtomicU64::new(0),
             delivery_failures_by_class: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             dlq_written: AtomicU64::new(0),
+            applier_divergences: [AtomicU64::new(0), AtomicU64::new(0)],
             sessions_started: AtomicU64::new(0),
             ready: AtomicBool::new(false),
             slot_seen: AtomicBool::new(false),
@@ -107,6 +138,10 @@ impl Metrics {
     pub(crate) fn inc_delivery_failure(&self, class: ErrorClass) {
         self.delivery_failures.fetch_add(1, Ordering::Relaxed);
         self.delivery_failures_by_class[class.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn inc_applier_divergence(&self, kind: ApplierDivergence) {
+        self.applier_divergences[kind.index()].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn inc_dlq_written(&self) {
@@ -225,6 +260,19 @@ impl Metrics {
             "Dead-letter copies written for undelivered events.",
             self.dlq_written.load(Ordering::Relaxed),
         );
+        let _ = writeln!(
+            out,
+            "# HELP pgx_applier_divergences_total Postgres sink events that did not land on the target (skipped_event: no usable WHERE; zero_row_update: addressed row missing on target). Target has diverged; re-sync or backfill."
+        );
+        let _ = writeln!(out, "# TYPE pgx_applier_divergences_total counter");
+        for kind in ApplierDivergence::ALL {
+            let _ = writeln!(
+                out,
+                "pgx_applier_divergences_total{{kind=\"{}\"}} {}",
+                kind.as_str(),
+                self.applier_divergences[kind.index()].load(Ordering::Relaxed)
+            );
+        }
         if let Some(depth) = self.dlq_depth() {
             gauge(
                 &mut out,
@@ -452,9 +500,20 @@ mod tests {
         m.inc_delivered();
         m.inc_delivered();
         m.inc_delivery_failure(ErrorClass::Operator);
+        m.inc_applier_divergence(ApplierDivergence::SkippedEvent);
+        m.inc_applier_divergence(ApplierDivergence::ZeroRowUpdate);
+        m.inc_applier_divergence(ApplierDivergence::ZeroRowUpdate);
         let text = m.render();
         assert!(text.contains("pgx_events_delivered_total 2"), "{text}");
         assert!(text.contains("pgx_delivery_failures_total 1"), "{text}");
+        assert!(
+            text.contains("pgx_applier_divergences_total{kind=\"skipped_event\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("pgx_applier_divergences_total{kind=\"zero_row_update\"} 2"),
+            "{text}"
+        );
         assert!(
             text.contains("pgx_delivery_failures_by_class_total{class=\"operator\"} 1"),
             "{text}"
@@ -511,6 +570,72 @@ mod tests {
         let text = m.render();
         assert!(text.contains("pgx_dlq_depth 0"), "{text}");
         assert!(!text.contains("pgx_dlq_oldest_age_seconds"), "{text}");
+    }
+
+    #[test]
+    fn shipped_dashboard_and_alerts_only_query_emitted_metrics() {
+        // docs/grafana-dashboard.json and docs/prometheus-alerts.yml
+        // are shipped for operators to import/load, but nothing tied
+        // the metric names they query to what render() actually
+        // emits: renaming a metric (or a label value) would leave
+        // panels and alert rules silently querying series that never
+        // exist — an alert that can never fire looks exactly like a
+        // healthy system. Populate every conditional gauge (slot
+        // observed, DLQ with a live record for oldest-age) and check
+        // each pgx_* name — and each name{label="value"} selector —
+        // referenced by the artifacts against the rendered output.
+        use crate::dlq::DlqRecord;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DlqStore::new(dir.path().join("dlq.jsonl")));
+        let mut record = DlqRecord::new("replicate", "webhook", serde_json::json!(1), 4, "boom");
+        record.created_at = "2020-01-01T00:00:00Z".to_string();
+        store.append(&record).unwrap();
+        let m = Metrics::new();
+        m.observe_slot(true, Some(4096), Some(8192));
+        m.set_dlq_store(store);
+        let rendered = m.render();
+        let emitted: std::collections::BTreeSet<&str> = rendered
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split(['{', ' ']).next())
+            .collect();
+        assert!(emitted.len() >= 10, "render emitted too little: {rendered}");
+
+        for (name, artifact) in [
+            (
+                "docs/grafana-dashboard.json",
+                include_str!("../../../docs/grafana-dashboard.json"),
+            ),
+            (
+                "docs/prometheus-alerts.yml",
+                include_str!("../../../docs/prometheus-alerts.yml"),
+            ),
+        ] {
+            let mut referenced = 0;
+            for (idx, _) in artifact.match_indices("pgx_") {
+                let rest = &artifact[idx..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(rest.len());
+                let metric = &rest[..end];
+                referenced += 1;
+                assert!(
+                    emitted.contains(metric),
+                    "{name} queries {metric}, which render() never emits; emitted: {emitted:?}"
+                );
+                // A label selector must match an emitted series
+                // exactly, label value included.
+                if rest[end..].starts_with('{') {
+                    let close = rest[end..].find('}').expect("selector closes") + end;
+                    let selector = &rest[..=close];
+                    assert!(
+                        rendered.contains(selector),
+                        "{name} queries {selector}, which render() never emits"
+                    );
+                }
+            }
+            assert!(referenced > 0, "{name} references no pgx_* metrics");
+        }
     }
 
     #[tokio::test]

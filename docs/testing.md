@@ -5,23 +5,24 @@ Counts as of 2026-12-27 (`cargo test --all-features -- --list`).
 
 ## Shape of the suite
 
-620 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
-integration directory. 610 pass by default, 10 are `#[ignore]`d
+656 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
+integration directory. 644 pass by default, 10 are `#[ignore]`d
 (env-gated real-service tests and benchmarks/performance probes;
 see `docs/benchmarks.md`).
 
 | Area | Tests | What they cover |
 |---|---|---|
-| `commands` | 237 | replicate 122 (filter 28, applier 24, session 15, sinks 14, snapshot/backfill 12, transforms, metrics, bench), consume 60 + consume_session 16 (GraphQL mutate sink, sink resolution, embed config, error policy, dedupe ordering), dlq replay 17, mcp 9, listen/profiles/psql |
-| `replication` | 82 | event JSON + golden-format compatibility (25), client, pgoutput decoder, proto parsing, slot health, LSN math |
-| `utils` | 84 | config parsing (24), session loop, formatting, signal handling, error classification, backoff, credential redaction, bounded file/probe helpers |
-| `consumer` | 33 | kafka/rabbitmq/nats message handling, kv, message-id, dedupe |
-| `downstream` | 49 | ES bulk buffer incl. confirmed-push ack semantics, raw-document push and typed `_bulk` response parsing with Value fallback (15), webhook/kafka/elasticsearch/shell delivery key propagation, webhook blackhole timeout, shell hanging-command timeout |
+| `commands` | 292 | replicate 129 (filter 28, applier 30, session 15, sinks 14, snapshot/backfill 12, transforms, metrics, bench), consume 60 + consume_session 16 (GraphQL mutate sink, sink resolution, embed config, error policy, dedupe ordering), dlq replay 17, mcp 10, listen/profiles/psql |
+| `replication` | 84 | event JSON + golden-format compatibility + documented JSON examples must match the event schema (26), client, pgoutput decoder, proto parsing, slot health, LSN math |
+| `utils` | 97 | config parsing (26), session loop, formatting, signal handling, error classification, backoff, credential redaction, bounded file/probe helpers |
+| `consumer` | 34 | kafka/rabbitmq/nats message handling, kv, message-id, dedupe |
+| `downstream` | 52 | ES bulk buffer incl. confirmed-push ack semantics, raw-document push and typed `_bulk` response parsing with Value fallback (15), webhook/kafka/elasticsearch/shell delivery key propagation, webhook blackhole timeout, shell hanging-command timeout |
 | `embed` | 23 | template rendering, wire formats |
 | `graphql` | 22 | batching, connection pool, executor, query building |
 | `dlq` | 15 | JSONL store: append/update/tombstone folding, depth scan, corrupt lines, index summaries + offset load |
-| `panic_hook_tests` | 2 | panic message credential redaction |
-| `sigpipe_tests` | 7 | one-shot SIGPIPE reset vs streaming keep-ignored, help/version write-failure exit, psql -c vs connection -c, whole-tree clap flag-collision validation, documented PGX_LOG_JSON values, every clap env binding documented in docs/environment.md |
+| `main` | 22 | CLI definition, env/flag/subcommand documentation anti-drift, log filter parsing, panic hook, SIGPIPE/exit-code behaviour |
+| `panic_hook_tests` | 3 | panic message credential redaction |
+| `sigpipe_tests` | 23 | one-shot SIGPIPE reset vs streaming keep-ignored, help/version write-failure exit, psql -c vs connection -c, whole-tree clap flag-collision validation, documented PGX_LOG_JSON values, every clap env binding documented in docs/environment.md and every documented env var still read somewhere in src/ and every env var read/set directly in code documented, every documented long flag present in the clap tree, every documented `pgx ...` invocation's subcommand path present in the clap tree, docs/ops-artifact/script/markdown-link anti-drift scans, README Cargo-features table vs Cargo.toml, every documented shell snippet parses under `bash -n`, every documented flag default matches clap help/defaults, every documented sql snippet is well-formed `;`-terminated statements |
 | `tests` | 1 | crate-level smoke |
 
 Mock-server tests (real TCP, fake downstream): Elasticsearch bulk
@@ -88,8 +89,17 @@ of them skipped vacuously).
   wire-level equivalent of a PG restart or network drop — and asserts
   the same pgx process reconnects on the same slot and delivers rows
   inserted during the outage, with stable `event_id` on any
-  redelivery. A full server restart (slot surviving on disk) and a
-  minutes-long outage are not exercised; backoff behaviour is
+  redelivery. A full server restart (slot surviving on disk) is
+  covered locally by `scripts/fault_pg_restart.sh`: it creates its
+  own throwaway cluster with initdb, crashes it
+  (`pg_ctl stop -m immediate`, with a row inserted immediately before
+  the crash) and clean-restarts it (`-m fast`), asserting the
+  postmaster start time changes, the same pgx process reconnects on
+  the same slot, and nothing is lost; it passed locally against real
+  PostgreSQL 16.16 on 2026-12-27 (negative control with a fake
+  binary fails). It is not wired into CI — the integration job
+  cannot restart its service container from inside the job — and a
+  minutes-long outage is still not exercised; backoff behaviour is
   unit-tested. Results count only once CI has run it.
   `scripts/semantics_pg.sh` (wired into the CI `integration` job)
   asserts the live shapes for no-primary-key tables (DELETE with
@@ -109,9 +119,17 @@ of them skipped vacuously).
   completeness, row order, unique `event_id`s, a single BEGIN/COMMIT
   bracket with no interleaving, and that the stream keeps flowing
   after. Peak RSS is printed, not asserted. The Postgres applier
-  sink under a huge transaction (buffered whole by design) and
-  in-progress transaction streaming are not covered. Results count
-  only once CI has run it.
+  sink under a huge transaction is covered by
+  `scripts/applier_large_txn_pg.sh` (CI `integration` job): 100,000
+  rows in one source transaction must land atomically (a poller
+  sampling the target count never observes a partial count), then a
+  large UPDATE and DELETE transaction land exactly; run locally
+  against real PostgreSQL 16 (2026-12-27, PASS) — its first run
+  caught every non-key UPDATE being skipped under REPLICA IDENTITY
+  DEFAULT (pgoutput omits the old tuple when the key is unchanged),
+  now fixed by addressing the row via the key columns learned from
+  Relation events. In-progress transaction streaming is not covered.
+  Results count only once CI has run it.
 - **Sink outage**: `scripts/fault_sink_outage.sh` (wired into the CI
   `integration` job) points the webhook sink at a receiver returning
   500 for two inserted rows, then 200: the rows must be retried and
@@ -239,7 +257,14 @@ of them skipped vacuously).
   substitute, not RabbitMQ itself) both fail `UnknownIssuer`
   without the bundle and deliver with `PGX_TLS_CA` set. Kafka
   SASL_SSL has construction-level tests only; no live SSL broker
-  run yet.
+  run yet. Hostname verification (verify-full, not just chain) was
+  verified locally 2026-12-27 against PostgreSQL 16.16 `ssl=on`
+  with a private-CA certificate valid for `localhost` only: dialing
+  `127.0.0.1` fails (`certificate not valid for name`), dialing
+  `localhost` streams. The raw replication upgrade is pinned by the
+  `tls_upgrade_verifies_hostname_against_dialed_host` unit test
+  (scripted rustls peer, fixture CA/leaf); the control-plane path
+  goes through tokio-postgres-rustls with the same host name.
 - **Version matrix**: a `pg-matrix` CI job runs the env-gated
   real-PostgreSQL tests and `scripts/pg_matrix_smoke.sh` (streaming
   insert → event assertion) against PostgreSQL 15–19, asserting the

@@ -33,9 +33,11 @@ the first run performs a consistent initial copy and then streams:
    added, e.g.:
 
    ```json
-   {"op":"insert","event_id":"snapshot:public.orders:[[\"id\",\"42\"]]:9f2c…",
-    "rel_id":16391,"schema":"public","table":"orders",
-    "schema_version":"9f2c…","snapshot":true,"new":{"id":"42", …}}
+   {"op": "insert",
+    "event_id": "snapshot:public.orders:[[\"id\",\"42\"]]:9f2c1a",
+    "rel_id": 16391, "schema": "public", "table": "orders",
+    "schema_version": "9f2c1a", "snapshot": true,
+    "new": {"id": "42", "status": "pending"}}
    ```
 
    Shell/webhook-style sinks also see `PGX_SOURCE=snapshot` in the event

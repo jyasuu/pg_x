@@ -1,5 +1,11 @@
 # pgx MCP Server Implementation Plan
 
+> **Historical plan, kept for design context — not current operator
+> documentation.** Steps 1–6 below are implemented (`src/commands/mcp/`,
+> stdio + streamable-HTTP transport, Bearer token and OIDC/JWKS auth);
+> for current flags run `pgx mcp --help`. The "Future Enhancements"
+> list is unimplemented and unscheduled.
+
 ## Overview
 Add MCP (Model Context Protocol) server support to pgx, allowing LLMs (Claude, etc.) to interact with PostgreSQL through pgx as an MCP server.
 

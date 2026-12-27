@@ -421,18 +421,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReplicationProtocol<S> {
     // ── Startup ───────────────────────────────────────────────────────────────
 
     async fn startup(&mut self) -> ReplResult<()> {
-        write_startup_message(
-            &mut self.stream,
-            196608,
-            &[
-                ("user", self.cfg.user.as_str()),
-                ("database", self.cfg.database.as_str()),
-                ("replication", "database"),
-                ("client_encoding", "UTF8"),
-                ("application_name", "pgx-replicate"),
-            ],
-        )
-        .await
+        // Pin value-output settings (see CANONICAL_VALUE_SETTINGS):
+        // pgoutput renders dates/intervals/bytea/floats with the
+        // walsender session's settings, which otherwise inherit the
+        // source database/role defaults and can silently change meaning
+        // when parsed on the target.
+        let mut params: Vec<(&str, &str)> = vec![
+            ("user", self.cfg.user.as_str()),
+            ("database", self.cfg.database.as_str()),
+            ("replication", "database"),
+            ("client_encoding", "UTF8"),
+            ("application_name", "pgx-replicate"),
+        ];
+        params.extend_from_slice(super::CANONICAL_VALUE_SETTINGS);
+        write_startup_message(&mut self.stream, 196608, &params).await
     }
 
     // ── Authentication ────────────────────────────────────────────────────────
@@ -944,7 +946,25 @@ async fn negotiate_tls(
 #[cfg(feature = "tls")]
 async fn negotiate_tls_inner(
     cfg: &ReplicationConfig,
+    tcp: TcpStream,
+) -> ReplResult<tokio_rustls::client::TlsStream<TcpStream>> {
+    let config = crate::utils::tls::client_config()
+        .map_err(|e| ReplError::Protocol(format!("TLS client config: {e}")))?;
+    negotiate_tls_with_config(cfg, tcp, config).await
+}
+
+/// TLS upgrade with an explicit client config (split out so tests can
+/// pin the trust roots without mutating process environment). The
+/// server name verified against the certificate is `cfg.host` — the
+/// name the operator dialed, never a hardcoded or IP-substituted one:
+/// a certificate valid for some other name must fail the handshake
+/// (the jackc/pgx CVE-2026-160082 class of bug is a client that
+/// verifies the chain but not the name).
+#[cfg(feature = "tls")]
+async fn negotiate_tls_with_config(
+    cfg: &ReplicationConfig,
     mut tcp: TcpStream,
+    config: rustls::ClientConfig,
 ) -> ReplResult<tokio_rustls::client::TlsStream<TcpStream>> {
     use std::sync::Arc;
 
@@ -971,9 +991,6 @@ async fn negotiate_tls_inner(
             )))
         }
     }
-
-    let config = crate::utils::tls::client_config()
-        .map_err(|e| ReplError::Protocol(format!("TLS client config: {e}")))?;
 
     let connector = RustlsTlsConnector::from(Arc::new(config));
     let domain = rustls::pki_types::ServerName::try_from(cfg.host.clone())
@@ -1293,6 +1310,8 @@ mod tests {
         assert!(s.contains("user\0alice\0"));
         assert!(s.contains("database\0postgres\0"));
         assert!(s.contains("replication\0database\0"));
+        assert!(s.contains("datestyle\0ISO, YMD\0"), "{s:?}");
+        assert!(s.contains("intervalstyle\0postgres\0"), "{s:?}");
 
         assert!(handle.await.unwrap().is_ok());
     }
@@ -1749,6 +1768,114 @@ mod tests {
         // Every truncation of a valid row: Ok/Err, never panic.
         for cut in 0..b.len() {
             let _ = parse_data_row(&b[..cut]);
+        }
+    }
+
+    // Fixture CA + leaf (SAN DNS:localhost only, EC P-256), generated
+    // for this test; the leaf key is below.
+    #[cfg(feature = "tls")]
+    const TLS_FIXTURE_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBqjCCAVCgAwIBAgIUd1qqeIJCwACfXkj1UYPJnnSQugAwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOcGd4LWZpeHR1cmUtY2EwHhcNMjYxMjI3MTExNzI4WhcNMzYx
+MjI0MTExNzI4WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAAT9H9neaWRdRikNjwPFfqbwcE83ZO1/12PFJAKzz/a580y15TdX
+uJaJeQNZ4P3T6e3m8ul/y2UqSyxVlP36UKhNo3sweTAUBgNVHREEDTALgglsb2Nh
+bGhvc3QwDAYDVR0TAQH/BAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAdBgNVHQ4E
+FgQUbxRwgIryIfUzCzFKPI/Miz+MKvUwHwYDVR0jBBgwFoAUxk13PigTLFE+jRpO
+10mJymlpE+UwCgYIKoZIzj0EAwIDSAAwRQIgXuSo5NDhpcBUv4Ho8Y7gwZQIfb8A
+cgut+wUlWvJR+3gCIQC4AvF2hQmNWGEGX7LYmymBKA1G7Hot4OaxBL1jCjVRRg==
+-----END CERTIFICATE-----
+";
+    #[cfg(feature = "tls")]
+    const TLS_FIXTURE_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBljCCAT2gAwIBAgIUPoWNxf0F0WHbHjekxBT+3/Qi93AwCgYIKoZIzj0EAwIw\nGTEXMBUGA1UEAwwOcGd4LWZpeHR1cmUtY2EwHhcNMjYxMjI3MTExNzI4WhcNMzYx\nMjI0MTExNzI4WjAZMRcwFQYDVQQDDA5wZ3gtZml4dHVyZS1jYTBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABK/+kEOfHSh+Md0Q5Y1Z2vRv7Rp/vIU2GqXdlzvaflJm\nKD9ouyz9LrXHTtcCZDk99c1Iqat5ViY93HfDsCLx4qejYzBhMB0GA1UdDgQWBBTG\nTXc+KBMsUT6NGk7XSYnKaWkT5TAfBgNVHSMEGDAWgBTGTXc+KBMsUT6NGk7XSYnK\naWkT5TAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwICBDAKBggqhkjOPQQD\nAgNHADBEAiA5NI4UGRAEecnvCeDP8dnze+6bdSuHWMVSVEAiiRbZSAIgOhhpxHsi\nnm3K9sykE6fVN8nfUHQc++R2+d2fvq9mPec=\n-----END CERTIFICATE-----\n";
+    #[cfg(feature = "tls")]
+    const TLS_FIXTURE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3H61PEWQt9/DrBSS
+hD5da+yOJhleOODF8RDi6pHkQMKhRANCAAT9H9neaWRdRikNjwPFfqbwcE83ZO1/
+12PFJAKzz/a580y15TdXuJaJeQNZ4P3T6e3m8ul/y2UqSyxVlP36UKhN
+-----END PRIVATE KEY-----
+";
+
+    /// One scripted TLS peer: answers the SSLRequest with 'S', then
+    /// serves the fixture certificate. Returns the bound address.
+    #[cfg(feature = "tls")]
+    async fn spawn_tls_fixture_peer() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut ssl_request = [0u8; 8];
+            sock.read_exact(&mut ssl_request).await.unwrap();
+            sock.write_all(b"S").await.unwrap();
+            let chain: Vec<_> = crate::utils::tls::parse_pem_certs(TLS_FIXTURE_CERT_PEM, "f.pem")
+                .unwrap()
+                .into_iter()
+                .map(rustls::pki_types::CertificateDer::from)
+                .collect();
+            let key =
+                crate::utils::tls::parse_private_key_pem(TLS_FIXTURE_KEY_PEM, "f.key").unwrap();
+            #[allow(deprecated)]
+            let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
+            // Handshake outcome is the client's assertion; a rejected
+            // name surfaces here as an accept error and is expected.
+            let _ = acceptor.accept(sock).await;
+        });
+        addr
+    }
+
+    #[cfg(feature = "tls")]
+    fn tls_fixture_client_config() -> rustls::ClientConfig {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in crate::utils::tls::parse_pem_certs(TLS_FIXTURE_CA_PEM, "ca.pem").unwrap() {
+            roots
+                .add(rustls::pki_types::CertificateDer::from(cert))
+                .unwrap();
+        }
+        #[allow(deprecated)]
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+    }
+
+    /// Hostname verification on the raw replication TLS upgrade: the
+    /// fixture certificate is valid for `localhost` only, so dialing
+    /// it as `127.0.0.1` must fail even though the chain verifies
+    /// (verify-ca without verify-full is the CVE-2026-160082 class),
+    /// and dialing `localhost` must succeed.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_upgrade_verifies_hostname_against_dialed_host() {
+        for (host, expect_ok) in [("127.0.0.1", false), ("localhost", true)] {
+            let addr = spawn_tls_fixture_peer().await;
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let cfg = ReplicationConfig {
+                host: host.into(),
+                port: addr.port(),
+                use_tls: true,
+                ..ReplicationConfig::default()
+            };
+            let result = negotiate_tls_with_config(&cfg, tcp, tls_fixture_client_config()).await;
+            if expect_ok {
+                assert!(result.is_ok(), "host {host}: {:?}", result.err());
+            } else {
+                let err = result.err().unwrap().to_string();
+                assert!(
+                    err.contains("not valid for name"),
+                    "host {host} must fail name verification: {err}"
+                );
+            }
         }
     }
 }

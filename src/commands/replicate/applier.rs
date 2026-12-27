@@ -14,8 +14,10 @@ const APPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on (re)connecting to the target, matching `utils::db`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+use super::metrics::{ApplierDivergence, Metrics};
 use super::{OnConflict, PostgresArgs};
 use crate::replication::event::{ColVal, Row, WalEvent};
+use std::sync::Arc;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Pure SQL layer (D4.1): every WAL event maps to a statement or an explicit,
@@ -23,6 +25,116 @@ use crate::replication::event::{ColVal, Row, WalEvent};
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub(crate) type SchemaMap = HashMap<(String, String), (String, String)>;
+
+/// Replica-identity key columns per (schema, table), learned from Relation
+/// events. pgoutput sends an UPDATE old tuple only when the key changed
+/// (or REPLICA IDENTITY FULL); with the key unchanged the new tuple's key
+/// values ARE the old key values, so the applier can still address the
+/// target row. Without this, every non-key UPDATE under the default
+/// REPLICA IDENTITY DEFAULT was skipped and the target silently diverged.
+pub(crate) type KeyColumns = HashMap<(String, String), Vec<String>>;
+
+/// GENERATED ALWAYS AS IDENTITY columns per (source schema, table),
+/// learned from the target catalog. An UPDATE may not SET such a column
+/// to anything but DEFAULT, and its value can never change on the
+/// source (the same restriction applies there), so the applier drops
+/// it from the SET list; without this every UPDATE on an identity
+/// table fails on the target and the slot redelivers forever. INSERTs
+/// need no such list: OVERRIDING SYSTEM VALUE covers them.
+pub(crate) type IdentityColumns = HashMap<(String, String), Vec<String>>;
+
+/// Whether the target table carries a DEFERRABLE unique / primary-key /
+/// exclusion constraint, per (source schema, table), learned from the
+/// target catalog. PostgreSQL rejects `ON CONFLICT DO NOTHING` (no
+/// arbiter) outright on such tables — "ON CONFLICT does not support
+/// deferrable unique constraints/exclusion constraints as arbiters" —
+/// so the default conflict clause wedged the stream on the first
+/// INSERT. Those tables get a plain INSERT instead: redelivery of an
+/// already-applied row then errors like `--on-conflict error`, which
+/// is strictly better than never applying at all.
+pub(crate) type DeferrableUniqueTables = HashMap<(String, String), bool>;
+
+/// Generated columns (GENERATED ALWAYS AS (...) STORED, and virtual
+/// generated columns on PostgreSQL 18+) per (source schema, table),
+/// learned from the target catalog. The target rejects any explicit
+/// value for such a column — INSERT naming it and UPDATE SETting it
+/// both error — so when the source sends the column as a plain value
+/// (plain source column mapped onto a generated target column, or a
+/// publication with publish_generated_columns) every transaction
+/// wedged the stream on redelivery. The applier drops the column and
+/// lets the target compute it from its own expression. (When both
+/// sides declare it generated, pgoutput and the snapshot copy already
+/// omit it; this covers the asymmetric shape.)
+pub(crate) type GeneratedColumns = HashMap<(String, String), Vec<String>>;
+
+/// Columns present on the target table, per (source schema, table),
+/// learned from the target catalog. A target table may carry a subset
+/// of the source columns (native logical replication ignores publisher
+/// columns missing on the subscriber); naming a missing column in
+/// INSERT/UPDATE/DELETE made PostgreSQL reject every statement, so
+/// the snapshot failed outright and the stream wedged on redelivery.
+/// Source columns absent on the target are dropped from INSERT and
+/// UPDATE SET, and from WHERE addressing only when the remaining
+/// clauses still cover the full replica-identity key.
+pub(crate) type TargetColumns = HashMap<(String, String), Vec<String>>;
+
+/// Target-table shape the SQL generation depends on, learned from the
+/// target catalog per source table (see `ensure_target_shape`) and
+/// invalidated by a fresh Relation event.
+#[derive(Debug, Default)]
+pub(crate) struct TargetShape {
+    pub(crate) identity: IdentityColumns,
+    pub(crate) generated: GeneratedColumns,
+    pub(crate) deferrable_unique: DeferrableUniqueTables,
+    pub(crate) columns: TargetColumns,
+}
+
+impl TargetShape {
+    fn identity_cols(&self, schema: &str, table: &str) -> &[String] {
+        self.identity
+            .get(&(schema.to_string(), table.to_string()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn generated_cols(&self, schema: &str, table: &str) -> &[String] {
+        self.generated
+            .get(&(schema.to_string(), table.to_string()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn has_deferrable_unique(&self, schema: &str, table: &str) -> bool {
+        self.deferrable_unique
+            .get(&(schema.to_string(), table.to_string()))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether this table's shape has been learned (identity map is
+    /// the marker: all three maps are filled together).
+    fn is_learned(&self, key: &(String, String)) -> bool {
+        self.identity.contains_key(key)
+    }
+
+    /// Whether `col` exists on the target table. `true` when the shape
+    /// has not been learned (missing table, or a path that never
+    /// queries the catalog): generation then names the column and the
+    /// target's own error surfaces, instead of silently dropping data.
+    fn has_column(&self, schema: &str, table: &str, col: &str) -> bool {
+        match self.columns.get(&(schema.to_string(), table.to_string())) {
+            Some(cols) => cols.iter().any(|c| c == col),
+            None => true,
+        }
+    }
+
+    fn invalidate(&mut self, key: &(String, String)) {
+        self.identity.remove(key);
+        self.generated.remove(key);
+        self.deferrable_unique.remove(key);
+        self.columns.remove(key);
+    }
+}
 
 /// Parse `--schema-map src_schema.src_table=tgt_schema.tgt_table` entries.
 ///
@@ -77,9 +189,50 @@ pub(crate) fn parse_schema_map(mappings: &[String]) -> Result<SchemaMap> {
 
 /// A single target statement, or an explicit skip. A skipped row is a verified
 /// decision (e.g. no usable key) and is never sent to the target.
+/// One generated target statement plus what its row count proves.
+/// `expect_row` is set only where affecting zero rows cannot be an
+/// already-applied redelivery — an UPDATE addressed by the new tuple's
+/// (unchanged) key values: redelivering it matches the same row again,
+/// so zero rows means the row is missing on the target and it has
+/// diverged. INSERT (ON CONFLICT DO NOTHING), DELETE (already deleted),
+/// key-changing / REPLICA IDENTITY FULL UPDATE (old values no longer
+/// match after apply), and TRUNCATE can all legitimately affect zero
+/// rows on redelivery, so they never set it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ApplyStatement {
+    pub(crate) sql: String,
+    pub(crate) expect_row: bool,
+    pub(crate) op: &'static str,
+    pub(crate) schema: String,
+    pub(crate) table: String,
+}
+
+impl ApplyStatement {
+    fn new(sql: String, op: &'static str, schema: &str, table: &str) -> Self {
+        Self {
+            sql,
+            expect_row: false,
+            op,
+            schema: schema.to_string(),
+            table: table.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Sql {
-    Stmt(String),
+    Stmt(ApplyStatement),
+    /// The event needs no target statement and nothing diverged: an
+    /// UPDATE whose new tuple carries only identity / generated /
+    /// unchanged-TOAST columns present on the target. The target row
+    /// already holds the correct values (identity never changes,
+    /// generated recomputes from its inputs, unchanged means the
+    /// source did not modify the column), so this must not count as
+    /// divergence or block DLQ replay the way a real skip does.
+    NoOp {
+        op: &'static str,
+        reason: &'static str,
+    },
     Skipped {
         op: &'static str,
         reason: &'static str,
@@ -88,17 +241,28 @@ pub(crate) enum Sql {
 
 /// Map every event in a source WAL transaction to its target statement,
 /// dropping skips. A skip is logged with the table context so it is visible,
-/// not silent data loss.
+/// not silent data loss. Returns the statements plus how many DML events
+/// were skipped (boundary/relation no-ops excluded) so the caller can
+/// count target divergence in metrics, not just logs.
 pub(crate) fn gen_statements(
     events: &[WalEvent],
     schema_map: &SchemaMap,
+    key_columns: &KeyColumns,
+    shape: &TargetShape,
     on_conflict: OnConflict,
-) -> Vec<String> {
+) -> (Vec<ApplyStatement>, usize) {
     let mut statements = Vec::new();
+    let mut skipped = 0;
     for event in events {
-        match gen_sql(event, schema_map, on_conflict) {
-            Sql::Stmt(sql) => statements.push(sql),
+        match gen_sql(event, schema_map, key_columns, shape, on_conflict) {
+            Sql::Stmt(stmt) => statements.push(stmt),
+            Sql::NoOp { op, reason } => {
+                tracing::debug!(op, reason, "WAL event needs no target statement");
+            }
             Sql::Skipped { op, reason } => {
+                if op != "event" {
+                    skipped += 1;
+                }
                 if let Some((schema, table)) = event.table_name() {
                     warn!(op, schema = %schema, table = %table, reason, "Skipping WAL event on target");
                 } else {
@@ -107,24 +271,38 @@ pub(crate) fn gen_statements(
             }
         }
     }
-    statements
+    (statements, skipped)
 }
 
-pub(crate) fn gen_sql(event: &WalEvent, schema_map: &SchemaMap, on_conflict: OnConflict) -> Sql {
+pub(crate) fn gen_sql(
+    event: &WalEvent,
+    schema_map: &SchemaMap,
+    key_columns: &KeyColumns,
+    shape: &TargetShape,
+    on_conflict: OnConflict,
+) -> Sql {
     match event {
         WalEvent::Insert {
             schema, table, new, ..
-        } => gen_insert(schema, table, new, schema_map, on_conflict),
+        } => gen_insert(schema, table, new, schema_map, shape, on_conflict),
         WalEvent::Update {
             schema,
             table,
             old,
             new,
             ..
-        } => gen_update(schema, table, old.as_ref(), new, schema_map),
+        } => gen_update(
+            schema,
+            table,
+            old.as_ref(),
+            new,
+            schema_map,
+            key_columns,
+            shape,
+        ),
         WalEvent::Delete {
             schema, table, old, ..
-        } => gen_delete(schema, table, old, schema_map),
+        } => gen_delete(schema, table, old, schema_map, key_columns, shape),
         WalEvent::Truncate {
             tables,
             cascade,
@@ -153,13 +331,21 @@ fn gen_insert(
     table: &str,
     new: &Row,
     schema_map: &SchemaMap,
+    shape: &TargetShape,
     on_conflict: OnConflict,
 ) -> Sql {
     let (tgt_schema, tgt_table) = map_table(schema, table, schema_map);
 
+    // Generated target columns reject explicit values (see
+    // GeneratedColumns); drop them and let the target compute them.
+    let generated = shape.generated_cols(schema, table);
     let mut cols: Vec<&String> = new
         .iter()
-        .filter(|(_, v)| !matches!(v, ColVal::Unchanged))
+        .filter(|(c, v)| {
+            !matches!(v, ColVal::Unchanged)
+                && !generated.contains(c)
+                && shape.has_column(schema, table, c)
+        })
         .map(|(c, _)| c)
         .collect();
     cols.sort();
@@ -167,7 +353,7 @@ fn gen_insert(
     if cols.is_empty() {
         return Sql::Skipped {
             op: "insert",
-            reason: "row has no sendable columns (all Unchanged); set REPLICA IDENTITY FULL",
+            reason: "row has no sendable columns (all Unchanged, generated, or missing on target); set REPLICA IDENTITY FULL",
         };
     }
 
@@ -180,17 +366,31 @@ fn gen_insert(
     // index matching a named target. A redelivered INSERT whose row is
     // already applied is skipped; the ordered replay of any later UPDATE /
     // DELETE in the same stream still converges the row.
+    // A deferrable unique/PK/exclusion constraint on the target makes
+    // PostgreSQL reject the arbiter-less ON CONFLICT clause itself
+    // (see DeferrableUniqueTables), so omit it for those tables.
+    let has_deferrable_unique = shape.has_deferrable_unique(schema, table);
     let conflict = match on_conflict {
-        OnConflict::DoNothing => " ON CONFLICT DO NOTHING",
-        OnConflict::Error => "",
+        OnConflict::DoNothing if !has_deferrable_unique => " ON CONFLICT DO NOTHING",
+        _ => "",
     };
-    Sql::Stmt(format!(
-        "INSERT INTO {}.{} ({}) VALUES ({}){}",
-        quote_ident(&tgt_schema),
-        quote_ident(&tgt_table),
-        col_names.join(", "),
-        col_vals.join(", "),
-        conflict,
+    // OVERRIDING SYSTEM VALUE: the WAL row carries the source's identity
+    // value, and a target column declared GENERATED ALWAYS AS IDENTITY
+    // rejects an explicit value without it — every INSERT then fails,
+    // the slot redelivers forever, and the stream wedges on the first
+    // row. The clause is a no-op on tables without an identity column.
+    Sql::Stmt(ApplyStatement::new(
+        format!(
+            "INSERT INTO {}.{} ({}) OVERRIDING SYSTEM VALUE VALUES ({}){}",
+            quote_ident(&tgt_schema),
+            quote_ident(&tgt_table),
+            col_names.join(", "),
+            col_vals.join(", "),
+            conflict,
+        ),
+        "insert",
+        schema,
+        table,
     ))
 }
 
@@ -200,13 +400,27 @@ fn gen_update(
     old: Option<&Row>,
     new: &Row,
     schema_map: &SchemaMap,
+    key_columns: &KeyColumns,
+    shape: &TargetShape,
 ) -> Sql {
     let (tgt_schema, tgt_table) = map_table(schema, table, schema_map);
     let qualified = format!("{}.{}", quote_ident(&tgt_schema), quote_ident(&tgt_table));
 
+    // GENERATED ALWAYS AS IDENTITY columns cannot be SET (only
+    // DEFAULT) and never change on the source; including one fails
+    // every UPDATE on the target and wedges the stream.
+    let identity = shape.identity_cols(schema, table);
+    // Generated columns likewise cannot be SET (see GeneratedColumns);
+    // they recompute from the columns that did change.
+    let generated = shape.generated_cols(schema, table);
     let mut set_cols: Vec<&String> = new
         .iter()
-        .filter(|(_, v)| !matches!(v, ColVal::Unchanged))
+        .filter(|(c, v)| {
+            !matches!(v, ColVal::Unchanged)
+                && !identity.contains(c)
+                && !generated.contains(c)
+                && shape.has_column(schema, table, c)
+        })
         .map(|(c, _)| c)
         .collect();
     set_cols.sort();
@@ -215,19 +429,61 @@ fn gen_update(
         .map(|c| format!("{} = {}", quote_ident(c), colval_to_sql(&new[*c])))
         .collect();
 
-    let where_clauses: Vec<String> = match old {
-        Some(old_row) => old_row
-            .iter()
-            .filter(|(_, v)| !matches!(v, ColVal::Unchanged))
-            .map(|(c, v)| format!("{} = {}", quote_ident(c), colval_to_sql(v)))
-            .collect(),
+    let mut expect_row = false;
+    let mut where_clauses: Vec<String> = match old {
+        Some(old_row) => match addressing_clauses(old_row, schema, table, key_columns, shape) {
+            Some(clauses) => clauses,
+            None => {
+                return Sql::Skipped {
+                    op: "update",
+                    reason: "replica-identity key column missing on target table",
+                }
+            }
+        },
         None => Vec::new(),
     };
+    if where_clauses.is_empty() {
+        // No old tuple: pgoutput omits it when the replica-identity key
+        // did not change, so the new tuple's key values address the row.
+        // A table with no key columns (no PK / REPLICA IDENTITY NOTHING)
+        // stays unaddressable and is skipped below, as before.
+        if let Some(keys) = key_columns.get(&(schema.to_string(), table.to_string())) {
+            where_clauses = keys
+                .iter()
+                .filter_map(|c| new.get(c).and_then(|v| where_clause(c, v)))
+                .collect();
+            // Partial key (a key column missing/Unchanged in the new
+            // tuple) must not address by a subset: that could update
+            // rows the source transaction never touched.
+            if where_clauses.len() != keys.len()
+                || !keys.iter().all(|k| shape.has_column(schema, table, k))
+            {
+                where_clauses.clear();
+            } else if !keys.is_empty() {
+                // Addressed by the new tuple's unchanged key: a
+                // redelivery matches the same row, so zero rows
+                // affected proves the row is missing on the target.
+                expect_row = true;
+            }
+        }
+    }
 
     if set_clauses.is_empty() {
+        // Nothing to SET. If every column is present on the target,
+        // the exclusions are only identity / generated / unchanged
+        // TOAST, whose target values are already correct — a no-op,
+        // not divergence. A column missing on the target (subset
+        // table) means source data has nowhere to land: keep that a
+        // loud skip so it counts as divergence.
+        if new.keys().all(|c| shape.has_column(schema, table, c)) {
+            return Sql::NoOp {
+                op: "update",
+                reason: "new tuple has only identity, generated, or unchanged columns; target already correct",
+            };
+        }
         return Sql::Skipped {
             op: "update",
-            reason: "new tuple has no sendable columns (all Unchanged)",
+            reason: "new tuple has no sendable columns (all Unchanged, identity, generated, or missing on target)",
         };
     }
 
@@ -238,23 +494,69 @@ fn gen_update(
         };
     }
 
-    Sql::Stmt(format!(
-        "UPDATE {} SET {} WHERE {}",
-        qualified,
-        set_clauses.join(", "),
-        where_clauses.join(" AND "),
-    ))
+    let mut stmt = ApplyStatement::new(
+        format!(
+            "UPDATE {} SET {} WHERE {}",
+            qualified,
+            set_clauses.join(", "),
+            where_clauses.join(" AND "),
+        ),
+        "update",
+        schema,
+        table,
+    );
+    stmt.expect_row = expect_row;
+    Sql::Stmt(stmt)
 }
 
-fn gen_delete(schema: &str, table: &str, old: &Row, schema_map: &SchemaMap) -> Sql {
+/// WHERE clauses addressing the target row from an old tuple. Clauses
+/// naming columns missing on the target (subset target table) are
+/// dropped only when the remaining clauses still cover the full
+/// replica-identity key — otherwise the statement could match rows
+/// the source transaction never touched, so `None` tells the caller
+/// to skip loudly instead.
+fn addressing_clauses(
+    old: &Row,
+    schema: &str,
+    table: &str,
+    key_columns: &KeyColumns,
+    shape: &TargetShape,
+) -> Option<Vec<String>> {
+    let pairs: Vec<(&String, String)> = old
+        .iter()
+        .filter_map(|(c, v)| where_clause(c, v).map(|clause| (c, clause)))
+        .collect();
+    let kept: Vec<(&String, String)> = pairs
+        .iter()
+        .filter(|(c, _)| shape.has_column(schema, table, c))
+        .cloned()
+        .collect();
+    if kept.len() != pairs.len() {
+        let keys = key_columns.get(&(schema.to_string(), table.to_string()))?;
+        if keys.is_empty() || !keys.iter().all(|k| kept.iter().any(|(c, _)| *c == k)) {
+            return None;
+        }
+    }
+    Some(kept.into_iter().map(|(_, clause)| clause).collect())
+}
+
+fn gen_delete(
+    schema: &str,
+    table: &str,
+    old: &Row,
+    schema_map: &SchemaMap,
+    key_columns: &KeyColumns,
+    shape: &TargetShape,
+) -> Sql {
     let (tgt_schema, tgt_table) = map_table(schema, table, schema_map);
     let qualified = format!("{}.{}", quote_ident(&tgt_schema), quote_ident(&tgt_table));
 
-    let where_clauses: Vec<String> = old
-        .iter()
-        .filter(|(_, v)| !matches!(v, ColVal::Unchanged))
-        .map(|(c, v)| format!("{} = {}", quote_ident(c), colval_to_sql(v)))
-        .collect();
+    let Some(where_clauses) = addressing_clauses(old, schema, table, key_columns, shape) else {
+        return Sql::Skipped {
+            op: "delete",
+            reason: "replica-identity key column missing on target table",
+        };
+    };
 
     if where_clauses.is_empty() {
         return Sql::Skipped {
@@ -263,10 +565,15 @@ fn gen_delete(schema: &str, table: &str, old: &Row, schema_map: &SchemaMap) -> S
         };
     }
 
-    Sql::Stmt(format!(
-        "DELETE FROM {} WHERE {}",
-        qualified,
-        where_clauses.join(" AND ")
+    Sql::Stmt(ApplyStatement::new(
+        format!(
+            "DELETE FROM {} WHERE {}",
+            qualified,
+            where_clauses.join(" AND ")
+        ),
+        "delete",
+        schema,
+        table,
     ))
 }
 
@@ -316,25 +623,35 @@ fn gen_truncate(
     if cascade {
         sql.push_str(" CASCADE");
     }
-    Sql::Stmt(sql)
+    Sql::Stmt(ApplyStatement::new(sql, "truncate", "", &tables.join(",")))
 }
 
 fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+/// SQL string literal for a column value. `E''` form with backslash and
+/// quote escaping is independent of the target session's
+/// `standard_conforming_strings`: with it off (legacy target database or
+/// role setting), a plain literal reinterprets backslash escapes, so a
+/// bytea value (`\xdeadbeef`) failed bytea input and wedged the stream
+/// on redelivery, and text like `C:\temp` silently landed with a tab.
+/// Same form as the snapshot resume cursor's literal.
 fn quote_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for c in s.chars() {
-        if c == '\'' {
-            out.push_str("''");
-        } else {
-            out.push(c);
-        }
+    format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+/// One WHERE equality for addressing a target row. NULL must be
+/// `IS NULL`: `col = NULL` is never true, so a REPLICA IDENTITY FULL
+/// old tuple containing a NULL column (or a nullable replica-identity
+/// index key) addressed zero rows and the target silently diverged.
+/// Unchanged (unchanged TOAST) cannot address anything: `None`.
+fn where_clause(col: &str, val: &ColVal) -> Option<String> {
+    match val {
+        ColVal::Text(v) => Some(format!("{} = {}", quote_ident(col), quote_literal(v))),
+        ColVal::Null => Some(format!("{} IS NULL", quote_ident(col))),
+        ColVal::Unchanged => None,
     }
-    out.push('\'');
-    out
 }
 
 fn colval_to_sql(val: &ColVal) -> String {
@@ -353,7 +670,7 @@ fn colval_to_sql(val: &ColVal) -> String {
 /// session surfaces as a reconnect outcome.
 #[async_trait]
 pub(crate) trait StatementExecutor: Send {
-    async fn with_txn(&mut self, statements: &[String]) -> Result<()>;
+    async fn with_txn(&mut self, statements: &[ApplyStatement]) -> Result<()>;
 }
 
 /// Apply one source WAL transaction's events to the target in a single target
@@ -364,10 +681,13 @@ pub(crate) trait StatementExecutor: Send {
 pub(crate) async fn apply<E: StatementExecutor + ?Sized>(
     events: &[WalEvent],
     schema_map: &SchemaMap,
+    key_columns: &KeyColumns,
+    shape: &TargetShape,
     on_conflict: OnConflict,
     executor: &mut E,
 ) -> Result<()> {
-    let statements = gen_statements(events, schema_map, on_conflict);
+    let (statements, _skipped) =
+        gen_statements(events, schema_map, key_columns, shape, on_conflict);
     if statements.is_empty() {
         return Ok(());
     }
@@ -382,10 +702,13 @@ pub(crate) async fn apply<E: StatementExecutor + ?Sized>(
 pub(crate) fn statement_for(
     event: &WalEvent,
     schema_map: &SchemaMap,
+    key_columns: &KeyColumns,
+    shape: &TargetShape,
     on_conflict: OnConflict,
-) -> Result<Option<String>> {
-    match gen_sql(event, schema_map, on_conflict) {
-        Sql::Stmt(sql) => Ok(Some(sql)),
+) -> Result<Option<ApplyStatement>> {
+    match gen_sql(event, schema_map, key_columns, shape, on_conflict) {
+        Sql::Stmt(stmt) => Ok(Some(stmt)),
+        Sql::NoOp { .. } => Ok(None),
         Sql::Skipped { op: "event", .. } => Ok(None),
         Sql::Skipped { op, reason } => {
             anyhow::bail!("cannot apply {op} event to target: {reason}")
@@ -396,6 +719,7 @@ pub(crate) fn statement_for(
 struct PgExecutor<'a> {
     client: &'a mut tokio_postgres::Client,
     timeout: Duration,
+    metrics: Option<&'a Metrics>,
 }
 
 /// The target stopped answering at the network level (partition, dead
@@ -445,7 +769,7 @@ async fn bounded<T>(
 
 #[async_trait]
 impl StatementExecutor for PgExecutor<'_> {
-    async fn with_txn(&mut self, statements: &[String]) -> Result<()> {
+    async fn with_txn(&mut self, statements: &[ApplyStatement]) -> Result<()> {
         let deadline = client_deadline(self.timeout);
         let txn = bounded(deadline, "BEGIN", async {
             self.client
@@ -460,20 +784,52 @@ impl StatementExecutor for PgExecutor<'_> {
         // session for other users of the connection.
         let ms = self.timeout.as_millis();
         bounded(deadline, "SET LOCAL timeouts", async {
+            // SET CONSTRAINTS ALL DEFERRED: the source transaction may
+            // legally insert a child row before its parent (or delete a
+            // parent before its children) under a deferrable FK; the
+            // WAL order is replayed verbatim, so an initially-immediate
+            // deferrable FK on the target would reject the first
+            // statement and wedge the stream on redelivery. Deferring
+            // checks to the target COMMIT restores the source
+            // transaction's semantics; non-deferrable constraints are
+            // unaffected.
+            // Canonical value settings: literals carry the source's
+            // canonical text form (see CANONICAL_VALUE_SETTINGS); parse
+            // them under the same settings, not the target database's
+            // defaults, or an ambiguous date/interval silently lands as
+            // a different value.
             txn.batch_execute(&format!(
-                "SET LOCAL lock_timeout = {ms}; SET LOCAL statement_timeout = {ms}"
+                "SET LOCAL lock_timeout = {ms}; SET LOCAL statement_timeout = {ms}; \
+                 SET CONSTRAINTS ALL DEFERRED; {}",
+                crate::replication::canonical_value_settings_sql(true)
             ))
             .await
             .context("Failed to set apply timeouts on target")
         })
         .await?;
-        for sql in statements {
-            bounded(deadline, "an apply statement", async {
-                txn.execute(sql, &[])
+        for stmt in statements {
+            let sql = &stmt.sql;
+            let affected = bounded(deadline, "an apply statement", async {
+                txn.execute(sql.as_str(), &[])
                     .await
                     .with_context(|| format!("Failed to execute on target: {sql:.200}"))
             })
             .await?;
+            if affected == 0 && stmt.expect_row {
+                // Not an error: failing the transaction would wedge the
+                // stream on a row only a re-sync can restore. But acking
+                // silently is how the target diverged unnoticed before,
+                // so name it loudly for the operator to re-sync/backfill.
+                if let Some(m) = self.metrics {
+                    m.inc_applier_divergence(ApplierDivergence::ZeroRowUpdate);
+                }
+                warn!(
+                    op = stmt.op,
+                    schema = %stmt.schema,
+                    table = %stmt.table,
+                    "target UPDATE affected 0 rows; row is missing on target (diverged — re-sync or backfill this table)"
+                );
+            }
         }
         bounded(deadline, "COMMIT", async {
             txn.commit()
@@ -512,7 +868,10 @@ pub(crate) struct PostgresApplier {
     timeout: Duration,
     buffer: Vec<WalEvent>,
     schema_map: SchemaMap,
+    key_columns: KeyColumns,
+    shape: TargetShape,
     on_conflict: OnConflict,
+    metrics: Option<Arc<Metrics>>,
 }
 
 async fn connect_target(url: &str) -> Result<tokio_postgres::Client> {
@@ -575,8 +934,18 @@ impl PostgresApplier {
             // lets a typo abort the process on a huge allocation.
             buffer: Vec::with_capacity(prealloc_capacity(args.batch_size.unwrap_or(1000))),
             schema_map,
+            key_columns: KeyColumns::new(),
+            shape: TargetShape::default(),
             on_conflict: args.on_conflict.unwrap_or_default(),
+            metrics: None,
         })
+    }
+
+    /// Attach the ops metrics so target divergence (skipped events,
+    /// zero-row UPDATEs) is countable/alertable, not only a WARN line.
+    /// DLQ replay leaves this unset: it has no metrics endpoint.
+    pub(crate) fn set_metrics(&mut self, metrics: Option<Arc<Metrics>>) {
+        self.metrics = metrics;
     }
 
     pub(crate) fn handle_begin(&mut self) {
@@ -587,10 +956,27 @@ impl PostgresApplier {
     /// transaction. SQL is generated later, in `apply`, at the commit boundary.
     pub(crate) async fn handle_event(&mut self, event: &WalEvent) -> Result<()> {
         match event {
-            WalEvent::Begin { .. }
-            | WalEvent::Commit { .. }
-            | WalEvent::Relation { .. }
-            | WalEvent::Keepalive { .. } => {}
+            WalEvent::Relation {
+                schema,
+                table,
+                columns,
+                ..
+            } => {
+                // Learn the replica-identity key columns so UPDATEs
+                // without an old tuple (key unchanged) can still be
+                // addressed on the target; see KeyColumns.
+                let keys: Vec<String> = columns
+                    .iter()
+                    .filter(|c| c.is_key)
+                    .map(|c| c.name.clone())
+                    .collect();
+                self.key_columns
+                    .insert((schema.clone(), table.clone()), keys);
+                // A fresh Relation means the schema may have changed;
+                // re-learn the target shape on next use.
+                self.shape.invalidate(&(schema.clone(), table.clone()));
+            }
+            WalEvent::Begin { .. } | WalEvent::Commit { .. } | WalEvent::Keepalive { .. } => {}
             _ => self.buffer.push(event.clone()),
         }
         Ok(())
@@ -604,10 +990,66 @@ impl PostgresApplier {
     /// Transaction-boundary / relation / keepalive events have no target
     /// effect and succeed as a no-op.
     pub(crate) async fn apply_event(&mut self, event: &WalEvent) -> Result<()> {
-        let Some(sql) = statement_for(event, &self.schema_map, self.on_conflict)? else {
+        if let WalEvent::Relation {
+            schema,
+            table,
+            columns,
+            ..
+        } = event
+        {
+            // A replayed relation record teaches the key columns for the
+            // DML records that follow it, same as the streaming path.
+            let keys: Vec<String> = columns
+                .iter()
+                .filter(|c| c.is_key)
+                .map(|c| c.name.clone())
+                .collect();
+            self.key_columns
+                .insert((schema.clone(), table.clone()), keys);
+            self.shape.invalidate(&(schema.clone(), table.clone()));
+            return Ok(());
+        }
+        self.ensure_target_shape(std::slice::from_ref(event))
+            .await?;
+        let Some(stmt) = statement_for(
+            event,
+            &self.schema_map,
+            &self.key_columns,
+            &self.shape,
+            self.on_conflict,
+        )?
+        else {
             return Ok(());
         };
-        self.with_txn_retry(&[sql]).await
+        match self.with_txn_retry(std::slice::from_ref(&stmt)).await {
+            Ok(()) => Ok(()),
+            Err(e) if !is_connection_error(&e) => {
+                // Same target-DDL-drift refresh as the streaming path
+                // (see handle_commit): a long replay can outlive a
+                // target schema change. Retry once only when the
+                // refreshed shape changes the SQL.
+                self.refresh_target_shape(std::slice::from_ref(event))
+                    .await?;
+                match statement_for(
+                    event,
+                    &self.schema_map,
+                    &self.key_columns,
+                    &self.shape,
+                    self.on_conflict,
+                )? {
+                    Some(retry) if retry.sql != stmt.sql => {
+                        warn!(
+                            error = %e,
+                            "target apply failed; refreshed target shape changed the SQL \
+                             (target DDL drift?) — retrying event once"
+                        );
+                        self.with_txn_retry(&[retry]).await
+                    }
+                    _ => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Run one target transaction; if the target connection turns out to
@@ -617,10 +1059,11 @@ impl PostgresApplier {
     /// back server-side) or committed with its response lost, in which
     /// case INSERTs no-op via ON CONFLICT DO NOTHING (default) and
     /// UPDATE/DELETE re-apply harmlessly. SQL errors are not retried.
-    async fn with_txn_retry(&mut self, statements: &[String]) -> Result<()> {
+    async fn with_txn_retry(&mut self, statements: &[ApplyStatement]) -> Result<()> {
         let result = PgExecutor {
             client: &mut self.client,
             timeout: self.timeout,
+            metrics: self.metrics.as_deref(),
         }
         .with_txn(statements)
         .await;
@@ -631,6 +1074,7 @@ impl PostgresApplier {
                 PgExecutor {
                     client: &mut self.client,
                     timeout: self.timeout,
+                    metrics: self.metrics.as_deref(),
                 }
                 .with_txn(statements)
                 .await
@@ -639,19 +1083,230 @@ impl PostgresApplier {
         }
     }
 
+    /// Learn target-table shape the SQL generation depends on, for
+    /// every table an INSERT, UPDATE, or DELETE in `events` touches,
+    /// from the target catalog (mapped names), caching per source
+    /// table until a fresh Relation event invalidates it: GENERATED
+    /// ALWAYS AS IDENTITY columns (excluded from UPDATE SET),
+    /// generated columns (excluded from INSERT and UPDATE SET),
+    /// whether a deferrable unique/PK/exclusion constraint forbids
+    /// the arbiter-less ON CONFLICT clause on INSERT, and the full
+    /// target column set (source columns missing on a subset target
+    /// are dropped, with a warning naming them once per learn). A
+    /// table missing on the target is not cached: the apply itself
+    /// fails with the real error, and creating the table later must
+    /// not leave a stale verdict behind.
+    async fn ensure_target_shape(&mut self, events: &[WalEvent]) -> Result<()> {
+        let mut tables: Vec<(String, String)> = Vec::new();
+        for event in events {
+            let key = match event {
+                WalEvent::Insert { schema, table, .. }
+                | WalEvent::Update { schema, table, .. }
+                | WalEvent::Delete { schema, table, .. } => (schema.clone(), table.clone()),
+                _ => continue,
+            };
+            if !self.shape.is_learned(&key) && !tables.contains(&key) {
+                tables.push(key);
+            }
+        }
+        for (schema, table) in tables {
+            let (tgt_schema, tgt_table) = map_table(&schema, &table, &self.schema_map);
+            let deadline = client_deadline(self.timeout);
+            let rows = bounded(deadline, "target shape lookup", async {
+                self.client
+                    .query(
+                        "SELECT a.attname, a.attidentity = 'a', a.attgenerated <> '', \
+                           EXISTS ( \
+                             SELECT 1 FROM pg_constraint c \
+                             WHERE c.conrelid = t.oid AND c.condeferrable \
+                               AND c.contype IN ('p', 'u', 'x')) \
+                         FROM (SELECT to_regclass(format('%I.%I', $1::text, $2::text)) AS oid) t \
+                         LEFT JOIN pg_attribute a ON a.attrelid = t.oid \
+                           AND a.attnum > 0 AND NOT a.attisdropped \
+                         WHERE t.oid IS NOT NULL",
+                        &[&tgt_schema, &tgt_table],
+                    )
+                    .await
+                    .context("Failed to read target table shape")
+            })
+            .await?;
+            if rows.is_empty() {
+                continue;
+            }
+            let pick = |col: usize| -> Vec<String> {
+                rows.iter()
+                    .filter(|row| row.get::<_, Option<bool>>(col) == Some(true))
+                    .filter_map(|row| row.get::<_, Option<String>>(0))
+                    .collect()
+            };
+            let deferrable_unique = rows[0].get::<_, bool>(3);
+            let columns: Vec<String> = rows
+                .iter()
+                .filter_map(|row| row.get::<_, Option<String>>(0))
+                .collect();
+            // Name subset-target drops once per learn, not per event:
+            // silently discarding a column the operator expected to
+            // land (typo'd schema-map, forgotten target DDL) is how
+            // targets diverge unnoticed.
+            let mut dropped: Vec<&str> = Vec::new();
+            for event in events {
+                let rows_of = match event {
+                    WalEvent::Insert {
+                        schema: s,
+                        table: t,
+                        new,
+                        ..
+                    } if *s == schema && *t == table => vec![new],
+                    WalEvent::Update {
+                        schema: s,
+                        table: t,
+                        old,
+                        new,
+                        ..
+                    } if *s == schema && *t == table => {
+                        let mut v = vec![new];
+                        if let Some(old) = old {
+                            v.push(old);
+                        }
+                        v
+                    }
+                    WalEvent::Delete {
+                        schema: s,
+                        table: t,
+                        old,
+                        ..
+                    } if *s == schema && *t == table => vec![old],
+                    _ => continue,
+                };
+                for row in rows_of {
+                    for col in row.keys() {
+                        if !columns.contains(col) && !dropped.contains(&col.as_str()) {
+                            dropped.push(col.as_str());
+                        }
+                    }
+                }
+            }
+            if !dropped.is_empty() {
+                warn!(
+                    schema = %schema,
+                    table = %table,
+                    target_schema = %tgt_schema,
+                    target_table = %tgt_table,
+                    dropped_columns = ?dropped,
+                    "source columns missing on target table; their values are not replicated (subset target)"
+                );
+            }
+            self.shape
+                .identity
+                .insert((schema.clone(), table.clone()), pick(1));
+            self.shape
+                .generated
+                .insert((schema.clone(), table.clone()), pick(2));
+            self.shape
+                .columns
+                .insert((schema.clone(), table.clone()), columns);
+            self.shape
+                .deferrable_unique
+                .insert((schema, table), deferrable_unique);
+        }
+        Ok(())
+    }
+
+    /// Forget the cached target shape for every table `events` touches
+    /// and re-learn it from the target catalog.
+    async fn refresh_target_shape(&mut self, events: &[WalEvent]) -> Result<()> {
+        for event in events {
+            if let WalEvent::Insert { schema, table, .. }
+            | WalEvent::Update { schema, table, .. }
+            | WalEvent::Delete { schema, table, .. } = event
+            {
+                self.shape.invalidate(&(schema.clone(), table.clone()));
+            }
+        }
+        self.ensure_target_shape(events).await
+    }
+
     /// Apply the buffered source transaction to the target as one transaction.
     pub(crate) async fn handle_commit(&mut self) -> Result<()> {
         if self.buffer.is_empty() {
             return Ok(());
         }
         let events = std::mem::take(&mut self.buffer);
-        let statements = gen_statements(&events, &self.schema_map, self.on_conflict);
+        self.ensure_target_shape(&events).await?;
+        let (statements, mut skipped) = gen_statements(
+            &events,
+            &self.schema_map,
+            &self.key_columns,
+            &self.shape,
+            self.on_conflict,
+        );
         if statements.is_empty() {
+            self.count_skipped(skipped);
             return Ok(());
         }
-        let result = self.with_txn_retry(&statements).await;
+        let result = match self.with_txn_retry(&statements).await {
+            Ok(()) => Ok(()),
+            Err(e) if !is_connection_error(&e) => {
+                // Target-side DDL drift (a column dropped/added, a
+                // column made generated/identity, a deferrable unique
+                // added) leaves the cached shape stale: the generated
+                // SQL names columns the target no longer has, or omits
+                // clauses it now needs. Native logical replication
+                // invalidates its relcache on subscriber DDL; the
+                // equivalent here is to re-learn the shape and retry
+                // once in-process, instead of failing the transaction
+                // into a full source-session reconnect + redelivery
+                // (which also burns --max-reconnect-attempts budget).
+                // Only retry when the refreshed shape actually changes
+                // the SQL — an identical regeneration is a genuine SQL
+                // error and must surface as-is.
+                self.refresh_target_shape(&events).await?;
+                let (retry, retry_skipped) = gen_statements(
+                    &events,
+                    &self.schema_map,
+                    &self.key_columns,
+                    &self.shape,
+                    self.on_conflict,
+                );
+                if same_sql(&statements, &retry) {
+                    Err(e)
+                } else {
+                    warn!(
+                        error = %e,
+                        "target apply failed; refreshed target shape changed the SQL \
+                         (target DDL drift?) — retrying transaction once"
+                    );
+                    skipped = retry_skipped;
+                    if retry.is_empty() {
+                        Ok(())
+                    } else {
+                        self.with_txn_retry(&retry).await
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        };
+        // Count skipped events only for the generation that landed:
+        // counting before a failed apply double-counts on redelivery.
+        if result.is_ok() {
+            self.count_skipped(skipped);
+        }
         result.map(|()| tracing::debug!(applied = events.len(), "Applied transaction to target"))
     }
+
+    fn count_skipped(&self, skipped: usize) {
+        if let Some(m) = &self.metrics {
+            for _ in 0..skipped {
+                m.inc_applier_divergence(ApplierDivergence::SkippedEvent);
+            }
+        }
+    }
+}
+
+/// Whether two generated statement lists carry identical SQL (the
+/// shape-refresh retry gate in `handle_commit`).
+fn same_sql(a: &[ApplyStatement], b: &[ApplyStatement]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.sql == y.sql)
 }
 
 #[cfg(test)]
@@ -731,22 +1386,163 @@ mod tests {
             "orders",
             row(&[("amount", "100"), ("status", "O'Brien")]),
         );
-        let Sql::Stmt(sql) = gen_sql(&event, &empty_map(), OnConflict::DoNothing) else {
+        let Sql::Stmt(stmt) = gen_sql(
+            &event,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+        ) else {
             panic!("expected Stmt");
         };
+        let sql = &stmt.sql;
         assert!(sql.starts_with("INSERT INTO \"public\".\"orders\""));
         assert!(sql.contains("(\"amount\", \"status\")"));
-        assert!(sql.contains("('100', 'O''Brien')"), "sql: {sql}");
+        assert!(sql.contains("(E'100', E'O''Brien')"), "sql: {sql}");
+    }
+
+    #[test]
+    fn insert_omits_on_conflict_for_deferrable_unique_target() {
+        // PostgreSQL rejects arbiter-less ON CONFLICT DO NOTHING on a
+        // table with a deferrable unique/PK/exclusion constraint, so
+        // the default clause wedged the stream on the first INSERT.
+        let event = insert("public", "orders", row(&[("id", "42")]));
+        let mut shape = TargetShape::default();
+        shape
+            .deferrable_unique
+            .insert(("public".to_string(), "orders".to_string()), true);
+        let Sql::Stmt(stmt) = gen_sql(
+            &event,
+            &empty_map(),
+            &KeyColumns::new(),
+            &shape,
+            OnConflict::DoNothing,
+        ) else {
+            panic!("expected Stmt")
+        };
+        assert!(!stmt.sql.contains("ON CONFLICT"), "sql: {}", stmt.sql);
+    }
+
+    #[test]
+    fn subset_target_drops_missing_columns() {
+        // Target carries a subset of the source columns (native
+        // logical replication ignores publisher columns missing on
+        // the subscriber). Naming the missing column rejected every
+        // statement: the snapshot failed outright and the stream
+        // wedged on redelivery. INSERT/UPDATE SET drop it; WHERE
+        // addressing drops it only while the key stays covered.
+        let mut shape = TargetShape::default();
+        shape.columns.insert(
+            ("public".to_string(), "orders".to_string()),
+            vec!["id".to_string(), "name".to_string()],
+        );
+        let mut keys = KeyColumns::new();
+        keys.insert(
+            ("public".to_string(), "orders".to_string()),
+            vec!["id".to_string()],
+        );
+
+        let event = insert(
+            "public",
+            "orders",
+            row(&[("id", "1"), ("name", "a"), ("secret", "s1")]),
+        );
+        let Sql::Stmt(stmt) = gen_sql(&event, &empty_map(), &keys, &shape, OnConflict::DoNothing)
+        else {
+            panic!("expected Stmt");
+        };
+        assert_eq!(
+            stmt.sql,
+            "INSERT INTO \"public\".\"orders\" (\"id\", \"name\") OVERRIDING SYSTEM VALUE VALUES (E'1', E'a') ON CONFLICT DO NOTHING"
+        );
+
+        // REPLICA IDENTITY FULL old tuple names the missing column;
+        // the key clause remains, so addressing stays exact.
+        let event = update(
+            "public",
+            "orders",
+            Some(row(&[("id", "1"), ("name", "a"), ("secret", "s1")])),
+            row(&[("id", "1"), ("name", "b"), ("secret", "s2")]),
+        );
+        let Sql::Stmt(stmt) = gen_sql(&event, &empty_map(), &keys, &shape, OnConflict::DoNothing)
+        else {
+            panic!("expected Stmt");
+        };
+        assert_eq!(
+            stmt.sql,
+            "UPDATE \"public\".\"orders\" SET \"id\" = E'1', \"name\" = E'b' WHERE \"id\" = E'1' AND \"name\" = E'a'"
+        );
+
+        let event = delete(
+            "public",
+            "orders",
+            row(&[("id", "1"), ("name", "b"), ("secret", "s2")]),
+        );
+        let Sql::Stmt(stmt) = gen_sql(&event, &empty_map(), &keys, &shape, OnConflict::DoNothing)
+        else {
+            panic!("expected Stmt");
+        };
+        assert_eq!(
+            stmt.sql,
+            "DELETE FROM \"public\".\"orders\" WHERE \"id\" = E'1' AND \"name\" = E'b'"
+        );
+    }
+
+    #[test]
+    fn subset_target_missing_key_column_skips_loudly() {
+        // The replica-identity key itself is missing on the target:
+        // addressing by the remaining columns could match rows the
+        // source never touched, so UPDATE/DELETE skip (counted as
+        // divergence) instead of guessing.
+        let mut shape = TargetShape::default();
+        shape.columns.insert(
+            ("public".to_string(), "orders".to_string()),
+            vec!["name".to_string()],
+        );
+        let mut keys = KeyColumns::new();
+        keys.insert(
+            ("public".to_string(), "orders".to_string()),
+            vec!["id".to_string()],
+        );
+
+        let event = delete("public", "orders", row(&[("id", "1"), ("name", "a")]));
+        assert_eq!(
+            gen_sql(&event, &empty_map(), &keys, &shape, OnConflict::DoNothing),
+            Sql::Skipped {
+                op: "delete",
+                reason: "replica-identity key column missing on target table",
+            }
+        );
+
+        let event = update(
+            "public",
+            "orders",
+            Some(row(&[("id", "1"), ("name", "a")])),
+            row(&[("id", "1"), ("name", "b")]),
+        );
+        assert_eq!(
+            gen_sql(&event, &empty_map(), &keys, &shape, OnConflict::DoNothing),
+            Sql::Skipped {
+                op: "update",
+                reason: "replica-identity key column missing on target table",
+            }
+        );
     }
 
     #[test]
     fn insert_skips_when_all_columns_unchanged() {
         let event = insert("public", "orders", row_unchanged(&[("a", "1")]));
         assert_eq!(
-            gen_sql(&event, &empty_map(), OnConflict::DoNothing),
+            gen_sql(
+                &event,
+                &empty_map(),
+                &KeyColumns::new(),
+                &TargetShape::default(),
+                OnConflict::DoNothing
+            ),
             Sql::Skipped {
                 op: "insert",
-                reason: "row has no sendable columns (all Unchanged); set REPLICA IDENTITY FULL",
+                reason: "row has no sendable columns (all Unchanged, generated, or missing on target); set REPLICA IDENTITY FULL",
             }
         );
     }
@@ -759,12 +1555,105 @@ mod tests {
             Some(row(&[("id", "42")])),
             row(&[("status", "active")]),
         );
+        let Sql::Stmt(stmt) = gen_sql(
+            &event,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+        ) else {
+            panic!("expected Stmt")
+        };
         assert_eq!(
-            gen_sql(&event, &empty_map(), OnConflict::DoNothing),
-            Sql::Stmt(
-                "UPDATE \"public\".\"orders\" SET \"status\" = 'active' WHERE \"id\" = '42'"
-                    .to_string()
-            )
+            stmt.sql,
+            "UPDATE \"public\".\"orders\" SET \"status\" = E'active' WHERE \"id\" = E'42'"
+        );
+        // Old-tuple addressing: zero rows can be an already-applied
+        // redelivery, so it must not be reported as divergence.
+        assert!(!stmt.expect_row);
+    }
+
+    #[test]
+    fn update_excludes_identity_columns_from_set() {
+        // GENERATED ALWAYS AS IDENTITY: SET "id" = E'42' is rejected by
+        // the target ("can only be updated to DEFAULT") and wedges the
+        // stream; the value never changes on the source either.
+        let event = update(
+            "public",
+            "orders",
+            None,
+            row(&[("id", "42"), ("status", "active")]),
+        );
+        let mut keys = KeyColumns::new();
+        keys.insert(
+            ("public".to_string(), "orders".to_string()),
+            vec!["id".to_string()],
+        );
+        let mut shape = TargetShape::default();
+        shape.identity.insert(
+            ("public".to_string(), "orders".to_string()),
+            vec!["id".to_string()],
+        );
+        let Sql::Stmt(stmt) = gen_sql(&event, &empty_map(), &keys, &shape, OnConflict::DoNothing)
+        else {
+            panic!("expected Stmt");
+        };
+        assert_eq!(
+            stmt.sql,
+            "UPDATE \"public\".\"orders\" SET \"status\" = E'active' WHERE \"id\" = E'42'"
+        );
+    }
+
+    #[test]
+    fn insert_and_update_exclude_generated_target_columns() {
+        // A generated target column rejects explicit values in both
+        // INSERT and UPDATE SET; when the source sends it as a plain
+        // value the stream wedged on redelivery. It is dropped and
+        // the target computes it; WHERE addressing may still use it.
+        let mut shape = TargetShape::default();
+        shape.generated.insert(
+            ("public".to_string(), "orders".to_string()),
+            vec!["total".to_string()],
+        );
+        let event = insert(
+            "public",
+            "orders",
+            row(&[("id", "1"), ("amount", "10"), ("total", "999")]),
+        );
+        let Sql::Stmt(stmt) = gen_sql(
+            &event,
+            &empty_map(),
+            &KeyColumns::new(),
+            &shape,
+            OnConflict::DoNothing,
+        ) else {
+            panic!("expected Stmt");
+        };
+        assert_eq!(
+            stmt.sql,
+            "INSERT INTO \"public\".\"orders\" (\"amount\", \"id\") OVERRIDING SYSTEM VALUE \
+             VALUES (E'10', E'1') ON CONFLICT DO NOTHING"
+        );
+
+        let event = update(
+            "public",
+            "orders",
+            Some(row(&[("id", "1"), ("total", "20")])),
+            row(&[("id", "1"), ("amount", "11"), ("total", "22")]),
+        );
+        let Sql::Stmt(stmt) = gen_sql(
+            &event,
+            &empty_map(),
+            &KeyColumns::new(),
+            &shape,
+            OnConflict::DoNothing,
+        ) else {
+            panic!("expected Stmt");
+        };
+        assert_eq!(
+            stmt.sql,
+            "UPDATE \"public\".\"orders\" SET \"amount\" = E'11', \"id\" = E'1' \
+             WHERE \"id\" = E'1' AND \"total\" = E'20'"
         );
     }
 
@@ -772,13 +1661,19 @@ mod tests {
     fn update_skips_without_old_tuple() {
         let event = update("public", "orders", None, row(&[("status", "active")]));
         assert!(matches!(
-            gen_sql(&event, &empty_map(), OnConflict::DoNothing),
+            gen_sql(
+                &event,
+                &empty_map(),
+                &KeyColumns::new(),
+                &TargetShape::default(),
+                OnConflict::DoNothing
+            ),
             Sql::Skipped { op: "update", .. }
         ));
     }
 
     #[test]
-    fn update_skips_when_new_all_unchanged() {
+    fn update_all_unchanged_is_noop_not_divergence() {
         let event = update(
             "public",
             "orders",
@@ -786,9 +1681,51 @@ mod tests {
             row_unchanged(&[("status", "active")]),
         );
         assert!(matches!(
-            gen_sql(&event, &empty_map(), OnConflict::DoNothing),
-            Sql::Skipped { op: "update", .. }
+            gen_sql(
+                &event,
+                &empty_map(),
+                &KeyColumns::new(),
+                &TargetShape::default(),
+                OnConflict::DoNothing
+            ),
+            Sql::NoOp { op: "update", .. }
         ));
+        // And it must not count toward the divergence metric.
+        let (stmts, skipped) = gen_statements(
+            std::slice::from_ref(&event),
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+        );
+        assert!(stmts.is_empty());
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn update_set_empty_with_missing_target_column_still_skips() {
+        // Subset target: the only new-tuple column has nowhere to
+        // land, so this is real divergence, not a no-op.
+        let mut shape = TargetShape::default();
+        shape.columns.insert(
+            ("public".to_string(), "orders".to_string()),
+            vec!["id".to_string()],
+        );
+        let event = update(
+            "public",
+            "orders",
+            Some(row(&[("id", "42")])),
+            row(&[("secret", "x")]),
+        );
+        let (stmts, skipped) = gen_statements(
+            std::slice::from_ref(&event),
+            &empty_map(),
+            &KeyColumns::new(),
+            &shape,
+            OnConflict::DoNothing,
+        );
+        assert!(stmts.is_empty());
+        assert_eq!(skipped, 1);
     }
 
     #[test]
@@ -800,7 +1737,81 @@ mod tests {
             row(&[("status", "active")]),
         );
         assert!(matches!(
-            gen_sql(&event, &empty_map(), OnConflict::DoNothing),
+            gen_sql(
+                &event,
+                &empty_map(),
+                &KeyColumns::new(),
+                &TargetShape::default(),
+                OnConflict::DoNothing
+            ),
+            Sql::Skipped { op: "update", .. }
+        ));
+    }
+
+    #[test]
+    fn update_without_old_tuple_uses_learned_key_columns() {
+        // pgoutput omits the old tuple when the replica-identity key did
+        // not change (the common REPLICA IDENTITY DEFAULT case): the new
+        // tuple's key values address the target row. Regression: these
+        // updates were all skipped and the target silently diverged.
+        let event = update(
+            "public",
+            "orders",
+            None,
+            row(&[("id", "42"), ("status", "shipped")]),
+        );
+        let mut keys = KeyColumns::new();
+        keys.insert(
+            ("public".to_string(), "orders".to_string()),
+            vec!["id".to_string()],
+        );
+        let Sql::Stmt(stmt) = gen_sql(
+            &event,
+            &empty_map(),
+            &keys,
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+        ) else {
+            panic!("expected Stmt")
+        };
+        assert_eq!(stmt.sql, "UPDATE \"public\".\"orders\" SET \"id\" = E'42', \"status\" = E'shipped' WHERE \"id\" = E'42'");
+        // Addressed by the unchanged key: zero rows on the target
+        // proves the row is missing there (redelivery would match).
+        assert!(stmt.expect_row);
+        // Without learned keys the same event stays unaddressable.
+        assert!(matches!(
+            gen_sql(
+                &event,
+                &empty_map(),
+                &KeyColumns::new(),
+                &TargetShape::default(),
+                OnConflict::DoNothing
+            ),
+            Sql::Skipped { op: "update", .. }
+        ));
+    }
+
+    #[test]
+    fn update_without_old_tuple_never_addresses_by_partial_key() {
+        // Composite key with one column Unchanged in the new tuple:
+        // addressing by the remaining column could update rows the
+        // source transaction never touched, so it must skip.
+        let mut new = row(&[("tenant", "7"), ("status", "shipped")]);
+        new.insert("id".to_string(), ColVal::Unchanged);
+        let event = update("public", "orders", None, new);
+        let mut keys = KeyColumns::new();
+        keys.insert(
+            ("public".to_string(), "orders".to_string()),
+            vec!["tenant".to_string(), "id".to_string()],
+        );
+        assert!(matches!(
+            gen_sql(
+                &event,
+                &empty_map(),
+                &keys,
+                &TargetShape::default(),
+                OnConflict::DoNothing
+            ),
             Sql::Skipped { op: "update", .. }
         ));
     }
@@ -809,16 +1820,86 @@ mod tests {
     fn delete_sql() {
         let event = delete("public", "orders", row(&[("id", "42")]));
         assert_eq!(
-            gen_sql(&event, &empty_map(), OnConflict::DoNothing),
-            Sql::Stmt("DELETE FROM \"public\".\"orders\" WHERE \"id\" = '42'".to_string())
+            gen_sql(
+                &event,
+                &empty_map(),
+                &KeyColumns::new(),
+                &TargetShape::default(),
+                OnConflict::DoNothing
+            ),
+            Sql::Stmt(ApplyStatement::new(
+                "DELETE FROM \"public\".\"orders\" WHERE \"id\" = E'42'".to_string(),
+                "delete",
+                "public",
+                "orders",
+            ))
         );
+    }
+
+    #[test]
+    fn null_old_tuple_columns_use_is_null_in_where() {
+        // REPLICA IDENTITY FULL sends every column in the old tuple,
+        // NULLs included. `col = NULL` is never true in SQL, so an
+        // UPDATE/DELETE addressed that way affected zero rows and the
+        // target silently diverged. NULL must become IS NULL.
+        let mut old = row(&[("id", "42")]);
+        old.insert("note".to_string(), ColVal::Null);
+        let event = update(
+            "public",
+            "orders",
+            Some(old.clone()),
+            row(&[("id", "42"), ("note", "x"), ("status", "shipped")]),
+        );
+        let Sql::Stmt(stmt) = gen_sql(
+            &event,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+        ) else {
+            panic!("expected Stmt")
+        };
+        assert!(stmt.sql.contains("\"note\" IS NULL"), "sql: {}", stmt.sql);
+        assert!(!stmt.sql.contains("= NULL"), "sql: {}", stmt.sql);
+
+        let event = delete("public", "orders", old);
+        let Sql::Stmt(stmt) = gen_sql(
+            &event,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+        ) else {
+            panic!("expected Stmt")
+        };
+        assert!(stmt.sql.contains("\"note\" IS NULL"), "sql: {}", stmt.sql);
+        assert!(!stmt.sql.contains("= NULL"), "sql: {}", stmt.sql);
+    }
+
+    #[test]
+    fn literals_escape_backslashes_for_scs_off_targets() {
+        // With standard_conforming_strings=off on the target, a plain
+        // literal reinterprets backslash escapes: bytea text output
+        // (`\xdeadbeef`) failed bytea input and wedged the stream, and
+        // `C:\temp` landed with a tab. E'' literals parse identically
+        // either way.
+        assert_eq!(quote_literal(r"\xdeadbeef"), r"E'\\xdeadbeef'");
+        assert_eq!(quote_literal(r"C:\temp"), r"E'C:\\temp'");
+        assert_eq!(quote_literal(r"a\';b"), r"E'a\\'';b'");
+        assert_eq!(quote_literal("plain"), "E'plain'");
     }
 
     #[test]
     fn delete_skips_when_old_has_no_where_columns() {
         let event = delete("public", "orders", row_unchanged(&[("id", "1")]));
         assert!(matches!(
-            gen_sql(&event, &empty_map(), OnConflict::DoNothing),
+            gen_sql(
+                &event,
+                &empty_map(),
+                &KeyColumns::new(),
+                &TargetShape::default(),
+                OnConflict::DoNothing
+            ),
             Sql::Skipped { op: "delete", .. }
         ));
     }
@@ -833,11 +1914,20 @@ mod tests {
             restart_seqs: true,
         };
         assert_eq!(
-            gen_sql(&event, &empty_map(), OnConflict::DoNothing),
-            Sql::Stmt(
+            gen_sql(
+                &event,
+                &empty_map(),
+                &KeyColumns::new(),
+                &TargetShape::default(),
+                OnConflict::DoNothing
+            ),
+            Sql::Stmt(ApplyStatement::new(
                 "TRUNCATE \"public\".\"orders\", \"public\".\"inventory\" RESTART IDENTITY CASCADE"
-                    .to_string()
-            )
+                    .to_string(),
+                "truncate",
+                "",
+                "public.orders,public.inventory",
+            ))
         );
     }
 
@@ -866,7 +1956,13 @@ mod tests {
             };
             assert!(
                 matches!(
-                    gen_sql(&event, &empty_map(), OnConflict::DoNothing),
+                    gen_sql(
+                        &event,
+                        &empty_map(),
+                        &KeyColumns::new(),
+                        &TargetShape::default(),
+                        OnConflict::DoNothing
+                    ),
                     Sql::Skipped { op: "truncate", .. }
                 ),
                 "expected skip for {:?}",
@@ -886,9 +1982,16 @@ mod tests {
             ("archive".to_string(), "orders_2026".to_string()),
         );
         let event = insert("public", "orders", row(&[("id", "1")]));
-        let Sql::Stmt(sql) = gen_sql(&event, &m, OnConflict::DoNothing) else {
+        let Sql::Stmt(stmt) = gen_sql(
+            &event,
+            &m,
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+        ) else {
             panic!("expected Stmt");
         };
+        let sql = &stmt.sql;
         assert!(
             sql.starts_with("INSERT INTO \"archive\".\"orders_2026\""),
             "sql: {sql}"
@@ -937,7 +2040,13 @@ mod tests {
             xid: 1,
         };
         assert!(matches!(
-            gen_sql(&begin, &empty_map(), OnConflict::DoNothing),
+            gen_sql(
+                &begin,
+                &empty_map(),
+                &KeyColumns::new(),
+                &TargetShape::default(),
+                OnConflict::DoNothing
+            ),
             Sql::Skipped { op: "event", .. }
         ));
     }
@@ -949,9 +2058,16 @@ mod tests {
             update("public", "orders", None, row(&[("status", "x")])),
             insert("public", "orders", row(&[("id", "1")])),
         ];
-        let stmts = gen_statements(&events, &empty_map(), OnConflict::DoNothing);
+        let (stmts, skipped) = gen_statements(
+            &events,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+        );
+        assert_eq!(skipped, 2);
         assert_eq!(stmts.len(), 1);
-        assert!(stmts[0].starts_with("INSERT INTO"));
+        assert!(stmts[0].sql.starts_with("INSERT INTO"));
     }
 
     // ── apply / transaction boundaries (D4.2, D4.3) ─────────────────────────
@@ -962,8 +2078,9 @@ mod tests {
 
     #[async_trait]
     impl StatementExecutor for FakeExecutor {
-        async fn with_txn(&mut self, statements: &[String]) -> Result<()> {
-            self.txns.push(statements.to_vec());
+        async fn with_txn(&mut self, statements: &[ApplyStatement]) -> Result<()> {
+            self.txns
+                .push(statements.iter().map(|s| s.sql.clone()).collect());
             Ok(())
         }
     }
@@ -972,7 +2089,7 @@ mod tests {
 
     #[async_trait]
     impl StatementExecutor for DeadExecutor {
-        async fn with_txn(&mut self, _statements: &[String]) -> Result<()> {
+        async fn with_txn(&mut self, _statements: &[ApplyStatement]) -> Result<()> {
             bail!("target is dead")
         }
     }
@@ -985,9 +2102,16 @@ mod tests {
             delete("public", "orders", row(&[("id", "3")])),
         ];
         let mut ex = FakeExecutor { txns: Vec::new() };
-        apply(&events, &empty_map(), OnConflict::DoNothing, &mut ex)
-            .await
-            .unwrap();
+        apply(
+            &events,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+            &mut ex,
+        )
+        .await
+        .unwrap();
         assert_eq!(ex.txns.len(), 1, "one source txn must be one target txn");
         assert_eq!(ex.txns[0].len(), 3);
     }
@@ -999,9 +2123,16 @@ mod tests {
             update("public", "orders", None, row(&[("status", "x")])),
         ];
         let mut ex = FakeExecutor { txns: Vec::new() };
-        apply(&events, &empty_map(), OnConflict::DoNothing, &mut ex)
-            .await
-            .unwrap();
+        apply(
+            &events,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+            &mut ex,
+        )
+        .await
+        .unwrap();
         assert!(ex.txns.is_empty(), "an all-skipped txn touches no target");
     }
 
@@ -1034,9 +2165,16 @@ mod tests {
     async fn apply_surfaces_a_dead_target() {
         let events = vec![insert("public", "orders", row(&[("id", "1")]))];
         let mut ex = DeadExecutor;
-        let err = apply(&events, &empty_map(), OnConflict::DoNothing, &mut ex)
-            .await
-            .unwrap_err();
+        let err = apply(
+            &events,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+            &mut ex,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("target is dead"));
     }
 
@@ -1049,18 +2187,39 @@ mod tests {
     #[test]
     fn insert_defaults_to_on_conflict_do_nothing() {
         let event = insert("public", "orders", row(&[("id", "1"), ("status", "new")]));
-        let Sql::Stmt(sql) = gen_sql(&event, &empty_map(), OnConflict::DoNothing) else {
+        let Sql::Stmt(stmt) = gen_sql(
+            &event,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+        ) else {
             panic!("expected Stmt");
         };
+        let sql = &stmt.sql;
         assert!(sql.ends_with(" ON CONFLICT DO NOTHING"), "sql: {sql}");
+        // A GENERATED ALWAYS AS IDENTITY target column rejects the
+        // source's explicit identity value without this clause, wedging
+        // the stream on redelivery; it is a no-op without one.
+        assert!(
+            sql.contains(") OVERRIDING SYSTEM VALUE VALUES ("),
+            "sql: {sql}"
+        );
     }
 
     #[test]
     fn insert_error_mode_is_plain_insert() {
         let event = insert("public", "orders", row(&[("id", "1"), ("status", "new")]));
-        let Sql::Stmt(sql) = gen_sql(&event, &empty_map(), OnConflict::Error) else {
+        let Sql::Stmt(stmt) = gen_sql(
+            &event,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::Error,
+        ) else {
             panic!("expected Stmt");
         };
+        let sql = &stmt.sql;
         assert!(!sql.contains("ON CONFLICT"), "sql: {sql}");
     }
 
@@ -1073,8 +2232,9 @@ mod tests {
 
     #[async_trait]
     impl StatementExecutor for UniqueTarget {
-        async fn with_txn(&mut self, statements: &[String]) -> Result<()> {
-            for sql in statements {
+        async fn with_txn(&mut self, statements: &[ApplyStatement]) -> Result<()> {
+            for stmt in statements {
+                let sql = &stmt.sql;
                 if sql.starts_with("INSERT") && !self.landed.insert(sql.clone()) {
                     if sql.contains("ON CONFLICT DO NOTHING") {
                         continue;
@@ -1095,13 +2255,27 @@ mod tests {
         let mut ex = UniqueTarget {
             landed: Default::default(),
         };
-        apply(&events, &empty_map(), OnConflict::DoNothing, &mut ex)
-            .await
-            .unwrap();
+        apply(
+            &events,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+            &mut ex,
+        )
+        .await
+        .unwrap();
         // Crash after target commit, before source ack: same txn again.
-        apply(&events, &empty_map(), OnConflict::DoNothing, &mut ex)
-            .await
-            .expect("redelivery must not fail on the primary key");
+        apply(
+            &events,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+            &mut ex,
+        )
+        .await
+        .expect("redelivery must not fail on the primary key");
     }
 
     #[tokio::test]
@@ -1114,12 +2288,26 @@ mod tests {
         let mut ex = UniqueTarget {
             landed: Default::default(),
         };
-        apply(&events, &empty_map(), OnConflict::Error, &mut ex)
-            .await
-            .unwrap();
-        let err = apply(&events, &empty_map(), OnConflict::Error, &mut ex)
-            .await
-            .unwrap_err();
+        apply(
+            &events,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::Error,
+            &mut ex,
+        )
+        .await
+        .unwrap();
+        let err = apply(
+            &events,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::Error,
+            &mut ex,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("duplicate key"), "err: {err}");
     }
 
@@ -1153,20 +2341,96 @@ mod tests {
         let mut ex = PgExecutor {
             client: &mut client,
             timeout: APPLY_TIMEOUT,
+            metrics: None,
         };
-        apply(&events, &empty_map(), OnConflict::DoNothing, &mut ex)
-            .await
-            .unwrap();
-        apply(&events, &empty_map(), OnConflict::DoNothing, &mut ex)
-            .await
-            .expect("redelivered INSERT must be a no-op on a real target");
-        let err = apply(&events, &empty_map(), OnConflict::Error, &mut ex)
-            .await
-            .unwrap_err();
+        apply(
+            &events,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+            &mut ex,
+        )
+        .await
+        .unwrap();
+        apply(
+            &events,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+            &mut ex,
+        )
+        .await
+        .expect("redelivered INSERT must be a no-op on a real target");
+        let err = apply(
+            &events,
+            &empty_map(),
+            &KeyColumns::new(),
+            &TargetShape::default(),
+            OnConflict::Error,
+            &mut ex,
+        )
+        .await
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains("duplicate key"),
             "error mode must surface the conflict: {err:#}"
         );
+
+        // Key-unchanged UPDATE (no old tuple, learned key) against a
+        // row the target does not have: zero rows affected. It must
+        // not wedge the stream (only a re-sync can restore the row);
+        // the executor warns loudly instead of acking silently.
+        let mut keys = KeyColumns::new();
+        keys.insert(
+            (
+                "public".to_string(),
+                "pgx_applier_redelivery_test".to_string(),
+            ),
+            vec!["id".to_string()],
+        );
+        let missing = vec![update(
+            "public",
+            "pgx_applier_redelivery_test",
+            None,
+            row(&[("id", "99"), ("status", "ghost")]),
+        )];
+        apply(
+            &missing,
+            &empty_map(),
+            &keys,
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+            &mut ex,
+        )
+        .await
+        .expect("zero-row key-unchanged UPDATE must warn, not fail");
+        let present = vec![update(
+            "public",
+            "pgx_applier_redelivery_test",
+            None,
+            row(&[("id", "1"), ("status", "shipped")]),
+        )];
+        apply(
+            &present,
+            &empty_map(),
+            &keys,
+            &TargetShape::default(),
+            OnConflict::DoNothing,
+            &mut ex,
+        )
+        .await
+        .unwrap();
+        let status: String = client
+            .query_one(
+                "SELECT status FROM public.pgx_applier_redelivery_test WHERE id = 1",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(status, "shipped");
 
         let count: i64 = client
             .query_one(
@@ -1285,6 +2549,107 @@ mod tests {
         assert_eq!(count, 2, "rows 1 and 2 landed; timed-out row 3 did not");
         admin
             .batch_execute("DROP TABLE public.pgx_applier_reconnect_test")
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn same_sql_gates_shape_refresh_retry() {
+        let a = vec![ApplyStatement::new(
+            "INSERT 1".into(),
+            "insert",
+            "public",
+            "t",
+        )];
+        let b = vec![ApplyStatement::new(
+            "INSERT 1".into(),
+            "insert",
+            "public",
+            "t",
+        )];
+        let c = vec![ApplyStatement::new(
+            "INSERT 2".into(),
+            "insert",
+            "public",
+            "t",
+        )];
+        assert!(same_sql(&a, &b));
+        assert!(!same_sql(&a, &c));
+        assert!(!same_sql(&a, &[]));
+        assert!(same_sql(&[], &[]));
+    }
+
+    /// Real-target proof that target-side DDL drift mid-stream (column
+    /// dropped on the target only) is absorbed in-process by the
+    /// shape-refresh retry instead of failing the transaction into a
+    /// source-session reconnect. Run when PGX_TEST_TARGET_URL is set.
+    #[tokio::test]
+    async fn applier_absorbs_target_ddl_drift_via_shape_refresh() {
+        let Ok(url) = std::env::var("PGX_TEST_TARGET_URL") else {
+            return;
+        };
+        let (admin, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .expect("connect PGX_TEST_TARGET_URL");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        admin
+            .batch_execute(
+                "DROP TABLE IF EXISTS public.pgx_applier_drift_test; \
+                 CREATE TABLE public.pgx_applier_drift_test \
+                 (id int PRIMARY KEY, a text, b int)",
+            )
+            .await
+            .unwrap();
+
+        let args = PostgresArgs {
+            target_url: Some(url.clone()),
+            schema_map: Vec::new(),
+            batch_size: Some(1000),
+            on_conflict: Some(OnConflict::DoNothing),
+        };
+        let mut applier = PostgresApplier::connect(&args).await.unwrap();
+        let ev1 = insert(
+            "public",
+            "pgx_applier_drift_test",
+            row(&[("id", "1"), ("a", "one"), ("b", "10")]),
+        );
+        applier.handle_begin();
+        applier.handle_event(&ev1).await.unwrap();
+        applier.handle_commit().await.unwrap();
+
+        // Target-side DDL drift: b disappears on the target only. The
+        // cached shape still names b, so the first generated INSERT
+        // fails; the refresh must re-learn the subset shape and land
+        // the row without surfacing an error.
+        admin
+            .batch_execute("ALTER TABLE public.pgx_applier_drift_test DROP COLUMN b")
+            .await
+            .unwrap();
+        let ev2 = insert(
+            "public",
+            "pgx_applier_drift_test",
+            row(&[("id", "2"), ("a", "two"), ("b", "20")]),
+        );
+        applier.handle_begin();
+        applier.handle_event(&ev2).await.unwrap();
+        applier
+            .handle_commit()
+            .await
+            .expect("drift must be absorbed by shape refresh, not fail the txn");
+
+        let rows = admin
+            .query(
+                "SELECT id, a FROM public.pgx_applier_drift_test ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].get::<_, String>(1), "two");
+        admin
+            .batch_execute("DROP TABLE public.pgx_applier_drift_test")
             .await
             .unwrap();
     }

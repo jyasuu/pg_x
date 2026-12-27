@@ -126,7 +126,7 @@ use crate::utils::{db, tls};
 pub(crate) use self::applier::parse_schema_map;
 pub(crate) use self::applier::PostgresApplier;
 #[cfg(test)]
-pub(crate) use self::applier::{statement_for, SchemaMap};
+pub(crate) use self::applier::{statement_for, KeyColumns, SchemaMap, TargetShape};
 use self::filter::RowFilter;
 #[cfg(feature = "iceberg")]
 pub(crate) use self::iceberg::{IcebergArgs, IcebergSink};
@@ -960,7 +960,8 @@ pub async fn run(
     // ── Initialize PostgresApplier if Postgres sink is selected ─────────────
     let pg_applier: Option<PostgresApplier> = match &args.downstream {
         ReplicateDownstreamCommand::Postgres(pg_args) => {
-            let applier = PostgresApplier::connect(pg_args).await?;
+            let mut applier = PostgresApplier::connect(pg_args).await?;
+            applier.set_metrics(metrics.clone());
             info!(target = %pg_args.target_url.as_deref().map(crate::utils::db::redact_url).unwrap_or_else(|| "<config>".to_string()), "PostgreSQL applier ready");
             Some(applier)
         }

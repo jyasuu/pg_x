@@ -32,7 +32,7 @@ services:
   nats:
     image: nats:2-alpine
     container_name: pgx_nats
-    command: ["-js"]
+    command: ["-js", "-m", "8222"]
     ports:
       - "4222:4222"
     healthcheck:

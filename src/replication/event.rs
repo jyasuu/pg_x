@@ -1295,4 +1295,104 @@ mod tests {
         let ev: WalEvent = serde_json::from_str(json).expect("unknown fields ignored");
         assert_eq!(ev.event_id(), Some("0/1#0"));
     }
+
+    #[test]
+    fn documented_json_snippets_match_event_schema() {
+        // README/docs teach the event format via fenced ```json / ```jsonc
+        // examples. Unknown fields are ignored on deserialize (rolling
+        // upgrade, above), so a renamed field would keep "parsing" while
+        // teaching consumers a key pgx no longer emits. Every documented
+        // snippet must parse as JSON, and every event-shaped object in
+        // one must deserialize as a WalEvent whose re-serialization still
+        // carries every documented key.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut sources = vec![root.join("README.md")];
+        for entry in std::fs::read_dir(root.join("docs")).expect("docs/ must exist") {
+            let path = entry.expect("docs entry").path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            // Self-declared historical plans describe past shapes.
+            if name.ends_with(".md")
+                && name != "replication-roadmap.md"
+                && name != "mcp-implementation.md"
+            {
+                sources.push(path);
+            }
+        }
+        let (mut snippets, mut events, mut other) = (0, 0, 0);
+        for source in &sources {
+            let text = std::fs::read_to_string(source)
+                .unwrap_or_else(|e| panic!("{source:?} must be readable: {e}"));
+            // Fences may be indented inside a list; scan line by line.
+            let mut lines = text.lines();
+            while let Some(line) = lines.next() {
+                let fence = line.trim();
+                if fence != "```json" && fence != "```jsonc" {
+                    continue;
+                }
+                let mut body: Vec<&str> = Vec::new();
+                for inner in lines.by_ref() {
+                    if inner.trim() == "```" {
+                        break;
+                    }
+                    body.push(inner);
+                }
+                let snippet_owned = body.join("\n");
+                let snippet = snippet_owned.as_str();
+                snippets += 1;
+                // jsonc examples carry // comment lines; JSONL examples
+                // carry one object per line. Strip comments, then read
+                // consecutive JSON values either way.
+                let stripped: String = snippet
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut values = 0;
+                for value in
+                    serde_json::Deserializer::from_str(&stripped).into_iter::<serde_json::Value>()
+                {
+                    let value = value.unwrap_or_else(|e| {
+                        panic!("{source:?} json snippet must parse: {e}\n{snippet}")
+                    });
+                    values += 1;
+                    let Some(object) = value.as_object() else {
+                        other += 1;
+                        continue;
+                    };
+                    if !object.contains_key("op") {
+                        other += 1;
+                        continue;
+                    }
+                    events += 1;
+                    let mut candidate = object.clone();
+                    // docs/demo.md omits rel_id/schema_version for
+                    // brevity and says so; inject the omitted required
+                    // field so the rest of the shape is still checked.
+                    candidate
+                        .entry("rel_id".to_string())
+                        .or_insert_with(|| serde_json::json!(0));
+                    let event: WalEvent =
+                        serde_json::from_value(serde_json::Value::Object(candidate))
+                            .unwrap_or_else(|e| {
+                                panic!("{source:?} documented event must deserialize: {e}\n{value}")
+                            });
+                    let round_tripped = serde_json::to_value(&event).expect("event serializes");
+                    let round_tripped = round_tripped.as_object().expect("event is an object");
+                    for key in object.keys() {
+                        assert!(
+                            round_tripped.contains_key(key),
+                            "{source:?} documented event teaches key {key:?} that \
+                             WalEvent no longer emits:\n{value}"
+                        );
+                    }
+                }
+                assert!(values > 0, "{source:?} json snippet is empty:\n{snippet}");
+            }
+        }
+        assert!(
+            snippets >= 5 && events >= 10 && other >= 2,
+            "expected the documented json snippets, found {snippets} snippets, \
+             {events} events, {other} other values"
+        );
+    }
 }

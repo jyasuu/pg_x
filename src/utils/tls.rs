@@ -352,7 +352,7 @@ pub(crate) fn broker_p12_identity() -> anyhow::Result<Option<(Vec<u8>, String)>>
 /// in a daemon, and silently ignoring the key would connect without
 /// the identity the operator configured.
 #[cfg(feature = "tls")]
-fn parse_private_key_pem(
+pub(crate) fn parse_private_key_pem(
     pem: &str,
     path: &str,
 ) -> anyhow::Result<rustls::pki_types::PrivateKeyDer<'static>> {

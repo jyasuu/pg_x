@@ -1161,6 +1161,84 @@ mod tests {
         assert!(config.connections.contains_key("local"));
     }
 
+    #[test]
+    fn graphql_example_config_parses_without_unknown_keys() {
+        // examples/graphql/pgx/config.toml is copied to ~/.pgx/ by the
+        // example walkthrough; same anti-drift rule as the root example.
+        let raw = include_str!("../../examples/graphql/pgx/config.toml");
+        let config: Config = toml::from_str(raw).expect("graphql example config must parse");
+        assert_eq!(unknown_keys(raw, &config), Vec::<String>::new());
+        assert_eq!(config.default.as_deref(), Some("local"));
+        assert_eq!(config.resolvers.len(), 5);
+    }
+
+    #[test]
+    fn documented_toml_snippets_parse_without_unknown_keys() {
+        // The shipped example files are covered above, but README/docs
+        // also teach config via fenced ```toml snippets. A renamed key
+        // there would load with only an unknown-key warning and
+        // silently do nothing. Snippets are fragments (a connection
+        // table without its `url`), so inject a placeholder url into
+        // any connection that lacks one before parsing; every other
+        // key must be one the structs actually carry.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut sources = vec![root.join("README.md")];
+        for entry in std::fs::read_dir(root.join("docs")).expect("docs/ must exist") {
+            let path = entry.expect("docs entry").path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            // Self-declared historical plans describe past shapes.
+            if name.ends_with(".md")
+                && name != "replication-roadmap.md"
+                && name != "mcp-implementation.md"
+            {
+                sources.push(path);
+            }
+        }
+        let mut checked = 0;
+        for source in &sources {
+            let text = std::fs::read_to_string(source)
+                .unwrap_or_else(|e| panic!("{source:?} must be readable: {e}"));
+            let mut rest = text.as_str();
+            while let Some(open) = rest.find("```toml\n") {
+                let body = &rest[open + "```toml\n".len()..];
+                let Some(close) = body.find("\n```") else {
+                    break;
+                };
+                let snippet = &body[..close];
+                rest = &body[close..];
+                let mut value: toml::Value = snippet.parse().unwrap_or_else(|e| {
+                    panic!("{source:?} toml snippet must parse: {e}\n{snippet}")
+                });
+                if let Some(connections) = value
+                    .get_mut("connections")
+                    .and_then(toml::Value::as_table_mut)
+                {
+                    for connection in connections.iter_mut().map(|(_, v)| v) {
+                        if let Some(table) = connection.as_table_mut() {
+                            table.entry("url".to_string()).or_insert_with(|| {
+                                toml::Value::String("postgres://localhost/db".to_string())
+                            });
+                        }
+                    }
+                }
+                let raw = toml::to_string(&value).expect("snippet re-serializes");
+                let config: Config = toml::from_str(&raw).unwrap_or_else(|e| {
+                    panic!("{source:?} toml snippet must load as config: {e}\n{snippet}")
+                });
+                assert_eq!(
+                    unknown_keys(&raw, &config),
+                    Vec::<String>::new(),
+                    "{source:?} toml snippet teaches keys the config structs dropped:\n{snippet}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 7,
+            "expected the documented toml snippets, found {checked}"
+        );
+    }
+
     // ── ListenSinkConfig with channel_full_behavior ─────────────────────────
 
     #[test]

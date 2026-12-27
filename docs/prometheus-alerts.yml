@@ -84,6 +84,17 @@ groups:
         annotations:
           summary: "pgx operator-class delivery failure (credentials/permissions/config)"
 
+      # Any increase means the Postgres target missed rows the stream
+      # acked (skipped event or zero-row UPDATE); only re-sync/backfill
+      # fixes it, so page rather than wait.
+      - alert: PgxApplierDivergence
+        expr: increase(pgx_applier_divergences_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "pgx Postgres target diverged (skipped/zero-row events); re-sync or backfill"
+
       - alert: PgxDlqNotEmpty
         expr: pgx_dlq_depth > 0
         for: 15m

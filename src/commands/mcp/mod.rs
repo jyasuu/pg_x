@@ -1225,4 +1225,104 @@ mod tests {
             Some("/tmp/custom-dlq.jsonl")
         );
     }
+
+    #[test]
+    fn readme_tool_table_matches_registered_tools() {
+        // README's "Available tools" table is what operators wire
+        // their MCP client against; a renamed tool or parameter
+        // would leave the docs naming a tool the server rejects
+        // ("tool not found") or a parameter it silently ignores.
+        // Compare both directions against the router's own list:
+        // tool names, parameter names (input-schema properties),
+        // and which parameters are required.
+        let readme = include_str!("../../../README.md");
+        let section = readme
+            .split("### Available tools")
+            .nth(1)
+            .expect("README must keep the Available tools section");
+        // name -> (documented params, documented required params)
+        let mut documented: std::collections::BTreeMap<
+            String,
+            (
+                std::collections::BTreeSet<String>,
+                std::collections::BTreeSet<String>,
+            ),
+        > = Default::default();
+        for line in section.lines() {
+            let Some(row) = line.strip_prefix("| `") else {
+                if !documented.is_empty() && !line.starts_with('|') {
+                    break;
+                }
+                continue;
+            };
+            let Some((name, rest)) = row.split_once('`') else {
+                continue;
+            };
+            let cells: Vec<&str> = rest.split('|').collect();
+            let params_cell = cells.get(2).copied().unwrap_or("");
+            let mut params = std::collections::BTreeSet::new();
+            let mut required = std::collections::BTreeSet::new();
+            let mut rest = params_cell;
+            while let Some(open) = rest.find('`') {
+                let after = &rest[open + 1..];
+                let Some(close) = after.find('`') else { break };
+                let token = &after[..close];
+                // Only plain identifiers are parameter names; the
+                // dlq_status row also backticks `[dlq].path` and a
+                // filesystem path, which are not parameters.
+                if !token.is_empty() && token.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                    params.insert(token.to_string());
+                    if after[close + 1..].starts_with(" (required)") {
+                        required.insert(token.to_string());
+                    }
+                }
+                rest = &after[close + 1..];
+            }
+            documented.insert(name.to_string(), (params, required));
+        }
+        assert!(
+            documented.len() >= 5,
+            "parsed too few README tool rows: {documented:?}"
+        );
+
+        let registered = PgxMcpHandler::tool_router().list_all();
+        let registered_names: std::collections::BTreeSet<String> =
+            registered.iter().map(|t| t.name.to_string()).collect();
+        let documented_names: std::collections::BTreeSet<String> =
+            documented.keys().cloned().collect();
+        assert_eq!(
+            documented_names, registered_names,
+            "README MCP tool table and registered tools diverge"
+        );
+        for tool in &registered {
+            let (doc_params, doc_required) = &documented[tool.name.as_ref()];
+            let schema_params: std::collections::BTreeSet<String> = tool
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.as_object())
+                .map(|props| props.keys().cloned().collect())
+                .unwrap_or_default();
+            assert_eq!(
+                doc_params, &schema_params,
+                "README parameters for MCP tool {} diverge from its input schema",
+                tool.name
+            );
+            let schema_required: std::collections::BTreeSet<String> = tool
+                .input_schema
+                .get("required")
+                .and_then(|r| r.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(
+                doc_required, &schema_required,
+                "README required parameters for MCP tool {} diverge from its input schema",
+                tool.name
+            );
+        }
+    }
 }

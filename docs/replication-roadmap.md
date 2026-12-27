@@ -1,5 +1,12 @@
 # pgx replicate — Feature Roadmap
 
+> **Historical roadmap, kept for design context — not current operator
+> documentation.** Items 1–4 and 6–8 in the progress table are
+> implemented and the sink list in the overview below is stale
+> (Elasticsearch/NATS and more shipped since); for current behavior
+> see the README and `pgx replicate --help`. DDL replication remains
+> blocked upstream on pgoutput.
+
 ## Overview
 
 Current `pgx replicate` streams WAL changes to **stdout / shell / webhook / RabbitMQ / Kafka**. This plan adds the missing pieces for full logical replication coverage.

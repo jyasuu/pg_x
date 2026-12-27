@@ -153,6 +153,12 @@ real-service tests that skip silently when unset) is inventoried in
 Every environment variable pgx reads (flag bindings, TLS, shell-sink
 event variables) is listed in
 [docs/environment.md](docs/environment.md).
+Two historical design documents are kept for context and are not
+current operator documentation:
+[docs/mcp-implementation.md](docs/mcp-implementation.md) (MCP server
+plan, since implemented) and
+[docs/replication-roadmap.md](docs/replication-roadmap.md) (replicate
+roadmap; its progress table records what shipped).
 
 ---
 
@@ -244,7 +250,7 @@ What each sink does with the key, and the resulting guarantee:
 | `nats` | `Nats-Msg-Id` = `event_id`, `pgx-event-id` header | JetStream drops duplicates inside the stream's duplicate window; `consume --idempotent` also dedupes |
 | `elasticsearch` | Document `_id` = `event_id` (whole WAL event indexed into `--index`, default `pgx-wal`) | Slot acked only after Elasticsearch confirms the bulk write; redelivery overwrites the same document, so the index converges to one document per change. Marker events (BEGIN/COMMIT/RELATION, only with `--emit-txn-boundaries`/`--emit-schema`) have no `event_id` and are auto-id'd |
 | `parquet` / `iceberg` | `_pgx_event_id` column | Events batch in memory (`--max-rows` / `--flush-interval`), but the slot ack is capped at the last flushed position until a flush writes the batch — a crash redelivers the buffered tail instead of losing it; appended again as another row, dedupe/merge on `_pgx_event_id` when reading. A failed flush rebuffers instead of dropping. On restart the sink re-registers the table from the warehouse metadata files, so previously flushed rows stay part of the table; two writers over one warehouse table are serialized by a per-table lock file and each flush re-reads the latest on-disk metadata, so neither drops the other's rows |
-| `postgres` | — (applies SQL to the target) | UPDATE/DELETE re-apply harmlessly; INSERT carries `ON CONFLICT DO NOTHING` (default `--on-conflict do-nothing`), so redelivery after the target committed is a no-op instead of failing on the primary key. `--on-conflict error` restores plain INSERTs that fail the target transaction on any unique conflict. A dead target connection is reconnected in-process with the transaction retried once, and each apply statement is bounded at 30 s (`lock_timeout`/`statement_timeout`) with a 40 s client-side deadline per round-trip, so a target restart, lock wait, or blackholed connection cannot wedge the stream |
+| `postgres` | — (applies SQL to the target) | UPDATE/DELETE re-apply harmlessly; INSERT carries `ON CONFLICT DO NOTHING` (default `--on-conflict do-nothing`), so redelivery after the target committed is a no-op instead of failing on the primary key. `--on-conflict error` restores plain INSERTs that fail the target transaction on any unique conflict. A dead target connection is reconnected in-process with the transaction retried once, and each apply statement is bounded at 30 s (`lock_timeout`/`statement_timeout`) with a 40 s client-side deadline per round-trip, so a target restart, lock wait, or blackholed connection cannot wedge the stream. Apply transactions run `SET CONSTRAINTS ALL DEFERRED`, so a source transaction that inserts a child row before its parent under a deferrable FK replays cleanly; a target table with a deferrable unique/PK/exclusion constraint (which PostgreSQL refuses as an `ON CONFLICT` arbiter) gets plain INSERTs, so redelivery there errors like `--on-conflict error`. A target table may carry a subset of the source columns: columns missing on the target are dropped from INSERT/UPDATE (with a one-time warning naming them), matching native logical replication; if the replica-identity key itself is missing on the target, UPDATE/DELETE skip loudly instead of addressing by a partial key. Target-side DDL drift mid-stream (column dropped/added on the target only) is absorbed in-process: on a SQL apply failure the applier re-learns the target shape and retries the transaction once when the refreshed shape changes the SQL, instead of failing into a source-session reconnect |
 
 The `listen` and `consume` Elasticsearch/KV sinks are covered under
 [Idempotent mode](#idempotent-mode) below. Elasticsearch delivery is
@@ -313,7 +319,12 @@ asserting no loss and `Nats-Msg-Id` equal to the stable `event_id` on
 every copy. Connection-drop recovery is covered by
 `scripts/fault_pg_disconnect.sh` (same job): the walsender backend is
 terminated twice mid-stream and the same pgx process must reconnect
-on the same slot and deliver rows inserted during the outage. Both
+on the same slot and deliver rows inserted during the outage. A full
+server restart is covered locally by `scripts/fault_pg_restart.sh`
+(own throwaway initdb cluster; crash and clean restart, same pgx
+process, slot intact; passed against real PostgreSQL 16.16 on
+2026-12-27; not in CI, where the service container cannot be
+restarted from inside the job). Both
 count as evidence only once CI has run them against real PostgreSQL;
 the NATS script and the env-gated NATS DLQ-replay dedupe test have
 also been run locally against real PostgreSQL 16 and nats-server
@@ -410,19 +421,21 @@ the Kafka one passed locally against real PostgreSQL 16 + Kafka
 
 ### PostgreSQL prerequisites
 
-```sql
--- 1. Set in postgresql.conf, then restart:
-wal_level = logical
+1. Set in `postgresql.conf`, then restart:
 
--- 2. Grant the replication role to your user:
-ALTER USER myuser REPLICATION;
+   ```ini
+   wal_level = logical
+   ```
 
--- 3. Create a publication (choose which tables to capture):
-CREATE PUBLICATION my_pub FOR TABLE orders, inventory;
+2. Grant the replication role to your user, then create a publication
+   (choose which tables to capture):
 
--- Or capture every table in the database:
-CREATE PUBLICATION my_pub FOR ALL TABLES;
-```
+   ```sql
+   ALTER USER myuser REPLICATION;
+   CREATE PUBLICATION my_pub FOR TABLE orders, inventory;
+   -- Or capture every table in the database:
+   CREATE PUBLICATION my_pub FOR ALL TABLES;
+   ```
 
 ### Downstream: stdout
 
@@ -678,8 +691,8 @@ wal_archive/public/orders/year=2026/month=06/day=08/part-20260608120000-abc123.p
 Every row has metadata columns (`_pgx_op`, `_pgx_lsn`, `_pgx_event_id`,
 `_pgx_old`) plus all user columns as text. Files are append-only: a
 redelivered change is written again, so dedupe on `_pgx_event_id` when
-reading. Events batch in memory until `--max-rows` or
-`--flush-interval` (default 100000 rows / 300s, also flushed on a timer
+reading. Events batch in memory until `--max-rows` (default 100000 rows)
+or `--flush-interval` (default 300 s, also flushed on a timer
 while idle and on shutdown); the replication slot is not acked past
 the last flushed batch, so a crash redelivers the unflushed tail
 rather than losing it — slot lag therefore includes up to one batch
@@ -862,7 +875,10 @@ without acking, so the event is redelivered), `pgx_dlq_written_total`
 replay, across all writers — the file is re-scanned only when it
 changes), `pgx_dlq_corrupt_lines`, `pgx_dlq_oldest_age_seconds`
 (absent when the DLQ is empty; all three absent with `--disable-dlq`),
-`pgx_sessions_started_total` (1 + reconnects), `pgx_ready`,
+`pgx_applier_divergences_total{kind}` (Postgres sink only:
+`skipped_event` / `zero_row_update` — events that did not land on the
+target; any increase means the target diverged and needs re-sync or
+backfill), `pgx_sessions_started_total` (1 + reconnects), `pgx_ready`,
 `pgx_uptime_seconds`, and — from the slot health monitor, so they appear
 once it has polled and are absent with `--slot-health-interval-secs 0` —
 `pgx_slot_active`, `pgx_slot_lag_bytes`, `pgx_slot_retained_wal_bytes`.
@@ -872,7 +888,8 @@ A starter Grafana dashboard is in
 point it at the Prometheus datasource scraping `/metrics`). Starter
 Prometheus alert rules are in
 [docs/prometheus-alerts.yml](docs/prometheus-alerts.yml) (not-ready,
-slot inactive/lag/retained-WAL, delivery failures by class, DLQ
+slot inactive/lag/retained-WAL, delivery failures by class, applier
+divergence, DLQ
 depth/age/corruption, reconnect churn) — thresholds are starting
 points to tune to your disk budget and replay SLA, not guarantees.
 
@@ -1191,6 +1208,9 @@ batch_by = "mat_no"
 > emitted (`WARN pgx::graphql::executor: resolver <field> has no batch_by —
 > falling back to N+1 query pattern`). Always set `batch_by` to avoid
 > per-parent-row queries.
+
+A complete runnable setup (schema, queries, resolvers, compose stack)
+lives in [examples/graphql](examples/graphql/README.md).
 
 ### Query modes
 
@@ -1609,7 +1629,7 @@ pgx dlq replay postgres --target-url postgres://user:pass@replica/db
 pgx dlq replay parquet --output-dir ./wal_archive   # one batch flush
 pgx dlq replay iceberg --warehouse-path ./wh        # one batch flush
 pgx dlq replay shell --command 'process-event'   # payload in $PGX_PAYLOAD
-pgx dlq replay stdout --id <record-id>
+pgx dlq replay --id <record-id> stdout
 pgx dlq purge --id <record-id>
 pgx dlq purge --yes              # remove everything
 ```
@@ -1717,7 +1737,9 @@ docker compose --profile refresh up index-refresh
 | `REFRESH_INTERVAL`| Seconds between refreshes                          | `30` |
 
 Because `--id-field` keys documents by row value, each cycle upserts rows rather
-than duplicating them — the index converges to the query result.
+than duplicating them. Rows that disappear from the query result are not
+deleted from the index — refresh converges updates, not deletions. A failed
+cycle is logged and retried after the interval.
 
 ```bash
 # Multi-sheet Excel from a .sql file (each `-- sheet:` starts a new sheet)
@@ -1909,6 +1931,9 @@ stdout / shell / webhook / rabbitmq / kafka / nats / parquet
 | `excel`    | ❌      | Excel (.xlsx) export via `rust_xlsxwriter`           |
 | `rabbitmq` | ✅      | RabbitMQ downstream via `lapin`                      |
 | `webhook`  | ✅      | HTTP webhook downstream via `reqwest`                |
+| `elasticsearch` | ✅ | Elasticsearch sink/source via `reqwest`          |
+| `embed`    | ✅      | Consume embedding enrichment (templates + API)       |
+| `pretty`   | ✅      | Tables, spinners, and colour in CLI output           |
 | `kafka`    | ❌      | Kafka downstream via `rdkafka` (requires librdkafka) |
 | `nats`     | ✅      | NATS JetStream source + sink via `async-nats`        |
 | `tls`      | ❌      | TLS for the tokio-postgres control-plane connection  |

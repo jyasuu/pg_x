@@ -81,7 +81,8 @@ fn report(label: &str, n: u32, elapsed: Duration) {
     feature = "webhook",
     feature = "elasticsearch",
     feature = "rabbitmq",
-    feature = "kafka"
+    feature = "kafka",
+    feature = "nats"
 ))]
 fn percentile(sorted: &[Duration], pct: f64) -> Duration {
     if sorted.is_empty() {
@@ -156,7 +157,7 @@ fn bench_serialize_and_pipeline() {
 /// Local keep-alive HTTP/1.1 stub: reads each request (headers +
 /// content-length body) and replies 200 with `response_body`.
 /// Returns the bound address and the accept-loop task.
-#[cfg(any(feature = "webhook", feature = "elasticsearch", feature = "rabbitmq"))]
+#[cfg(any(feature = "webhook", feature = "elasticsearch"))]
 async fn spawn_stub_http(
     response_body: &'static [u8],
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {

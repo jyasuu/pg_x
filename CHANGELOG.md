@@ -29,6 +29,341 @@ Only the latest `main` is supported; see [SECURITY.md](SECURITY.md).
 
 ## [Unreleased]
 
+- Changed: webhook delivery now honours a 429/503 `Retry-After`
+  header (delta-seconds form, capped at 30 s) when it asks for a
+  longer wait than the fixed exponential-backoff ladder. Previously
+  retries fired on the ladder regardless, burning the retry budget
+  against the receiver's rate limiter and then hammering it again on
+  stream redelivery. The HTTP-date form is not honoured and falls
+  back to plain backoff.
+
+- Fixed: a Postgres-applier UPDATE whose new tuple carries only
+  identity, generated, or unchanged-TOAST columns present on the
+  target was counted as skipped-event divergence (and blocked DLQ
+  replay into Postgres with a cannot-apply error), even though the
+  target row already holds the correct values. It is now a no-op.
+  An UPDATE whose columns are missing on the target (subset table)
+  still skips loudly and counts as divergence.
+
+- Added: `scripts/fault_pg_restart.sh`, a local fault-injection
+  script that creates its own throwaway PostgreSQL cluster and
+  restarts the actual server mid-stream (crash via
+  `pg_ctl stop -m immediate` plus a clean `-m fast` restart),
+  asserting the same pgx process reconnects on the same slot with
+  no loss and stable `event_id`s. This closes the last
+  mechanism-only row in docs/failure-modes.md; it is not wired into
+  CI (the integration job cannot restart its service container).
+
+- Fixed: target-side DDL drift mid-stream (a column dropped or added
+  on the target only, a column made generated/identity, a deferrable
+  unique added) left the Postgres applier's cached target shape stale,
+  so the generated SQL failed and the transaction only recovered via
+  a full source-session reconnect and redelivery — burning
+  `--max-reconnect-attempts` budget when that is finite. The applier
+  now re-learns the target shape on a SQL apply failure and retries
+  the transaction once in-process when the refreshed shape changes
+  the SQL (the native logical replication relcache-invalidation
+  equivalent); an unchanged regeneration surfaces the original error.
+  The same refresh applies to DLQ replay into Postgres. Skipped-event
+  divergence counting now happens only for the generation that
+  landed, so a failed-then-redelivered transaction no longer
+  double-counts.
+
+- Fixed: the Postgres applier failed outright when the target table
+  carries a subset of the source columns — naming a column the target
+  does not have made PostgreSQL reject every INSERT/UPDATE/DELETE, so
+  the snapshot copy failed and the stream wedged on redelivery.
+  Native logical replication ignores publisher columns missing on the
+  subscriber; the applier now learns the target column set from the
+  catalog, drops missing source columns from INSERT and UPDATE SET
+  (warning once per table, naming the dropped columns), and drops
+  them from WHERE addressing only while the remaining clauses still
+  cover the full replica-identity key — if the key itself is missing
+  on the target, UPDATE/DELETE skip loudly and count as divergence
+  instead of matching by a partial key.
+
+- Fixed: the Postgres applier wedged when the target table declares a
+  generated column (`GENERATED ALWAYS AS (...) STORED`) that the
+  source sends as a plain value — a plain source column mapped onto a
+  generated target column, or a publication with
+  `publish_generated_columns`. PostgreSQL rejects explicit values for
+  generated columns in both INSERT and UPDATE SET, so the transaction
+  redelivered forever. The applier now learns generated columns from
+  the target catalog (alongside identity columns) and drops them,
+  letting the target compute them from its own expression. When both
+  sides declare the column generated, pgoutput and the snapshot copy
+  already omit it and nothing changes.
+
+- Fixed: row values are rendered as text by the source session and
+  parsed back by the target session, but neither end pinned its
+  value-format settings. A source database/role with legacy settings
+  (`datestyle = 'SQL, DMY'`, `intervalstyle = 'sql_standard'`,
+  `bytea_output = 'escape'`, truncated `extra_float_digits`) silently
+  corrupted values on the target: 2026-02-01 landed as 2026-01-02 and
+  a -1 day -2 hours interval as -1 days +02:00:00. The walsender
+  startup, snapshot/backfill COPY, and the applier's apply transaction
+  now all pin canonical settings (ISO YMD dates, postgres intervals,
+  hex bytea, exact float digits, C monetary locale). Event JSON text
+  forms are therefore stable across source databases instead of
+  inheriting source defaults; consumers that relied on a non-ISO
+  source rendering will see ISO forms now.
+
+- Fixed: the Postgres applier built plain string literals, so a target
+  database or role with `standard_conforming_strings = off`
+  reinterpreted backslash escapes in replicated values: bytea values
+  (`\xdeadbeef`) failed bytea input and wedged the stream on
+  redelivery, and text such as `C:\temp` silently landed with a tab.
+  Applier literals now use the `E''` form (backslash-escaped), which
+  parses identically under either setting — the same form the
+  snapshot resume cursor already used. Covers streaming, snapshot,
+  and DLQ-replay apply, which share the statement generator.
+- Fixed: two deferrable-constraint shapes wedged the Postgres applier.
+  A source transaction that inserts a child row before its parent
+  (legal under a deferrable FK) replayed in WAL order against an
+  initially-immediate deferrable FK on the target and failed the
+  first statement; apply transactions now run
+  `SET CONSTRAINTS ALL DEFERRED`, restoring source-transaction
+  semantics (non-deferrable constraints unaffected). And a target
+  table with a deferrable unique/PK/exclusion constraint rejects the
+  arbiter-less `ON CONFLICT DO NOTHING` clause itself, so every
+  INSERT failed; those tables (learned from the target catalog) now
+  get a plain INSERT, meaning redelivery of an already-applied row
+  errors like `--on-conflict error` for that table instead of never
+  applying at all.
+
+- Verified (no behavior change): PostgreSQL TLS hostname
+  verification. With a private-CA server certificate valid for
+  `localhost` only, `--tls` dialing `127.0.0.1` fails the handshake
+  (`certificate not valid for name`) while dialing `localhost`
+  streams — chain verification is not name verification (the
+  CVE-2026-160082 class in the similarly named Go driver). The raw
+  replication TLS upgrade now has a scripted-peer unit test pinning
+  that the verified name is the dialed host.
+
+- Fixed: the Postgres applier could not insert into a target table
+  with a `GENERATED ALWAYS AS IDENTITY` column: the WAL row carries
+  the source's identity value and PostgreSQL rejects an explicit
+  value for such a column, so every INSERT failed and the slot
+  redelivered the same transaction forever, wedging the stream on
+  the first row. Applier INSERTs now carry
+  `OVERRIDING SYSTEM VALUE` (a no-op on tables without an identity
+  column), covering streaming, snapshot, and DLQ replay inserts.
+  UPDATEs had the same wedge (`SET id = …` is rejected for identity
+  columns); the applier now learns identity columns from the target
+  catalog and excludes them from the SET list — their value cannot
+  change on the source either.
+- Fixed: the Postgres applier addressed UPDATE/DELETE rows with
+  `col = NULL` when the old tuple contained a NULL column — the
+  normal shape under `REPLICA IDENTITY FULL` (every column is sent,
+  NULLs included) and for nullable replica-identity index keys.
+  `= NULL` is never true in SQL, so those statements affected zero
+  rows, were acked, and the target silently diverged. Old-tuple
+  addressing now emits `col IS NULL` (the learned-key path already
+  did).
+
+- Added: `pgx_applier_divergences_total{kind="skipped_event"|"zero_row_update"}`
+  metric (plus a `PgxApplierDivergence` starter alert) so Postgres-sink
+  target divergence — events skipped for lack of a usable WHERE and
+  UPDATEs whose addressed row is missing on the target — is alertable,
+  not only a WARN log line.
+
+- Fixed: a key-unchanged UPDATE applied to a Postgres target that does
+  not have the row (snapshot missed it, earlier skip, manual delete)
+  affected zero rows and was acked silently — the same silent-divergence
+  shape as the skipped-UPDATE fix below, one step later. The applier now
+  warns loudly (`target UPDATE affected 0 rows; row is missing on
+  target`) for exactly the updates where zero rows cannot be an
+  already-applied redelivery (addressed by the new tuple's unchanged
+  key); INSERT conflicts, DELETEs, and key-changing / REPLICA IDENTITY
+  FULL updates keep their legitimate zero-row redelivery semantics and
+  do not warn. The stream does not wedge: only a re-sync/backfill can
+  restore the row.
+
+- Fixed: the Postgres applier sink (`replicate postgres`, and
+  `dlq replay postgres` when a relation record precedes the DML)
+  skipped every UPDATE whose replica-identity key did not change —
+  pgoutput omits the old tuple in that case (the common
+  `REPLICA IDENTITY DEFAULT` shape), and the applier required old
+  WHERE columns, so the target silently diverged while the stream
+  acked. The applier now learns each table's key columns from
+  Relation events and addresses such updates by the new tuple's key
+  values (partial keys still skip rather than guess). Found by the
+  new `scripts/applier_large_txn_pg.sh` real-PostgreSQL test, which
+  also asserts a 100k-row transaction lands atomically on the target.
+
+- Docs: the shipped-ops-artifacts test now also requires every
+  metric-shaped `pgx_*` name in `README.md` and `docs/*.md` prose
+  (the exported-series list, copy-paste PromQL) to be a metric the
+  code actually emits, not just the dashboard/alert references.
+
+- Docs: the shipped-ops-artifacts test now also requires every
+  `pgx_*` metric referenced by `docs/grafana-dashboard.json` panels
+  and `docs/prometheus-alerts.yml` exprs to be a metric the code
+  actually emits, so renaming a metric cannot silently blank a
+  panel or disable an alert.
+
+- Docs: the shipped-ops-artifacts test now also parses
+  `docs/pgx.service`'s `ExecStart` argv against the real CLI and
+  requires every `PGX_*` `Environment=` assignment in the unit and
+  every variable in the `pgx.env` example in `docs/systemd.md` to
+  stay in the auditable `docs/environment.md` list, so a renamed
+  flag or env var cannot silently break the systemd deployment.
+
+- Docs: new anti-drift test resolves every relative markdown link in
+  README/`docs/*.md` to an existing file and every `#fragment` to a
+  real heading anchor (GitHub slug rules), so a renamed doc or
+  retitled heading cannot silently break cross-references.
+
+- Docs: new anti-drift test pins every fenced sql snippet in
+  README/`docs/*.md` to well-formed shape (`;`-terminated statements
+  starting with a real SQL verb, balanced quotes/parentheses, no
+  ellipsis placeholders). The prerequisites block mixed a
+  `postgresql.conf` line into its sql fence; it is now a separate
+  ini block, so the sql block pastes into psql as-is.
+
+- Docs: the flag-default anti-drift test now also binds the table
+  form (`| Flag | ... | Default |` rows with a backticked value) to
+  clap help/defaults. `--kv-url`, `--key-prefix`, and
+  `--embed-template` help now state their defaults
+  (`redis://localhost:6379`, `pgx:`, `{{content}}`), which the
+  README table already promised but `--help` did not.
+
+- Docs: new anti-drift test binds every documented flag default
+  (`--flag ... (default X)`) in README/`docs/*.md` to that flag's
+  clap help text or default values, so changing a default in code
+  cannot leave the docs promising the old value. The README
+  parquet/iceberg batching sentence now attributes the 100000-row
+  default to `--max-rows` and the 300 s default to
+  `--flush-interval` instead of conflating them.
+
+- Docs: new anti-drift test feeds every fenced `bash`/`sh` snippet
+  in README/`docs/*.md` to `bash -n` (parse only, with the docs'
+  `<placeholder>` convention substituted), so an unbalanced quote
+  or broken continuation in a copy-paste example fails locally
+  instead of at an operator's terminal.
+
+- Docs: the README "Cargo features" table now lists
+  `elasticsearch`, `embed`, and `pretty` (all default features it
+  omitted), guarded by a new anti-drift test comparing the table
+  against `Cargo.toml`'s `[features]` — every feature has a row and
+  the default mark matches — so the build-selection table cannot
+  silently misstate what a default build contains.
+
+- Docs: new anti-drift test parses every fenced `toml` snippet in
+  README/`docs/*.md` as config (injecting a placeholder connection
+  `url` for fragments) and fails on keys the config structs would
+  silently drop, so renaming a config key cannot strand the
+  documented examples the way the shipped example files were
+  already guarded against.
+
+- Docs: `docs/environment.md` now lists `PGX_TLS_P12` /
+  `PGX_TLS_P12_PASSWORD` and the shell-sink outputs `PGX_PID`,
+  `PGX_EVENT_TYPE`, `PGX_SCHEMA_VERSION`, which the code read/set
+  without a row in the auditable env list. New anti-drift test scans
+  `src/` for direct env reads and shell-child sets (the paths that
+  bypass clap bindings) and fails if a name is undocumented.
+
+- Docs: new anti-drift test for the reverse env direction — every
+  variable named in `docs/environment.md` must still appear as a
+  quoted literal somewhere in `src/` (clap binding, env lookup, or
+  shell-sink variable), so removing the last reader fails locally
+  instead of leaving operators setting a variable nothing reads.
+
+- Docs: new anti-drift test comparing the README MCP "Available
+  tools" table against the tools the server actually registers —
+  tool names, parameter names, and which parameters are required —
+  so renaming a tool or parameter fails locally instead of leaving
+  operators wiring clients against a tool that no longer exists.
+- Docs: the documented-invocation anti-drift test now also checks
+  literal values of enum flags (`--mode`, `--on-conflict`,
+  `--source`, …) against the values clap accepts, so renaming a
+  variant fails locally instead of leaving examples clap rejects.
+- Docs: the documented-invocation anti-drift test now also checks
+  flag placement — a flag after a subcommand must be defined on
+  that subcommand or be a global, matching clap. It immediately
+  caught a real example: the README showed
+  `pgx dlq replay stdout --id <record-id>`, which clap rejects
+  (`--id` belongs to `dlq replay`, before the sink); corrected to
+  `pgx dlq replay --id <record-id> stdout`.
+- Docs: new anti-drift test walking every documented `pgx ...`
+  invocation (fenced blocks and inline code) along the clap tree,
+  so renaming a subcommand or sink subcommand fails locally
+  instead of leaving docs that clap rejects as unrecognized.
+- Docs: new anti-drift test checking every `--flag` named in the
+  README or `docs/*.md` exists in the clap tree (all-features
+  build; other tools' flags such as cargo's are allowlisted by
+  name, and the two self-declared historical plans are exempt) —
+  renaming or removing a flag now fails locally instead of
+  leaving docs that tell operators to run a command clap rejects.
+
+- Ops: new anti-drift test tying `docs/grafana-dashboard.json` and
+  `docs/prometheus-alerts.yml` to the metrics renderer — every
+  `pgx_*` name (and label selector) they query must be a series
+  `render()` actually emits, so renaming a metric fails locally
+  instead of leaving panels and alert rules silently querying
+  series that never exist.
+
+- Docs: the relative-link anti-drift test now also verifies
+  `#anchor` fragments (in-page and cross-file) against the GitHub
+  slug of a heading in the target file — renaming a heading now
+  fails locally instead of silently breaking every link to it.
+
+- Docs: new anti-drift test resolving every relative markdown link
+  in the README, CHANGELOG, SECURITY.md, and `docs/*.md` — renaming
+  a docs page (or LICENSE) now fails locally instead of leaving
+  dead links for operators to click. `docs/testing.md` per-area
+  counts corrected to the measured 627 listed / 617 passing.
+
+- Docs: the script-reference anti-drift test now also scans
+  `docs/*.md` and `.github/workflows/*.yml`, not just the README and
+  compose file — a renamed or deleted `scripts/*.sh` still
+  referenced from CI or the testing/failure-mode docs fails locally
+  instead of as a red CI run after upload.
+
+- Fixed: `scripts/test_consume.sh` and
+  `scripts/test_consume_idempotent.sh` were committed without the
+  executable bit (unlike the other 33 shipped scripts), so running
+  them as `./scripts/...` failed with permission denied. Both are
+  now executable, and an anti-drift test keeps every shipped script
+  executable with a shebang.
+
+- Fixed: the `nats` service in `docker-compose.yml` could never
+  report healthy — its healthcheck probed
+  `http://localhost:8222/healthz`, but the service command did not
+  pass `-m 8222`, so nats-server never opened the monitoring port.
+  The command now enables it, and an anti-drift test keeps the
+  healthcheck and the command in agreement.
+
+- Docs: the shipped ops artifacts (`docs/grafana-dashboard.json`,
+  `docs/prometheus-alerts.yml`, `docs/pgx.service`) are now covered
+  by anti-drift tests — every file under `docs/` must be linked from
+  the README, the dashboard must parse as JSON with panels, each
+  alert rule must carry an `expr`, and the unit must keep its
+  sections and `ExecStart`.
+
+- Docs: the GraphQL example under `examples/graphql/` is now linked
+  from the README, and its `config.toml` is covered by the same
+  unknown-key anti-drift test as `config.toml.example`.
+- Fix: the compose `index-refresh` service mounted
+  `scripts/index-refresh.sh`, but that path was never committed (only
+  an older, divergent copy sat unreferenced at the repo root), so
+  the documented periodic SQL -> Elasticsearch refresh could not
+  start. The script now ships at the mounted path (POSIX sh, failed
+  cycles log and retry after `REFRESH_INTERVAL`, SIGTERM stops
+  promptly), the stale root copy is removed, the README no longer
+  claims refresh deletes rows that leave the query result (it
+  upserts only), and a test fails if README/compose ever again
+  reference a `scripts/*.sh` that is not in the repo or a root-level
+  script shadows a `scripts/` one.
+
+- Docs: the two orphaned historical design documents
+  (`docs/mcp-implementation.md`, `docs/replication-roadmap.md`) are
+  now labelled as historical plans — not current operator
+  documentation — and linked from the README as such; the roadmap's
+  sink list and the MCP plan's steps had long since shipped. A test
+  fails if any `docs/*.md` page is not linked from the README, so a
+  new page cannot silently become invisible and drift stale.
+
 - Docs: `config.toml.example` now shows the `[dlq]` section and the
   `mask_cols` / `backfill_state` / `metrics_addr` replicate keys, and
   a test parses the shipped example and fails if any key in it is

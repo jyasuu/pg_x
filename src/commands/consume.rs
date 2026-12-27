@@ -137,13 +137,13 @@ pub struct ConsumeArgs {
     pub webhook_url: Option<String>,
 
     // ── Sink: KV (Redis / Memcached) ──
-    /// KV store URL (redis://... or memcached://...)
+    /// KV store URL (redis://... or memcached://...; default redis://localhost:6379)
     #[arg(long, env = "KV_URL")]
     pub kv_url: Option<String>,
     /// Field in the document to use as the cache key
     #[arg(long)]
     pub key_field: Option<String>,
-    /// Prefix to prepend to the cache key
+    /// Prefix to prepend to the cache key (default "pgx:")
     #[arg(long)]
     pub key_prefix: Option<String>,
     /// TTL in seconds (0 = no expiry)
@@ -166,6 +166,7 @@ pub struct ConsumeArgs {
     #[arg(long)]
     pub embed_field: Option<String>,
     /// Template interpolating {{field}} / {{a.b}} from the composed document
+    /// (default "{{content}}", i.e. the --embed-field value)
     #[arg(long)]
     pub embed_template: Option<String>,
     /// Document field receiving the vector (default "embedding")
