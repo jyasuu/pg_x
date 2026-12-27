@@ -238,6 +238,14 @@ jobs:
         run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/large_txn_pg.sh
         timeout-minutes: 3
 
+      # Postgres applier under large transactions (M1/S1): 100k rows in
+      # one source transaction land atomically (a count poller never
+      # sees a partial target), then large UPDATE/DELETE transactions
+      # land exactly. See scripts/applier_large_txn_pg.sh.
+      - name: Postgres applier large transactions against real PostgreSQL
+        run: DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres bash scripts/applier_large_txn_pg.sh
+        timeout-minutes: 5
+
       # Snapshot+stream consistency (M1/S1): seed 50k rows, start
       # --snapshot, and concurrently insert/update/delete in
       # batches; ordered application of delivered events must
