@@ -150,6 +150,9 @@ are in [CHANGELOG.md](CHANGELOG.md).
 What the test suite does and does not prove (including the env-gated
 real-service tests that skip silently when unset) is inventoried in
 [docs/testing.md](docs/testing.md).
+Every environment variable pgx reads (flag bindings, TLS, shell-sink
+event variables) is listed in
+[docs/environment.md](docs/environment.md).
 
 ---
 
@@ -734,7 +737,9 @@ pgx -U $DATABASE_URL replicate --publication my_pub \
   use `redact` or `--drop-cols` for those.
 
 Order is mask → drop → rename, and masks/renames refer to original column
-names. The same rules can live in config (`filters`, `drop_cols`, `rename`,
+names. `--where` also sees original names and values (it runs before
+transforms), so filtering on a rename's target name is rejected at
+startup rather than silently never matching. The same rules can live in config (`filters`, `drop_cols`, `rename`,
 `mask_cols` in the connection's `[connections.<name>.replicate]` config); config rules apply first, CLI rules add
 to them. There is no scripting/transform language by design — shell and
 webhook sinks are the extension points for anything richer. Cost is small

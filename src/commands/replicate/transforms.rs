@@ -1,5 +1,6 @@
 use anyhow::{bail, Result};
 
+use super::filter::RowFilter;
 use super::table_prefix::{split_table_prefix, TableKey};
 use crate::replication::event::{MaskStrategy, WalEvent};
 
@@ -47,7 +48,148 @@ impl ColumnTransforms {
             let (key, masks) = parse_mask_cols_arg(arg)?;
             t.merge(key, Vec::new(), Vec::new(), masks);
         }
+        t.validate_no_conflicts()?;
         Ok(t)
+    }
+
+    /// Reject rules that would silently misapply when combined.
+    ///
+    /// Entries that can apply to the same event (same key, or a global
+    /// rule plus any table rule) must not mask a column twice (hash of
+    /// hash breaks the equality the hash strategy promises), rename one
+    /// source twice (the second rename finds nothing), or rename two
+    /// sources to one target (one column silently overwrites the other).
+    /// Cross-kind conflicts are likewise rejected: dropping a column
+    /// that is also masked or renamed (the mask/rename silently finds
+    /// nothing), renaming into a dropped name (the renamed value
+    /// survives under a name the operator dropped), and renaming into
+    /// a masked name from a different source (an unmasked value lands
+    /// under a name the operator masked). Masking a column and then
+    /// renaming that same column stays legal (mask sees the original
+    /// name), as do swap renames.
+    fn validate_no_conflicts(&self) -> Result<()> {
+        for (i, (key_a, a)) in self.entries.iter().enumerate() {
+            for (key_b, b) in &self.entries[i..] {
+                if !(key_a == key_b || key_a.is_none() || key_b.is_none()) {
+                    continue;
+                }
+                let same_entry = std::ptr::eq(a, b);
+                for (col, _) in &a.masks {
+                    let count = a.masks.iter().filter(|(c, _)| c == col).count()
+                        + if same_entry {
+                            0
+                        } else {
+                            b.masks.iter().filter(|(c, _)| c == col).count()
+                        };
+                    if count > 1 {
+                        bail!("mask-cols: column '{col}' is masked more than once");
+                    }
+                }
+                for (old, new) in &a.renames {
+                    let sources = a.renames.iter().filter(|(o, _)| o == old).count()
+                        + if same_entry {
+                            0
+                        } else {
+                            b.renames.iter().filter(|(o, _)| o == old).count()
+                        };
+                    if sources > 1 {
+                        bail!("rename: column '{old}' is renamed more than once");
+                    }
+                    let targets = a.renames.iter().filter(|(_, n)| n == new).count()
+                        + if same_entry {
+                            0
+                        } else {
+                            b.renames.iter().filter(|(_, n)| n == new).count()
+                        };
+                    if targets > 1 {
+                        bail!("rename: multiple columns rename to '{new}'");
+                    }
+                }
+                // Cross-kind conflicts over the combined co-applying set.
+                let drops: Vec<&String> = a
+                    .drop_cols
+                    .iter()
+                    .chain(if same_entry {
+                        &[][..]
+                    } else {
+                        &b.drop_cols[..]
+                    })
+                    .collect();
+                let masks: Vec<&String> = a
+                    .masks
+                    .iter()
+                    .map(|(c, _)| c)
+                    .chain(if same_entry {
+                        Vec::new()
+                    } else {
+                        b.masks.iter().map(|(c, _)| c).collect()
+                    })
+                    .collect();
+                let renames: Vec<&(String, String)> = a
+                    .renames
+                    .iter()
+                    .chain(if same_entry { &[][..] } else { &b.renames[..] })
+                    .collect();
+                for col in &drops {
+                    if masks.contains(col) {
+                        bail!("column '{col}' is both dropped and masked");
+                    }
+                    if renames.iter().any(|(old, _)| old == *col) {
+                        bail!("column '{col}' is both dropped and renamed");
+                    }
+                    if renames.iter().any(|(_, new)| new == *col) {
+                        bail!("rename target '{col}' is also dropped");
+                    }
+                }
+                for (old, new) in &renames {
+                    if old == new {
+                        bail!("rename: column '{old}' renames to itself");
+                    }
+                    if old != new && masks.contains(&new) {
+                        bail!(
+                            "rename target '{new}' is masked but source '{old}' is not; \
+                             mask '{old}' instead"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject `--where` rules that reference a rename *target* name.
+    ///
+    /// Filters evaluate against the original row, before transforms run,
+    /// so a rule written against the post-rename name references a column
+    /// that does not exist yet: every comparison is NULL and the rule
+    /// silently suppresses the whole table (or, with `IS NULL`, silently
+    /// forwards everything). The original name is the one to filter on.
+    /// A name that is also a rename source (swap `a=b,b=a`, chains) is a
+    /// real original column and stays legal, as do rules for other tables.
+    pub(crate) fn validate_where_columns(&self, filter: &RowFilter) -> Result<()> {
+        for (filter_key, cols) in filter.referenced_columns() {
+            // Renames from every entry that can co-apply with this rule.
+            let renames: Vec<&(String, String)> = self
+                .entries
+                .iter()
+                .filter(|(key, _)| key == filter_key || key.is_none() || filter_key.is_none())
+                .flat_map(|(_, t)| t.renames.iter())
+                .collect();
+            for col in cols {
+                if renames.iter().any(|(old, _)| old == col) {
+                    continue;
+                }
+                if let Some((old, _)) = renames.iter().find(|(_, new)| new == col) {
+                    bail!(
+                        "--where references '{col}', which only exists after \
+                         --rename {old}={col}; filters see original column \
+                         names, so this rule would never match — filter on \
+                         '{old}' instead"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn merge(
@@ -301,6 +443,99 @@ mod tests {
         assert_eq!(t.entries.len(), 1);
         assert_eq!(t.entries[0].1.masks.len(), 2);
         assert!(!t.is_empty());
+    }
+
+    #[test]
+    fn conflicting_rules_are_rejected() {
+        let bad = |drop: &[String], rename: &[String], mask: &[String]| {
+            ColumnTransforms::from_sources(&[], &[], &[], drop, rename, mask).is_err()
+        };
+        // Double mask (hash of hash) within one arg, across args, and
+        // global + table-specific (both apply to the same event).
+        assert!(bad(&[], &[], &[s("email,email=redact")]));
+        assert!(bad(
+            &[],
+            &[],
+            &[s("public.users:email"), s("public.users:email")]
+        ));
+        assert!(bad(&[], &[], &[s("email"), s("public.users:email")]));
+        // Rename one source twice; two sources to one target.
+        assert!(bad(&[], &[s("a=b,a=c")], &[]));
+        assert!(bad(&[], &[s("a=x,b=x")], &[]));
+        assert!(bad(&[], &[s("a=b"), s("public.t:a=c")], &[]));
+        // Cross-kind: drop+mask, drop+rename source, rename into a
+        // dropped name, rename into a masked name from another source,
+        // identity rename — same entry and global+table alike.
+        assert!(bad(&[s("email")], &[], &[s("email")]));
+        assert!(bad(&[s("public.t:email")], &[], &[s("email")]));
+        assert!(bad(&[s("a")], &[s("a=b")], &[]));
+        assert!(bad(&[s("b")], &[s("a=b")], &[]));
+        assert!(bad(&[s("public.t:b")], &[s("a=b")], &[]));
+        assert!(bad(&[], &[s("a=email")], &[s("email")]));
+        assert!(bad(&[], &[s("a=a")], &[]));
+        // Same column on different tables never co-applies: fine.
+        assert!(!bad(
+            &[],
+            &[s("public.t:a=b"), s("public.u:a=c")],
+            &[s("public.t:email"), s("public.u:email")]
+        ));
+        assert!(!bad(
+            &[s("public.t:email")],
+            &[s("public.u:a=email")],
+            &[s("public.u:note")]
+        ));
+        // Mask then rename the same column stays legal (mask sees the
+        // original name); swap renames stay legal (two-phase apply).
+        assert!(!bad(&[], &[s("email=contact")], &[s("email")]));
+        assert!(!bad(&[], &[s("a=b,b=a")], &[]));
+    }
+
+    #[test]
+    fn where_on_rename_target_is_rejected() {
+        let check = |filters: &[String], rename: &[String]| {
+            let filter = RowFilter::from_sources(&[], filters).unwrap();
+            let t = ColumnTransforms::from_sources(&[], &[], &[], &[], rename, &[]).unwrap();
+            t.validate_where_columns(&filter)
+        };
+        // Filters see original names: filtering on the post-rename name
+        // would silently never match. Same table, global rename, and
+        // global filter against a table rename all co-apply.
+        assert!(check(
+            &[s("public.orders:name = 'Ada'")],
+            &[s("public.orders:customer_name=name")]
+        )
+        .is_err());
+        assert!(check(&[s("name IS NULL")], &[s("customer_name=name")]).is_err());
+        assert!(check(
+            &[s("name = 'Ada'")],
+            &[s("public.orders:customer_name=name")]
+        )
+        .is_err());
+        assert!(check(
+            &[s("public.orders:amount > 1 AND name = 'Ada'")],
+            &[s("customer_name=name")]
+        )
+        .is_err());
+        // Original name, other table, and swap sources stay legal.
+        assert!(check(
+            &[s("public.orders:customer_name = 'Ada'")],
+            &[s("public.orders:customer_name=name")]
+        )
+        .is_ok());
+        assert!(check(
+            &[s("public.users:name = 'Ada'")],
+            &[s("public.orders:customer_name=name")]
+        )
+        .is_ok());
+        assert!(check(&[s("a = 1 AND b = 2")], &[s("a=b,b=a")]).is_ok());
+        // Filtering on a masked or dropped column is intentional
+        // (filter first, then mask/drop) and stays legal.
+        let filter =
+            RowFilter::from_sources(&[], &[s("email = 'a@b.c' AND note IS NOT NULL")]).unwrap();
+        let t =
+            ColumnTransforms::from_sources(&[], &[], &[], &[s("note")], &[], &[s("email=redact")])
+                .unwrap();
+        assert!(t.validate_where_columns(&filter).is_ok());
     }
 
     /// Perf evidence for A4: `cargo test --release -- --ignored --nocapture

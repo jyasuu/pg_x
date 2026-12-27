@@ -37,13 +37,13 @@ pub struct McpArgs {
     #[arg(long, default_value = "stdio")]
     pub transport: String,
 
-    /// Host to bind (SSE transport only)
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
+    /// Host to bind (SSE transport only, default 127.0.0.1)
+    #[arg(long)]
+    pub host: Option<String>,
 
-    /// Port to bind (SSE transport only)
-    #[arg(long, default_value_t = 3100)]
-    pub port: u16,
+    /// Port to bind (SSE transport only, default 3100)
+    #[arg(long)]
+    pub port: Option<u16>,
 
     /// Bearer token for authorization (SSE transport only)
     #[arg(long)]
@@ -305,6 +305,20 @@ fn fmt_slot_health(h: &SlotHealth) -> String {
             .map(|l| l.to_string())
             .unwrap_or_else(|| "-".into()),
     )
+}
+
+/// `[dlq].path` from a loaded config; a load failure is an error, not
+/// "no path configured" (see dlq_status).
+fn config_dlq_path(cfg: Result<Config>) -> Result<Option<String>, McpError> {
+    let cfg = cfg.map_err(|e| {
+        McpError::internal_error(
+            "config_load_failed",
+            Some(serde_json::json!({
+                "error": crate::dlq::redact_secrets_full(&format!("{e:#}"))
+            })),
+        )
+    })?;
+    Ok(cfg.dlq.and_then(|d| d.path))
 }
 
 /// DLQ depth as agent-readable text; counts only, never record payloads.
@@ -573,7 +587,18 @@ impl PgxMcpHandler {
 
     #[tool(description = "List available connection profiles from pgx config")]
     async fn list_profiles(&self) -> Result<CallToolResult, McpError> {
-        let cfg = Config::load().unwrap_or_default();
+        // A missing config file loads as defaults, so an error here
+        // means the file exists but is unreadable/invalid — reporting
+        // "(no profiles configured)" would send the operator hunting
+        // for profiles that are actually there.
+        let cfg = Config::load().map_err(|e| {
+            McpError::internal_error(
+                "config_load_failed",
+                Some(serde_json::json!({
+                    "error": crate::dlq::redact_secrets_full(&format!("{e:#}"))
+                })),
+            )
+        })?;
         if cfg.connections.is_empty() {
             return Ok(CallToolResult::success(vec![Content::text(
                 "(no profiles configured)",
@@ -655,9 +680,10 @@ impl PgxMcpHandler {
         };
         let path = match params.path {
             Some(p) => expand(&p),
-            None => Config::load()
-                .ok()
-                .and_then(|c| c.dlq.and_then(|d| d.path))
+            // A corrupt config must not silently fall back to the
+            // default DLQ file: depth of the wrong file (often empty)
+            // reads as "no dead letters" while the real queue grows.
+            None => config_dlq_path(Config::load())?
                 .map(|p| expand(&p))
                 .or_else(default_dlq_path)
                 .ok_or_else(|| {
@@ -725,7 +751,80 @@ async fn oauth_middleware(
     Ok(next.run(request).await)
 }
 
+/// `host:port` for binding, bracketing IPv6 literals (`::1` is an
+/// accepted loopback host but `::1:3100` does not parse as a socket
+/// address).
+fn bind_addr(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// An empty `--token ''` (unset env var expanded into the flag) used
+/// to count as authentication: it satisfied the non-loopback guard
+/// below while no `Authorization: Bearer ` header can ever present an
+/// empty token (HTTP strips the trailing whitespace), so the server
+/// looked protected and every real client was locked out — or, read
+/// the other way, the guard's promise was fake. Empty issuer/audience
+/// are the same fake-setting shape. Reject all three by name, on any
+/// transport (stdio silently ignoring an auth flag is the same trap).
+fn validate_auth_args(args: &McpArgs) -> Result<()> {
+    for (flag, value) in [
+        ("--token", &args.token),
+        ("--oauth-issuer", &args.oauth_issuer),
+        ("--oauth-audience", &args.oauth_audience),
+    ] {
+        if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            anyhow::bail!(
+                "invalid {flag} value: must not be empty (an empty value does not configure authentication; check for an unset env var)"
+            );
+        }
+    }
+    // Orphaned/conflicting auth settings are the same fake-setting
+    // shape: stdio ignores --token/--oauth-* entirely (the operator
+    // believes the endpoint is authenticated; nothing checks it),
+    // --oauth-audience without --oauth-issuer validates nothing, and
+    // --token alongside --oauth-issuer is silently dropped in favour
+    // of OAuth. Fail at startup naming the flags instead.
+    if args.transport != "sse"
+        && (args.token.is_some() || args.oauth_issuer.is_some() || args.oauth_audience.is_some())
+    {
+        anyhow::bail!(
+            "invalid --token/--oauth-issuer/--oauth-audience with --transport {}: authentication only applies to the sse transport",
+            args.transport
+        );
+    }
+    // Same shape for the bind address: `--port 9999` without
+    // `--transport sse` used to start a stdio server while the
+    // operator waited for a listener that never opens. The flags
+    // are Option so an explicit value is distinguishable from the
+    // sse defaults (127.0.0.1:3100, applied in `run`).
+    if args.transport != "sse" && (args.host.is_some() || args.port.is_some()) {
+        anyhow::bail!(
+            "invalid --host/--port with --transport {}: the bind address only applies to the sse transport (pass --transport sse)",
+            args.transport
+        );
+    }
+    if args.host.as_deref().is_some_and(|h| h.trim().is_empty()) {
+        anyhow::bail!("invalid --host value: must not be empty (check for an unset env var)");
+    }
+    if args.oauth_audience.is_some() && args.oauth_issuer.is_none() {
+        anyhow::bail!(
+            "invalid --oauth-audience without --oauth-issuer: the audience is only validated for OAuth tokens"
+        );
+    }
+    if args.token.is_some() && args.oauth_issuer.is_some() {
+        anyhow::bail!(
+            "invalid --token with --oauth-issuer: pass only one authentication method (the token would be ignored)"
+        );
+    }
+    Ok(())
+}
+
 pub async fn run(url: String, args: McpArgs, use_tls: bool) -> Result<()> {
+    validate_auth_args(&args)?;
     match args.transport.as_str() {
         "stdio" => {
             let handler = PgxMcpHandler {
@@ -738,15 +837,15 @@ pub async fn run(url: String, args: McpArgs, use_tls: bool) -> Result<()> {
             service.waiting().await?;
         }
         "sse" => {
-            let addr = format!("{}:{}", args.host, args.port);
+            let host = args.host.as_deref().unwrap_or("127.0.0.1");
+            let addr = bind_addr(host, args.port.unwrap_or(3100));
 
             // Never expose an unauthenticated SQL endpoint beyond this machine.
-            if args.oauth_issuer.is_none() && args.token.is_none() && !is_loopback_host(&args.host)
-            {
+            if args.oauth_issuer.is_none() && args.token.is_none() && !is_loopback_host(host) {
                 anyhow::bail!(
                     "Refusing to listen on {} without authentication: pass --token or \
                      --oauth-issuer, or bind to 127.0.0.1",
-                    args.host
+                    host
                 );
             }
             let allow_write = args.allow_write;
@@ -784,9 +883,16 @@ pub async fn run(url: String, args: McpArgs, use_tls: bool) -> Result<()> {
             }
 
             let listener = tokio::net::TcpListener::bind(&addr).await?;
+            // Report the address actually bound: with `--port 0` the
+            // requested address names no reachable port, so echoing it
+            // would leave the operator with nothing to connect to.
+            let bound = listener
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| addr.clone());
             crate::eprintln_quiet!(
                 "pgx MCP server ready (SSE transport, listening on {})",
-                addr
+                bound
             );
 
             axum::serve(listener, app)
@@ -802,6 +908,165 @@ pub async fn run(url: String, args: McpArgs, use_tls: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_addr_brackets_ipv6_literals() {
+        assert_eq!(bind_addr("127.0.0.1", 3100), "127.0.0.1:3100");
+        assert_eq!(bind_addr("::1", 3100), "[::1]:3100");
+        assert_eq!(bind_addr("[::1]", 3100), "[::1]:3100");
+        assert_eq!(bind_addr("localhost", 0), "localhost:0");
+        // The bracketed form must actually parse as a socket address.
+        assert!(bind_addr("::1", 3100)
+            .parse::<std::net::SocketAddr>()
+            .is_ok());
+    }
+
+    #[test]
+    fn empty_auth_values_fail_instead_of_faking_authentication() {
+        let base = McpArgs {
+            transport: "sse".into(),
+            host: Some("0.0.0.0".into()),
+            port: Some(3100),
+            token: None,
+            oauth_issuer: None,
+            oauth_audience: None,
+            allow_write: false,
+        };
+        assert!(validate_auth_args(&base).is_ok());
+        for (flag, args) in [
+            (
+                "--token",
+                McpArgs {
+                    token: Some(String::new()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "--token",
+                McpArgs {
+                    token: Some("  ".into()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "--oauth-issuer",
+                McpArgs {
+                    oauth_issuer: Some(String::new()),
+                    ..base.clone()
+                },
+            ),
+            (
+                "--oauth-audience",
+                McpArgs {
+                    oauth_audience: Some(String::new()),
+                    ..base.clone()
+                },
+            ),
+        ] {
+            let err = validate_auth_args(&args).unwrap_err().to_string();
+            assert!(
+                err.contains(flag) && err.contains("must not be empty"),
+                "{err}"
+            );
+        }
+        assert!(validate_auth_args(&McpArgs {
+            token: Some("s3cret".into()),
+            ..base
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn orphaned_or_conflicting_auth_flags_fail_instead_of_being_ignored() {
+        let base = McpArgs {
+            transport: "sse".into(),
+            host: Some("127.0.0.1".into()),
+            port: Some(3100),
+            token: None,
+            oauth_issuer: None,
+            oauth_audience: None,
+            allow_write: false,
+        };
+        // stdio + any auth flag: silently unauthenticated before.
+        for args in [
+            McpArgs {
+                transport: "stdio".into(),
+                token: Some("secret".into()),
+                ..base.clone()
+            },
+            McpArgs {
+                transport: "stdio".into(),
+                oauth_issuer: Some("https://issuer.example".into()),
+                ..base.clone()
+            },
+        ] {
+            let err = validate_auth_args(&args).unwrap_err().to_string();
+            assert!(err.contains("sse transport"), "{err}");
+        }
+        // Audience without issuer validates nothing.
+        let err = validate_auth_args(&McpArgs {
+            oauth_audience: Some("pgx".into()),
+            ..base.clone()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--oauth-audience"), "{err}");
+        // Token + OAuth: token silently dropped before.
+        let err = validate_auth_args(&McpArgs {
+            token: Some("secret".into()),
+            oauth_issuer: Some("https://issuer.example".into()),
+            ..base.clone()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--token"), "{err}");
+        // stdio + explicit bind address: no listener ever opens.
+        for args in [
+            McpArgs {
+                transport: "stdio".into(),
+                host: None,
+                port: Some(9999),
+                ..base.clone()
+            },
+            McpArgs {
+                transport: "stdio".into(),
+                host: Some("0.0.0.0".into()),
+                port: None,
+                ..base.clone()
+            },
+        ] {
+            let err = validate_auth_args(&args).unwrap_err().to_string();
+            assert!(err.contains("--host/--port"), "{err}");
+        }
+        // Empty host is a fake setting, not a bind address.
+        let err = validate_auth_args(&McpArgs {
+            host: Some("  ".into()),
+            ..base.clone()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--host"), "{err}");
+        // Bare stdio (no bind flags) and sse defaults still pass.
+        assert!(validate_auth_args(&McpArgs {
+            transport: "stdio".into(),
+            host: None,
+            port: None,
+            ..base.clone()
+        })
+        .is_ok());
+        // Legit combinations still pass.
+        assert!(validate_auth_args(&McpArgs {
+            token: Some("secret".into()),
+            ..base.clone()
+        })
+        .is_ok());
+        assert!(validate_auth_args(&McpArgs {
+            oauth_issuer: Some("https://issuer.example".into()),
+            oauth_audience: Some("pgx".into()),
+            ..base
+        })
+        .is_ok());
+    }
 
     #[test]
     fn ct_eq_matches_only_equal_bytes() {
@@ -938,5 +1203,26 @@ mod tests {
             1_600,
         );
         assert!(empty.contains("live=0 corrupt_lines=0 oldest_age_seconds=-"));
+    }
+
+    #[test]
+    fn dlq_status_corrupt_config_errors_instead_of_default_path() {
+        // Corrupt config: error, never a silent default-path fallback.
+        let err = config_dlq_path(Err(anyhow::anyhow!("bad toml"))).unwrap_err();
+        assert!(format!("{err:?}").contains("config_load_failed"), "{err:?}");
+        // No [dlq] section: legitimately no configured path.
+        assert_eq!(config_dlq_path(Ok(Config::default())).unwrap(), None);
+        // Configured path passes through.
+        let cfg = Config {
+            dlq: Some(crate::utils::config::DlqConfig {
+                path: Some("/tmp/custom-dlq.jsonl".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            config_dlq_path(Ok(cfg)).unwrap().as_deref(),
+            Some("/tmp/custom-dlq.jsonl")
+        );
     }
 }

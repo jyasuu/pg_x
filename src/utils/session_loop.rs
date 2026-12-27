@@ -28,6 +28,20 @@ pub struct ReconnectConfig {
     pub max_ms: u64,
 }
 
+impl ReconnectConfig {
+    /// Fail fast on backoff values that cannot back off (see
+    /// [`crate::utils::backoff::validate`]); commands call this before
+    /// building sinks or sessions, and [`run`] re-checks as a guard.
+    pub fn validate(&self) -> Result<()> {
+        crate::utils::backoff::validate(
+            self.base_ms,
+            self.max_ms,
+            "--reconnect-base-ms",
+            "--reconnect-max-ms",
+        )
+    }
+}
+
 /// Shared shutdown signal. Each session receives a clone so it can stop
 /// cooperatively (clean protocol close, final sink flush) before the
 /// session-loop ends the run.
@@ -69,6 +83,7 @@ where
     Fut: Future<Output = SessionExit>,
     S: Future<Output = ()> + Send + 'static,
 {
+    cfg.validate()?;
     let (tx, rx) = watch::channel(false);
     let signal = Box::pin(shutdown);
     tokio::spawn(async move {

@@ -23,6 +23,7 @@ pub async fn run(
     _args: &DoctorArgs,
     cli_url: Option<String>,
     cli_conn: Option<String>,
+    use_tls: bool,
 ) -> Result<()> {
     let mut all_ok = true;
 
@@ -40,7 +41,7 @@ pub async fn run(
     check_config(&mut all_ok);
 
     // 4. Database connectivity
-    check_connection(cli_url, cli_conn, &mut all_ok).await;
+    check_connection(cli_url, cli_conn, use_tls, &mut all_ok).await;
 
     // 5. System libraries
     check_system_deps(&mut all_ok);
@@ -60,6 +61,14 @@ pub async fn run(
 /// codes"), and `pgx doctor` previously exited 0 even when it printed
 /// "Some checks failed" — a health gate built on it passed broken
 /// installs. Returning Err makes main print `Error: ...` and exit 1.
+/// Whether a connection-resolution failure fails the doctor run:
+/// only when the operator actually configured something (a -U/-c
+/// flag, or a config default) that turned out broken. With nothing
+/// configured at all there is nothing to fail yet.
+fn resolution_failure_is_fatal(has_url_flag: bool, has_conn_flag: bool, has_default: bool) -> bool {
+    has_url_flag || has_conn_flag || has_default
+}
+
 fn finish(all_ok: bool) -> Result<()> {
     if all_ok {
         Ok(())
@@ -139,17 +148,61 @@ fn check_config(all_ok: &mut bool) {
     }
 }
 
-async fn check_connection(cli_url: Option<String>, cli_conn: Option<String>, all_ok: &mut bool) {
+async fn check_connection(
+    cli_url: Option<String>,
+    cli_conn: Option<String>,
+    use_tls: bool,
+    all_ok: &mut bool,
+) {
     // Resolve a URL to test: CLI flag > config default
     let url = {
-        let cfg = Config::load().unwrap_or_default();
-        match cfg.resolve_from(cli_url, cli_conn) {
-            Ok((u, _)) => u,
+        // Missing file = defaults; an error means a corrupt config,
+        // which check_config already flagged — do not misreport it as
+        // "no URL provided". An explicit CLI URL needs no config.
+        let cfg = match Config::load() {
+            Ok(cfg) => cfg,
+            Err(_) if cli_url.is_some() => Config::default(),
             Err(_) => {
                 crate::println_or_exit!(
-                    "  {} database: no URL provided and no config default set",
+                    "  {} database: config file invalid, cannot resolve a URL (see above)",
                     "ℹ".cyan()
                 );
+                return;
+            }
+        };
+        // "Nothing configured anywhere" is advisory — doctor is
+        // useful before any profile exists. But an explicitly
+        // given -U/-c that does not resolve, or a config default
+        // pointing at a missing/empty profile, is a broken setup
+        // the operator asked us to check: it must count as a
+        // failed check, or `pgx -c typo doctor` exits 0 on a host
+        // where every other check passes and a health gate built
+        // on it green-lights the typo.
+        let fatal = resolution_failure_is_fatal(
+            cli_url.is_some(),
+            cli_conn.is_some(),
+            cfg.default_name().is_some(),
+        );
+        match cfg.resolve_from(cli_url, cli_conn) {
+            Ok((u, _)) => u,
+            Err(e) => {
+                // Show the actual reason: a dangling config default
+                // is not "no default set", and the operator needs
+                // the profile name to fix it.
+                if fatal {
+                    *all_ok = false;
+                    crate::println_or_exit!(
+                        "  {} database: {}",
+                        "✖".red(),
+                        crate::dlq::redact_secrets_full(&format!("{e:#}"))
+                    );
+                } else {
+                    crate::println_or_exit!(
+                        "  {} database: {}",
+                        "ℹ".cyan(),
+                        crate::dlq::redact_secrets_full(&format!("{e:#}"))
+                    );
+                }
                 return;
             }
         }
@@ -162,7 +215,7 @@ async fn check_connection(cli_url: Option<String>, cli_conn: Option<String>, all
         display_url.dimmed()
     );
 
-    match db::connect(&url, false).await {
+    match db::connect(&url, use_tls).await {
         Ok(client) => {
             crate::println_or_exit!("OK");
             // Check version
@@ -245,7 +298,18 @@ fn check_system_deps(_all_ok: &mut bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::finish;
+    use super::{finish, resolution_failure_is_fatal};
+
+    #[test]
+    fn explicit_or_default_connection_failure_fails_doctor() {
+        // Nothing configured: advisory only, doctor still passes.
+        assert!(!resolution_failure_is_fatal(false, false, false));
+        // An explicit flag or a config default that does not
+        // resolve is a broken setup, not an advisory.
+        assert!(resolution_failure_is_fatal(true, false, false));
+        assert!(resolution_failure_is_fatal(false, true, false));
+        assert!(resolution_failure_is_fatal(false, false, true));
+    }
 
     #[test]
     fn doctor_finish_is_ok_only_when_all_checks_pass() {

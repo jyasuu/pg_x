@@ -49,8 +49,31 @@ pub struct RunArgs {
 fn parse_var(s: &str) -> Result<(String, String)> {
     let pos = s
         .find('=')
+        .filter(|&pos| pos > 0)
         .ok_or_else(|| anyhow::anyhow!("Invalid variable format: use KEY=VALUE"))?;
-    Ok((s[..pos].to_string(), s[pos + 1..].to_string()))
+    let key = &s[..pos];
+    // A key with whitespace can never match a `$name` reference, so it
+    // would be silently ignored while the query runs without it.
+    if key.trim() != key || key.chars().any(char::is_whitespace) {
+        anyhow::bail!("Invalid variable name '{key}': use KEY=VALUE without spaces");
+    }
+    Ok((key.to_string(), s[pos + 1..].to_string()))
+}
+
+/// Duplicate `--var` keys used to silently keep the last value, so a
+/// typo'd second assignment changed the query inputs with no signal.
+/// Fail naming the key (never the value, which may be a secret).
+fn build_variables(vars: &[(String, String)]) -> Result<HashMap<String, serde_json::Value>> {
+    let mut variables = HashMap::new();
+    for (k, v) in vars {
+        if variables
+            .insert(k.clone(), serde_json::Value::String(v.clone()))
+            .is_some()
+        {
+            anyhow::bail!("duplicate --var '{k}': pass each variable once");
+        }
+    }
+    Ok(variables)
 }
 
 pub async fn run(
@@ -77,6 +100,7 @@ async fn validate(
     // 1. Load schema type definitions
     crate::println_or_exit!("Loading schema from: {}", schema_dir.display());
     let schema = SchemaRegistry::load_from_dir(&schema_dir)?;
+    ensure_schema_present(&schema_dir, schema.types.len())?;
     crate::println_or_exit!("  Found {} type definitions", schema.types.len());
 
     // 2. Load resolver config
@@ -86,6 +110,7 @@ async fn validate(
     // 3. Load query files
     let queries = QueryLoader::load(&schema)?;
     crate::println_or_exit!("  Found {} named query files", queries.queries.len());
+    ensure_something_to_validate(queries.queries.len(), resolvers.len())?;
 
     // 4. Verify every selected field has a resolver
     for (qname, query) in &queries.queries {
@@ -120,6 +145,35 @@ async fn validate(
     }
 
     crate::println_or_exit!("✓ All validations passed");
+    Ok(())
+}
+
+/// `load_from_dir` treats a missing directory as an empty registry
+/// (listen/consume use it optionally), so without this check
+/// `graphql validate --schema-dir /typo` validated nothing and still
+/// printed "All validations passed" with exit 0.
+fn ensure_schema_present(schema_dir: &std::path::Path, type_count: usize) -> Result<()> {
+    if !schema_dir.exists() {
+        anyhow::bail!(
+            "Schema directory does not exist: {} (nothing was validated)",
+            schema_dir.display()
+        );
+    }
+    if type_count == 0 {
+        anyhow::bail!(
+            "No GraphQL type definitions found in {} (nothing was validated)",
+            schema_dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// A schema alone is not a validation: with no queries and no
+/// resolvers there is nothing whose correctness was checked.
+fn ensure_something_to_validate(query_count: usize, resolver_count: usize) -> Result<()> {
+    if query_count == 0 && resolver_count == 0 {
+        anyhow::bail!("No named queries and no resolvers configured (nothing was validated)");
+    }
     Ok(())
 }
 
@@ -178,23 +232,27 @@ async fn run_query(
     _conn_name: Option<&str>,
     use_tls: bool,
 ) -> Result<()> {
+    // Depth 0 rejects every nested field with a misleading circular-
+    // reference error; name the typo before connecting.
+    if args.max_depth == 0 {
+        anyhow::bail!("invalid --max-depth: must be at least 1 (0 rejects every nested field)");
+    }
+    if args.query_name.trim().is_empty() {
+        anyhow::bail!("invalid query name: must not be empty");
+    }
+    let variables = build_variables(&args.vars)?;
     let config = Config::load()?;
 
     // Load schema
     let schema_dir = resolve_schema_dir(None)?;
     let schema = SchemaRegistry::load_from_dir(&schema_dir)?;
+    ensure_schema_present(&schema_dir, schema.types.len())?;
 
     // Load queries
     let queries = QueryLoader::load(&schema)?;
     let query = queries
         .get(&args.query_name)
         .with_context(|| format!("No query named '{}' found", args.query_name))?;
-
-    // Build variables map
-    let mut variables = HashMap::new();
-    for (k, v) in &args.vars {
-        variables.insert(k.clone(), serde_json::Value::String(v.clone()));
-    }
 
     // Connect and execute
     let pool: QueryConn = QueryConn::connect(&url, use_tls).await?;
@@ -253,6 +311,35 @@ fn write_output(path: &std::path::Path, contents: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_rejects_missing_or_empty_schema_and_vacuous_input() {
+        let missing = std::path::Path::new("/nonexistent-pgx-schema-dir");
+        assert!(ensure_schema_present(missing, 0).is_err());
+        let dir = std::env::temp_dir();
+        assert!(ensure_schema_present(&dir, 0).is_err());
+        assert!(ensure_schema_present(&dir, 1).is_ok());
+        assert!(ensure_something_to_validate(0, 0).is_err());
+        assert!(ensure_something_to_validate(1, 0).is_ok());
+        assert!(ensure_something_to_validate(0, 1).is_ok());
+    }
+
+    #[test]
+    fn duplicate_and_whitespace_vars_fail_instead_of_silently_winning() {
+        let dup = vec![
+            ("id".to_string(), "1".to_string()),
+            ("id".to_string(), "2".to_string()),
+        ];
+        let err = build_variables(&dup).unwrap_err().to_string();
+        assert!(err.contains("duplicate --var 'id'"), "{err}");
+        assert!(!err.contains('2'), "value must not leak: {err}");
+        let ok = vec![("id".to_string(), "1".to_string())];
+        assert_eq!(build_variables(&ok).unwrap().len(), 1);
+        assert!(parse_var("id=1").is_ok());
+        assert!(parse_var(" id=1").is_err());
+        assert!(parse_var("i d=1").is_err());
+        assert!(parse_var("=1").is_err());
+    }
 
     #[test]
     fn output_write_replaces_atomically_without_temp_files() {

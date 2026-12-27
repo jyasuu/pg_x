@@ -16,6 +16,100 @@ pub mod session_loop;
 pub mod signal;
 pub mod tls;
 
+/// Validate a parquet/iceberg `--compression` value. Every writer
+/// used to map unknown values to SNAPPY, so a typo (`zst`, `gzip`)
+/// silently produced snappy files instead of failing — the operator
+/// only found out from file sizes, if ever. Accepted values are the
+/// ones the writers actually implement.
+#[cfg(any(test, feature = "parquet", feature = "iceberg"))]
+pub fn validate_parquet_compression(compression: &str) -> anyhow::Result<()> {
+    match compression {
+        "snappy" | "zstd" | "none" | "uncompressed" => Ok(()),
+        other => anyhow::bail!(
+            "invalid compression {other:?}: expected snappy, zstd, none, or uncompressed"
+        ),
+    }
+}
+
+/// Reject an empty `--id-field`. An empty field name (an unset env var
+/// expanded into the flag, an empty config value) matches no document
+/// field, so the sink silently falls back to message/event ids — and
+/// worse, its mere presence suppresses the fan-out no-stable-key
+/// warning and reroutes the consume delete path, as if a stable key
+/// had been configured. Omit the flag for the default id derivation.
+pub fn validate_id_field(id_field: Option<&str>) -> anyhow::Result<()> {
+    validate_named_field("--id-field", id_field, "the default id")
+}
+
+/// Reject an empty `--key-field`, the KV sink's twin of `--id-field`:
+/// it matches no document field, so every key silently falls back to
+/// the message id (or a fresh UUID), defeating the stable key the
+/// operator configured. Omit the flag for the default key derivation.
+pub fn validate_key_field(key_field: Option<&str>) -> anyhow::Result<()> {
+    validate_named_field("--key-field", key_field, "the default key")
+}
+
+/// Reject an empty destination/source name (`--exchange`, `--topic`,
+/// `--index`, `--slot`, ...). An empty name from an unset env var
+/// expanded into the flag or an empty config value is never the
+/// operator's intent: AMQP's empty exchange is the *default* exchange
+/// (publishes silently reroute to the queue named by the routing
+/// key), and the others fail only after connecting — or, for a slot
+/// or publication, after PostgreSQL setup has begun. Omit the flag
+/// for its default instead.
+pub fn validate_destination_name(flag: &str, name: Option<&str>) -> anyhow::Result<()> {
+    if name == Some("") {
+        anyhow::bail!(
+            "invalid {flag}: must not be empty (an empty name would target the wrong destination or fail only after connecting; omit the flag for its default where one exists)"
+        );
+    }
+    Ok(())
+}
+
+/// Reject a zero batch/flush threshold (`--max-rows`,
+/// `--flush-interval`, `--es-batch-size`). Zero is never a batch:
+/// every comparison against it is already true, so the sink flushes
+/// on every single event — one parquet file / iceberg commit / ES
+/// `_bulk` request per row — while looking like a configured batch.
+/// An operator who wants per-event flushing can say `--max-rows 1`;
+/// zero almost always means a variable expanded to `0` or a config
+/// placeholder was never filled in.
+pub fn validate_batch_threshold(flag: &str, value: u64) -> anyhow::Result<()> {
+    if value == 0 {
+        anyhow::bail!(
+            "invalid {flag}: must be at least 1 (got 0; zero flushes on every event instead of batching — use 1 for per-event flushing)"
+        );
+    }
+    Ok(())
+}
+
+/// Reject empty / comment-only SQL. PostgreSQL answers an empty query
+/// string with EmptyQueryResponse and no error, so `--query ''` (an
+/// unset env var expanded into the flag) used to "succeed": query
+/// printed "(no rows)" and export wrote an empty file, both exit 0 —
+/// a script then reads that as a real empty result. A line counts as
+/// code only if it is neither blank nor a `--` comment.
+pub fn validate_sql_not_empty(sql: &str) -> anyhow::Result<()> {
+    if sql
+        .lines()
+        .all(|l| l.trim().is_empty() || l.trim_start().starts_with("--"))
+    {
+        anyhow::bail!(
+            "invalid SQL: must not be empty (empty SQL would report success with no rows; check for an unset env var)"
+        );
+    }
+    Ok(())
+}
+
+fn validate_named_field(flag: &str, field: Option<&str>, default: &str) -> anyhow::Result<()> {
+    if field == Some("") {
+        anyhow::bail!(
+            "invalid {flag}: must not be empty (it would match no document field; omit it for {default})"
+        );
+    }
+    Ok(())
+}
+
 /// Write one line to stderr, ignoring write failures.
 ///
 /// `eprintln!` panics when stderr is unwritable (a full disk behind a
@@ -201,5 +295,28 @@ mod eprintln_quiet_tests {
         super::try_write_stdout(&mut buf, format_args!("b"), false).unwrap();
         assert_eq!(buf, b"a 1\nb");
         crate::println_or_exit!("println_or_exit smoke {}", 1);
+    }
+    #[test]
+    fn parquet_compression_values_are_validated() {
+        for ok in ["snappy", "zstd", "none", "uncompressed"] {
+            assert!(super::validate_parquet_compression(ok).is_ok(), "{ok}");
+        }
+        for bad in ["gzip", "zst", "SNAPPY", ""] {
+            assert!(super::validate_parquet_compression(bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn empty_id_field_is_rejected_instead_of_silently_falling_back() {
+        assert!(super::validate_id_field(None).is_ok());
+        assert!(super::validate_id_field(Some("mat_no")).is_ok());
+        let err = super::validate_id_field(Some("")).unwrap_err();
+        assert!(err.to_string().contains("--id-field"), "{err}");
+    }
+    #[test]
+    fn empty_key_field_is_rejected_instead_of_silently_falling_back() {
+        assert!(super::validate_key_field(None).is_ok());
+        assert!(super::validate_key_field(Some("mat_no")).is_ok());
+        let err = super::validate_key_field(Some("")).unwrap_err();
+        assert!(err.to_string().contains("--key-field"), "{err}");
     }
 }

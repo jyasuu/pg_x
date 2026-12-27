@@ -116,7 +116,37 @@ impl Default for Webhook {
     }
 }
 
+/// Reject operator-supplied headers that cannot be sent. The send paths
+/// skip invalid entries when building the [`HeaderMap`], so without this
+/// check a typo (`--header "Auth Token=…"`, a value with a newline from a
+/// config file) silently drops the header — typically the Authorization
+/// one — and every delivery goes out unauthenticated with no clue why.
+/// Call at sink construction so it fails before connecting. The error
+/// names the header, never its value (values are usually secrets).
+pub fn validate_headers(headers: &HashMap<String, String>) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for (k, v) in headers {
+        let name = HeaderName::from_str(k)
+            .map_err(|_| anyhow::anyhow!("invalid webhook header name '{k}'"))?;
+        HeaderValue::from_str(v)
+            .map_err(|_| anyhow::anyhow!("invalid value for webhook header '{k}'"))?;
+        // Header names are case-insensitive, but the map keys are not:
+        // `Authorization` and `authorization` coexist in the map and
+        // whichever the iteration order inserts last is what gets sent,
+        // so the credential on the wire is nondeterministic.
+        if !seen.insert(name.as_str().to_owned()) {
+            anyhow::bail!(
+                "duplicate webhook header '{k}': header names are \
+                 case-insensitive, keep only one spelling"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Build a [`HeaderMap`] from `"Name: value"` pairs, skipping invalid entries.
+/// Operator headers are rejected earlier by [`validate_headers`]; what can
+/// still be skipped here is data-driven headers (contract table rows).
 pub fn build_header_map(pairs: &HashMap<String, String>) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (k, v) in pairs {
@@ -258,6 +288,33 @@ mod tests {
             "timeout should fire promptly, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn validate_headers_rejects_unsendable_operator_headers() {
+        let ok: HashMap<String, String> = [("Authorization".into(), "Bearer x".into())].into();
+        assert!(super::validate_headers(&ok).is_ok());
+        // A space in the name (the classic `--header "Auth Token=…"`)
+        // must fail loudly, not silently drop the auth header.
+        let bad_name: HashMap<String, String> = [("Auth Token".into(), "Bearer x".into())].into();
+        let err = super::validate_headers(&bad_name).unwrap_err();
+        assert!(err.to_string().contains("Auth Token"), "{err}");
+        let bad_value: HashMap<String, String> =
+            [("Authorization".into(), "Bearer x\r\nInjected: y".into())].into();
+        let err = super::validate_headers(&bad_value).unwrap_err();
+        assert!(err.to_string().contains("Authorization"), "{err}");
+        assert!(!err.to_string().contains("Injected"), "value leaked: {err}");
+        // Case-variant duplicates coexist in the map but collide in the
+        // HeaderMap; which value is sent would depend on iteration
+        // order, so they must fail at startup.
+        let dup: HashMap<String, String> = [
+            ("Authorization".into(), "Bearer one".into()),
+            ("authorization".into(), "Bearer two".into()),
+        ]
+        .into();
+        let err = super::validate_headers(&dup).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        assert!(!err.to_string().contains("Bearer"), "value leaked: {err}");
     }
 
     #[tokio::test]

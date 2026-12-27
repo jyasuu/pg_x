@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{Client, Connection, Socket};
 
@@ -64,6 +64,19 @@ fn parse_config(url: &str) -> Result<tokio_postgres::Config> {
     Ok(config)
 }
 
+/// Check a connection string parses, without connecting. Used where a
+/// URL is stored for later (`profiles add`/`edit`): a typo saved
+/// silently only surfaces at connect time, far from the mistake. An
+/// empty string parses as an all-defaults config, so reject it
+/// explicitly — a stored profile with no URL is never intended. The
+/// parse error carries the redacted URL only.
+pub fn validate_connection_string(url: &str) -> Result<()> {
+    if url.trim().is_empty() {
+        anyhow::bail!("connection URL must not be empty");
+    }
+    parse_config(url).map(|_| ())
+}
+
 /// True when the connection string demands TLS (`sslmode=require`).
 /// Paths with no `--tls` flag of their own (the Postgres sink applier,
 /// shared by `dlq replay postgres`) use this to decide whether a build
@@ -75,6 +88,95 @@ fn parse_config(url: &str) -> Result<tokio_postgres::Config> {
 pub fn sslmode_requires_tls(url: &str) -> Result<bool> {
     let config = parse_config(url)?;
     Ok(config.get_ssl_mode() == tokio_postgres::config::SslMode::Require)
+}
+
+/// Connection parts for the raw replication-protocol client, derived
+/// from the same parsed `Config` the management connection uses.
+///
+/// `pgx replicate` previously hand-parsed the URL with `url::Url`, so
+/// the two planes could silently disagree about where they were
+/// connecting: a Unix-socket host (`?host=/var/run/postgresql`) sent
+/// the management connection to the socket and the replication stream
+/// to 127.0.0.1:5432; percent-encoded credentials
+/// (`postgres://u:p%40ss@h/db`) authenticated on one plane and failed
+/// on the other; a missing user/database became empty strings instead
+/// of the OS user / username defaults; and the key=value form every
+/// other command accepts was rejected outright. Deriving both planes
+/// from one parse removes the divergence; shapes the single-TCP-host
+/// replication client cannot honour (Unix socket, multiple hosts,
+/// `hostaddr`) fail loudly here instead of connecting somewhere else.
+pub struct ReplicationParts {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+}
+
+pub fn replication_parts(url: &str) -> Result<ReplicationParts> {
+    let config = parse_config(url)?;
+    if !config.get_hostaddrs().is_empty() {
+        bail!(
+            "connection string uses hostaddr, which pgx replicate does not support; \
+             name the host directly: {}",
+            redact_url(url)
+        );
+    }
+    let host = match config.get_hosts() {
+        [tokio_postgres::config::Host::Tcp(host)] => host.clone(),
+        [tokio_postgres::config::Host::Unix(dir)] => bail!(
+            "connection string uses the Unix socket in {}, which pgx replicate \
+             does not support; use a TCP host (host=127.0.0.1) instead",
+            dir.display()
+        ),
+        [] => bail!("connection string names no host: {}", redact_url(url)),
+        hosts => bail!(
+            "connection string names {} hosts, which pgx replicate does not \
+             support; name exactly one: {}",
+            hosts.len(),
+            redact_url(url)
+        ),
+    };
+    let port = match config.get_ports() {
+        [] => 5432,
+        [port] => *port,
+        ports => bail!(
+            "connection string names {} ports for one host: {}",
+            ports.len(),
+            redact_url(url)
+        ),
+    };
+    let user = config
+        .get_user()
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "connection string names no user, which pgx replicate requires \
+                 explicitly: {}",
+                redact_url(url)
+            )
+        })?
+        .to_string();
+    let password = match config.get_password() {
+        Some(bytes) => std::str::from_utf8(bytes)
+            .context("password in connection string is not valid UTF-8")?
+            .to_string(),
+        None => String::new(),
+    };
+    // Mirror the server-side default tokio-postgres relies on: no
+    // dbname means the database named after the user.
+    let database = config
+        .get_dbname()
+        .filter(|d| !d.is_empty())
+        .unwrap_or(&user)
+        .to_string();
+    Ok(ReplicationParts {
+        host,
+        port,
+        user,
+        password,
+        database,
+    })
 }
 
 async fn connect_bounded_within<T>(
@@ -157,11 +259,55 @@ pub fn redact_url(raw: &str) -> String {
             if kv.to_ascii_lowercase().starts_with("password=") {
                 "password=***".to_string()
             } else {
-                kv.to_string()
+                mask_unparseable_url(kv)
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Mask credentials in a token `url::Url` refused (bad port, bad
+/// percent-encoding, ...). This is exactly the string that lands in
+/// the "failed to parse" error, so returning it raw leaks the
+/// password the operator just mistyped around. Userinfo password:
+/// between the first `:` after `://` and the last `@` of the
+/// authority (passwords may contain `@`). Sensitive query params
+/// are masked by key, value running to the next `&`.
+fn mask_unparseable_url(token: &str) -> String {
+    let mut out = token.to_string();
+    if let Some(scheme_end) = out.find("://") {
+        let rest = &out[scheme_end + 3..];
+        let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if let Some(at) = rest[..authority_len].rfind('@') {
+            if let Some(colon) = rest[..at].find(':') {
+                let start = scheme_end + 3 + colon + 1;
+                let end = scheme_end + 3 + at;
+                out.replace_range(start..end, "***");
+            }
+        }
+    }
+    for key in ["password=", "token=", "secret=", "api_key=", "apikey="] {
+        let mut search_from = 0;
+        // Recompute the lowercase copy each round: masking changes
+        // lengths, so positions from a stale copy would drift.
+        while let Some(pos) = out.to_ascii_lowercase()[search_from..].find(key) {
+            let value_start = search_from + pos + key.len();
+            // Only mask in query position, not a path segment that
+            // happens to contain the key text.
+            let before = &out[..search_from + pos];
+            if before.contains('?') || before.contains('&') {
+                let value_end = out[value_start..]
+                    .find('&')
+                    .map(|i| value_start + i)
+                    .unwrap_or(out.len());
+                out.replace_range(value_start..value_end, "***");
+                search_from = value_start + 3;
+            } else {
+                search_from = value_start;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -209,6 +355,19 @@ mod redact_tests {
     }
 
     #[test]
+    fn masks_password_in_unparseable_url() {
+        // Bad port: url::Url refuses, and this string is what the
+        // "failed to parse" error prints — it must not carry the
+        // password raw.
+        let out =
+            redact_url("postgres://alice:s3cret@db:badport/app?password=hunter2&sslmode=require");
+        assert!(!out.contains("s3cret"), "{out}");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains("alice"), "{out}");
+        assert!(out.contains("sslmode=require"), "{out}");
+    }
+
+    #[test]
     fn leaves_passwordless_url_intact() {
         assert_eq!(redact_url("postgres://db/app"), "postgres://db/app");
     }
@@ -216,7 +375,42 @@ mod redact_tests {
 
 #[cfg(test)]
 mod connect_tests {
-    use super::{connect_bounded_within, parse_config, sslmode_requires_tls};
+    use super::{connect_bounded_within, parse_config, replication_parts, sslmode_requires_tls};
+
+    /// The replication plane must derive host/credentials from the same
+    /// parse as the management connection: percent-decoding applied,
+    /// key=value form accepted, dbname defaulting to the user, and
+    /// shapes the raw client cannot honour (Unix socket, multiple
+    /// hosts, no user) failing loudly instead of silently connecting
+    /// to 127.0.0.1 with empty credentials.
+    #[test]
+    fn replication_parts_match_management_parse() {
+        let p = replication_parts("postgres://u%40corp:p%40ss@db.example:5433/app").unwrap();
+        assert_eq!(
+            (
+                p.host.as_str(),
+                p.port,
+                p.user.as_str(),
+                p.password.as_str(),
+                p.database.as_str()
+            ),
+            ("db.example", 5433, "u@corp", "p@ss", "app")
+        );
+        let p = replication_parts("host=db.example user=alice").unwrap();
+        assert_eq!(
+            (p.host.as_str(), p.port, p.database.as_str()),
+            ("db.example", 5432, "alice")
+        );
+        for bad in [
+            "postgres://alice@/app?host=/var/run/postgresql",
+            "host=/var/run/postgresql user=alice dbname=app",
+            "host=a,b user=alice dbname=app",
+            "postgres://db.example/app",
+            "user=alice dbname=app",
+        ] {
+            assert!(replication_parts(bad).is_err(), "{bad}");
+        }
+    }
 
     /// `sslmode=require` in a target URL must be visible to paths with
     /// no `--tls` flag, in both URL and key=value forms; absent/prefer/

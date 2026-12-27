@@ -82,6 +82,28 @@ impl FilterExpr {
     pub(crate) fn evaluate(&self, row: &Row) -> bool {
         self.eval(row) == Some(true)
     }
+
+    /// Every column name this expression references, in first-seen order.
+    pub(crate) fn columns(&self) -> Vec<&str> {
+        fn collect<'a>(expr: &'a FilterExpr, out: &mut Vec<&'a str>) {
+            match expr {
+                FilterExpr::Compare { col, .. }
+                | FilterExpr::IsNull(col)
+                | FilterExpr::IsNotNull(col) => {
+                    if !out.contains(&col.as_str()) {
+                        out.push(col);
+                    }
+                }
+                FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
+                    collect(a, out);
+                    collect(b, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect(self, &mut out);
+        out
+    }
 }
 
 fn is_null_value(row: &Row, col: &str) -> bool {
@@ -517,6 +539,15 @@ impl RowFilter {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.filters.is_empty()
+    }
+
+    /// `(table key, referenced columns)` per rule, for cross-checking
+    /// against the column transforms at startup.
+    pub(crate) fn referenced_columns(&self) -> Vec<(&TableKey, Vec<&str>)> {
+        self.filters
+            .iter()
+            .map(|(key, expr)| (key, expr.columns()))
+            .collect()
     }
 
     pub(crate) fn should_forward(&self, event: &WalEvent) -> bool {

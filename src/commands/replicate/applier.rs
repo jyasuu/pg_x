@@ -24,6 +24,57 @@ use crate::replication::event::{ColVal, Row, WalEvent};
 
 pub(crate) type SchemaMap = HashMap<(String, String), (String, String)>;
 
+/// Parse `--schema-map src_schema.src_table=tgt_schema.tgt_table` entries.
+///
+/// Strict on purpose: a mapping that can never match an event (empty part,
+/// extra `.`/`=` segment, surrounding whitespace) or a duplicate source
+/// previously parsed fine and then silently did nothing (or last-won), so
+/// rows landed in the unmapped target table with no clue. Identifiers
+/// containing `.` or `=` are not expressible in this format; rejecting them
+/// loudly beats accepting a mapping that never fires.
+pub(crate) fn parse_schema_map(mappings: &[String]) -> Result<SchemaMap> {
+    fn qualified<'a>(mapping: &str, side: &'a str) -> Result<(&'a str, &'a str)> {
+        let mut parts = side.split('.');
+        let (Some(schema), Some(table), None) = (parts.next(), parts.next(), parts.next()) else {
+            anyhow::bail!(
+                "Invalid schema-map '{mapping}': expected src_schema.src_table=tgt_schema.tgt_table"
+            );
+        };
+        for part in [schema, table] {
+            if part.is_empty() || part.trim() != part {
+                anyhow::bail!(
+                    "Invalid schema-map '{mapping}': schema and table must be non-empty \
+                     without surrounding whitespace"
+                );
+            }
+        }
+        Ok((schema, table))
+    }
+
+    let mut schema_map = SchemaMap::new();
+    for mapping in mappings {
+        let mut sides = mapping.split('=');
+        let (Some(src), Some(tgt), None) = (sides.next(), sides.next(), sides.next()) else {
+            anyhow::bail!(
+                "Invalid schema-map '{mapping}': expected src_schema.src_table=tgt_schema.tgt_table"
+            );
+        };
+        let (src_schema, src_table) = qualified(mapping, src)?;
+        let (tgt_schema, tgt_table) = qualified(mapping, tgt)?;
+        let key = (src_schema.to_string(), src_table.to_string());
+        if schema_map
+            .insert(key, (tgt_schema.to_string(), tgt_table.to_string()))
+            .is_some()
+        {
+            anyhow::bail!(
+                "Invalid schema-map '{mapping}': duplicate mapping for \
+                 {src_schema}.{src_table}"
+            );
+        }
+    }
+    Ok(schema_map)
+}
+
 /// A single target statement, or an explicit skip. A skipped row is a verified
 /// decision (e.g. no usable key) and is never sent to the target.
 #[derive(Debug, Clone, PartialEq)]
@@ -225,18 +276,38 @@ fn gen_truncate(
     restart_seqs: bool,
     schema_map: &SchemaMap,
 ) -> Sql {
-    let qualified: Vec<String> = tables
-        .iter()
-        .map(|t| {
-            let parts: Vec<&str> = t.splitn(2, '.').collect();
-            if parts.len() == 2 {
-                let (ts, tt) = map_table(parts[0], parts[1], schema_map);
-                format!("{}.{}", quote_ident(&ts), quote_ident(&tt))
-            } else {
-                quote_ident(t)
-            }
-        })
-        .collect();
+    // Table names arrive as flat `schema.table` strings. Anything else is
+    // ambiguous and must not be guessed at: the decoder's `<rel:N>`
+    // placeholder for an uncached relation previously became a quoted
+    // table name, and a schema/table identifier containing `.` was
+    // mis-split — both truncate the wrong table (or fail confusingly) on
+    // the target. Skip the whole statement loudly instead of truncating
+    // a subset, which would diverge silently.
+    let mut qualified: Vec<String> = Vec::with_capacity(tables.len());
+    for t in tables {
+        let mut parts = t.split('.');
+        let (Some(schema), Some(table), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Sql::Skipped {
+                op: "truncate",
+                reason: "table name is not unambiguous schema.table \
+                         (unknown relation or identifier containing '.')",
+            };
+        };
+        if schema.is_empty() || table.is_empty() {
+            return Sql::Skipped {
+                op: "truncate",
+                reason: "table name has an empty schema or table part",
+            };
+        }
+        let (ts, tt) = map_table(schema, table, schema_map);
+        qualified.push(format!("{}.{}", quote_ident(&ts), quote_ident(&tt)));
+    }
+    if qualified.is_empty() {
+        return Sql::Skipped {
+            op: "truncate",
+            reason: "truncate event lists no tables",
+        };
+    }
 
     let mut sql = format!("TRUNCATE {}", qualified.join(", "));
     if restart_seqs {
@@ -473,6 +544,13 @@ async fn connect_target(url: &str) -> Result<tokio_postgres::Client> {
     Ok(client)
 }
 
+/// Cap on the event buffer's initial allocation; see `connect`.
+const MAX_PREALLOC_EVENTS: usize = 8192;
+
+fn prealloc_capacity(batch_size: u32) -> usize {
+    (batch_size as usize).min(MAX_PREALLOC_EVENTS)
+}
+
 impl PostgresApplier {
     pub(crate) async fn connect(args: &PostgresArgs) -> Result<Self> {
         let url = args
@@ -481,32 +559,23 @@ impl PostgresApplier {
             .context("Postgres sink: --target-url is required (or set PGX_REPLICATE_TARGET_URL)")?
             .to_string();
 
-        let client = connect_target(&url).await?;
+        // Validate mappings before connecting: a bad --schema-map should
+        // fail at startup, not after a target connection is established.
+        let schema_map = parse_schema_map(&args.schema_map)?;
 
-        let mut schema_map = HashMap::new();
-        for mapping in &args.schema_map {
-            let parts: Vec<&str> = mapping.splitn(2, '=').collect();
-            if parts.len() != 2 {
-                anyhow::bail!("Invalid schema-map '{mapping}': expected src_schema.src_table=tgt_schema.tgt_table");
-            }
-            let src_parts: Vec<&str> = parts[0].splitn(2, '.').collect();
-            let tgt_parts: Vec<&str> = parts[1].splitn(2, '.').collect();
-            if src_parts.len() != 2 || tgt_parts.len() != 2 {
-                anyhow::bail!("Invalid schema-map '{mapping}': expected format src_schema.src_table=tgt_schema.tgt_table");
-            }
-            schema_map.insert(
-                (src_parts[0].to_string(), src_parts[1].to_string()),
-                (tgt_parts[0].to_string(), tgt_parts[1].to_string()),
-            );
-        }
+        let client = connect_target(&url).await?;
 
         Ok(Self {
             client,
             url,
             timeout: APPLY_TIMEOUT,
-            buffer: Vec::with_capacity(args.batch_size as usize),
+            // `batch_size` is operator-controlled (CLI/config) and only a
+            // pre-sizing hint — transactions follow source boundaries and
+            // the buffer grows as events arrive. Preallocating it verbatim
+            // lets a typo abort the process on a huge allocation.
+            buffer: Vec::with_capacity(prealloc_capacity(args.batch_size.unwrap_or(1000))),
             schema_map,
-            on_conflict: args.on_conflict,
+            on_conflict: args.on_conflict.unwrap_or_default(),
         })
     }
 
@@ -589,6 +658,16 @@ impl PostgresApplier {
 mod tests {
     use super::*;
     use anyhow::bail;
+
+    #[test]
+    fn huge_batch_size_does_not_preallocate() {
+        // Regression: `--batch-size` flowed straight into
+        // `Vec::with_capacity`, so an absurd value aborted the process
+        // allocating instead of merely hinting a larger buffer.
+        assert_eq!(prealloc_capacity(u32::MAX), MAX_PREALLOC_EVENTS);
+        assert_eq!(prealloc_capacity(1000), 1000);
+        assert_eq!(prealloc_capacity(0), 0);
+    }
 
     fn row(pairs: &[(&str, &str)]) -> Row {
         pairs
@@ -763,6 +842,43 @@ mod tests {
     }
 
     #[test]
+    fn truncate_skips_ambiguous_table_names_instead_of_guessing() {
+        // `<rel:N>` is the decoder placeholder for an uncached relation;
+        // `my.schema.my.table` is a dotted identifier flattened into the
+        // same string form. Both previously produced a TRUNCATE against
+        // a guessed (wrong) table. One bad entry skips the whole
+        // statement: truncating only the parseable subset would diverge
+        // silently.
+        for tables in [
+            vec!["<rel:42>".to_string()],
+            vec!["public.orders".to_string(), "<rel:42>".to_string()],
+            vec!["my.schema.my.table".to_string()],
+            vec![".orders".to_string()],
+            vec!["public.".to_string()],
+            vec![],
+        ] {
+            let event = WalEvent::Truncate {
+                event_id: None,
+                rel_ids: vec![1],
+                tables,
+                cascade: false,
+                restart_seqs: false,
+            };
+            assert!(
+                matches!(
+                    gen_sql(&event, &empty_map(), OnConflict::DoNothing),
+                    Sql::Skipped { op: "truncate", .. }
+                ),
+                "expected skip for {:?}",
+                match &event {
+                    WalEvent::Truncate { tables, .. } => tables,
+                    _ => unreachable!(),
+                }
+            );
+        }
+    }
+
+    #[test]
     fn schema_map_remaps_target_table() {
         let mut m = SchemaMap::new();
         m.insert(
@@ -777,6 +893,40 @@ mod tests {
             sql.starts_with("INSERT INTO \"archive\".\"orders_2026\""),
             "sql: {sql}"
         );
+    }
+
+    #[test]
+    fn parse_schema_map_rejects_mappings_that_can_never_match() {
+        let ok = parse_schema_map(&["public.orders=archive.orders_2026".to_string()]).unwrap();
+        assert_eq!(
+            ok.get(&("public".to_string(), "orders".to_string())),
+            Some(&("archive".to_string(), "orders_2026".to_string()))
+        );
+        // Each of these previously parsed and then silently never matched
+        // (or last-won), sending rows to the unmapped target table.
+        for bad in [
+            ".orders=archive.orders_2026",
+            "public.=archive.orders_2026",
+            "public.orders=archive.",
+            "public.orders.extra=archive.orders_2026",
+            "public.orders=archive.orders_2026.extra",
+            "public.orders=archive.orders_2026=other",
+            "public .orders=archive.orders_2026",
+            "public.orders =archive.orders_2026",
+            "publicorders=archive.orders_2026",
+            "public.orders",
+            "=archive.orders_2026",
+        ] {
+            assert!(
+                parse_schema_map(&[bad.to_string()]).is_err(),
+                "expected rejection: {bad}"
+            );
+        }
+        let dup = parse_schema_map(&[
+            "public.orders=archive.a".to_string(),
+            "public.orders=archive.b".to_string(),
+        ]);
+        assert!(dup.unwrap_err().to_string().contains("duplicate"));
     }
 
     #[test]
@@ -1060,8 +1210,8 @@ mod tests {
         let args = PostgresArgs {
             target_url: Some(url.clone()),
             schema_map: Vec::new(),
-            batch_size: 1000,
-            on_conflict: OnConflict::DoNothing,
+            batch_size: Some(1000),
+            on_conflict: Some(OnConflict::DoNothing),
         };
         let mut applier = PostgresApplier::connect(&args).await.unwrap();
         let ev = insert(

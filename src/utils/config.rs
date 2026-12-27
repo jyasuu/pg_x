@@ -586,12 +586,18 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        let path = Self::path()?;
+        Self::load_from(&Self::path()?)
+    }
+
+    /// Load from an explicit path. A missing file is defaults; a file
+    /// that exists but cannot be read or parsed is an error — callers
+    /// must not turn that into "no profiles configured".
+    pub fn load_from(path: &std::path::Path) -> Result<Self> {
         if !path.exists() {
             tracing::debug!(path = %path.display(), "No config file found, using defaults");
             return Ok(Config::default());
         }
-        let raw = crate::utils::fs::read_text_capped(&path, crate::utils::fs::OPERATOR_FILE_CAP)
+        let raw = crate::utils::fs::read_text_capped(path, crate::utils::fs::OPERATOR_FILE_CAP)
             .with_context(|| format!("Cannot read config: {}", path.display()))?;
         let config: Config = toml::from_str(&raw).context("Invalid config TOML")?;
         // Unknown keys stay ignored (a config shared across versions must
@@ -710,21 +716,56 @@ impl Config {
         url_flag: Option<String>,
         conn_flag: Option<String>,
     ) -> Result<(String, Option<String>)> {
+        // An empty -U (or an empty DATABASE_URL, which feeds the same
+        // flag) is an unset variable expansion, not a connection
+        // string: it used to sail through to a confusing connect
+        // error and block the profile/default fallback. An empty -c
+        // likewise. And -U with -c silently dropped the profile
+        // (including its sink defaults), so refuse the combination
+        // instead of guessing which the operator meant.
+        if url_flag.is_some() && conn_flag.is_some() {
+            anyhow::bail!(
+                "pass only one of -U/--url (or DATABASE_URL) and -c/--conn; \
+                 giving both would silently ignore the named profile"
+            );
+        }
         if let Some(u) = url_flag {
+            if u.trim().is_empty() {
+                anyhow::bail!(
+                    "-U/--url (or DATABASE_URL) is empty; unset it or give a connection URL"
+                );
+            }
             return Ok((u, None));
         }
 
         if let Some(name) = conn_flag {
+            if name.trim().is_empty() {
+                anyhow::bail!("-c/--conn is empty; name a profile from ~/.pgx/config.toml");
+            }
             let url = self
                 .connection(&name)
                 .ok_or_else(|| anyhow::anyhow!("No connection named '{}' in config", name))?;
+            if url.trim().is_empty() {
+                anyhow::bail!("connection profile '{name}' has an empty url in config");
+            }
             return Ok((url, Some(name)));
         }
 
         if let Some(name) = self.default_name() {
-            if let Some(url) = self.connection(name) {
-                return Ok((url, Some(name.to_string())));
+            // A dangling default (typo, or the profile was renamed in
+            // the file by hand) must say so: falling through to the
+            // generic "no URL" error sends the operator hunting for a
+            // missing flag when the config itself is inconsistent.
+            let url = self.connection(name).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Config default connection '{name}' does not exist in config; \
+                     fix `default` or add that profile"
+                )
+            })?;
+            if url.trim().is_empty() {
+                anyhow::bail!("connection profile '{name}' has an empty url in config");
             }
+            return Ok((url, Some(name.to_string())));
         }
 
         Err(anyhow::anyhow!(
@@ -800,6 +841,22 @@ mod tests {
     }
 
     #[test]
+    fn load_from_missing_file_is_defaults_but_corrupt_file_errors() {
+        let dir = std::env::temp_dir().join(format!("pgx-cfg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("nope.toml");
+        assert!(Config::load_from(&missing).unwrap().connections.is_empty());
+        let corrupt = dir.join("config.toml");
+        std::fs::write(&corrupt, "this is [not toml").unwrap();
+        let err = Config::load_from(&corrupt).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Invalid config TOML"),
+            "{err:#}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn resolve_from_url_flag_wins() {
         let cfg = Config::default();
         let (url, name) = cfg
@@ -807,6 +864,68 @@ mod tests {
             .unwrap();
         assert_eq!(url, "postgres://cli");
         assert!(name.is_none());
+    }
+
+    #[test]
+    fn resolve_from_dangling_default_names_the_profile() {
+        let cfg = Config {
+            default: Some("prod-typo".to_string()),
+            ..Config::default()
+        };
+        let err = cfg.resolve_from(None, None).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("prod-typo"), "{msg}");
+        assert!(msg.contains("does not exist"), "{msg}");
+        // An explicit URL still wins over the broken default.
+        let (url, _) = cfg
+            .resolve_from(Some("postgres://cli".to_string()), None)
+            .unwrap();
+        assert_eq!(url, "postgres://cli");
+    }
+
+    #[test]
+    fn resolve_from_empty_or_conflicting_flags_fail_loudly() {
+        let mut cfg = Config::default();
+        cfg.connections.insert(
+            "prod".to_string(),
+            Connection {
+                url: "postgres://db/app".to_string(),
+                description: None,
+                listen: None,
+                replicate: None,
+                consume: None,
+            },
+        );
+        cfg.connections.insert(
+            "blank".to_string(),
+            Connection {
+                url: "  ".to_string(),
+                description: None,
+                listen: None,
+                replicate: None,
+                consume: None,
+            },
+        );
+        for (url, conn, needle) in [
+            (Some(String::new()), None, "DATABASE_URL"),
+            (Some("  ".to_string()), None, "empty"),
+            (None, Some(String::new()), "-c/--conn is empty"),
+            (
+                Some("postgres://cli".to_string()),
+                Some("prod".to_string()),
+                "only one of",
+            ),
+            (None, Some("blank".to_string()), "empty url"),
+        ] {
+            let err = cfg.resolve_from(url, conn).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(needle), "{msg} should contain {needle}");
+        }
+        // Each flag alone still resolves.
+        assert!(cfg
+            .resolve_from(Some("postgres://cli".into()), None)
+            .is_ok());
+        assert!(cfg.resolve_from(None, Some("prod".into())).is_ok());
     }
 
     #[test]
@@ -1027,6 +1146,19 @@ mod tests {
         "#;
         let config: Config = toml::from_str(raw).expect("deserialize");
         assert_eq!(unknown_keys(raw, &config), Vec::<String>::new());
+    }
+
+    #[test]
+    fn shipped_example_config_parses_without_unknown_keys() {
+        // config.toml.example is what users copy to ~/.pgx/config.toml.
+        // If a key is renamed in the structs, the example must not keep
+        // teaching the old name (it would load with an unknown-key
+        // warning and silently do nothing).
+        let raw = include_str!("../../config.toml.example");
+        let config: Config = toml::from_str(raw).expect("example config must parse");
+        assert_eq!(unknown_keys(raw, &config), Vec::<String>::new());
+        assert_eq!(config.default.as_deref(), Some("local"));
+        assert!(config.connections.contains_key("local"));
     }
 
     // ── ListenSinkConfig with channel_full_behavior ─────────────────────────

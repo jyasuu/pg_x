@@ -117,6 +117,14 @@ reconnect_max_ms = 60000
 
 # Row-level filters (repeatable):
 # filters = ["public.orders:status = 'active'", "amount > 100"]
+# Column transforms (repeatable, same table-prefix syntax):
+# drop_cols = ["public.orders:internal_note"]
+# rename = ["public.orders:order_id=id"]
+# mask_cols = ["public.users:email,ssn=redact"]  # email=hash (default), ssn=redact
+# Backfill resume cursor file (only with backfill above):
+# backfill_state = "~/.pgx/backfill-state.json"
+# Prometheus metrics + /healthz + /readyz (opt-in; no auth, bind loopback):
+# metrics_addr = "127.0.0.1:9100"
 
 [connections.local.replicate.sink]
 type = "stdout"
@@ -134,6 +142,15 @@ pretty = true
 # subject = "pgx.wal"
 # stream = "pgx-events"
 # create_stream = true
+
+# Dead-letter queue for sink deliveries that fail after retries
+# (shared by listen/consume/replicate; --dlq-* flags win).
+# [dlq]
+# enabled = true
+# path = "~/.pgx/dlq.jsonl"
+# max_retries = 3
+# retry_base_ms = 500
+# retry_max_ms = 30000
 
 [connections.staging]
 url = "postgres://user:pass@staging.host:5432/stagingdb"

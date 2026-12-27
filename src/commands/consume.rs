@@ -12,7 +12,7 @@ use tracing::{error, info, warn};
 use crate::commands::consume_session::{Compose, ConsumeSession};
 use crate::consumer::r#trait::{ConsumeSink, Consumer};
 use crate::dlq::DlqArgs;
-use crate::embed::{default_template, EmbedApi};
+use crate::embed::{default_template, EmbedApi, MAX_EMBEDDING_DIM};
 #[cfg(feature = "embed")]
 use crate::embed::{interpolate, Embed, EmbedClient};
 use crate::graphql::query::{NamedQuery, QueryLoader};
@@ -28,9 +28,10 @@ use crate::utils::signal::shutdown_signal;
 
 #[derive(Args)]
 pub struct ConsumeArgs {
-    /// Source type: rabbitmq, kafka, or nats
-    #[arg(long, value_enum, default_value_t = ConsumeSourceType::Rabbitmq)]
-    pub source: ConsumeSourceType,
+    /// Source type: rabbitmq, kafka, or nats (default: rabbitmq, or the
+    /// config's consume.source when set; an explicit flag wins over config)
+    #[arg(long, value_enum)]
+    pub source: Option<ConsumeSourceType>,
 
     /// Sink type(s): stdout, elasticsearch, webhook, kv, postgres-vector, or
     /// graphql-mutate.
@@ -191,7 +192,7 @@ pub struct ConsumeArgs {
     pub dlq: DlqArgs,
 }
 
-#[derive(Clone, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ConsumeSourceType {
     Rabbitmq,
     Kafka,
@@ -334,7 +335,30 @@ impl ConsumeSink for ElasticsearchConsumeSink {
 #[cfg(feature = "webhook")]
 struct WebhookConsumeSink {
     url: String,
+    headers: HashMap<String, String>,
     webhook: crate::downstream::delivery::webhook::Webhook,
+}
+
+/// Parse config webhook `headers` (`NAME=value` entries) for the consume
+/// sink. These were previously accepted in config and silently never
+/// sent, so deliveries went out unauthenticated. Malformed entries fail
+/// at startup without echoing the entry (it may be a bare secret), and
+/// duplicate names fail instead of one silently winning.
+#[cfg(feature = "webhook")]
+fn parse_consume_webhook_headers(entries: &Option<Vec<String>>) -> Result<HashMap<String, String>> {
+    let mut headers = HashMap::new();
+    if let Some(list) = entries {
+        for entry in list {
+            let (k, v) = entry.split_once('=').ok_or_else(|| {
+                anyhow::anyhow!("invalid consume webhook header in config: expected NAME=value")
+            })?;
+            if headers.insert(k.to_string(), v.to_string()).is_some() {
+                anyhow::bail!("duplicate consume webhook header '{k}' in config");
+            }
+        }
+    }
+    crate::downstream::delivery::webhook::validate_headers(&headers)?;
+    Ok(headers)
 }
 
 #[cfg(feature = "webhook")]
@@ -348,7 +372,7 @@ impl ConsumeSink for WebhookConsumeSink {
         // No retry here: the consume session nacks and redelivers via the
         // broker when delivery fails. Idempotency-Key lets the receiver dedupe.
         self.webhook
-            .post(&self.url, &HashMap::new(), doc, msg_id)
+            .post(&self.url, &self.headers, doc, msg_id)
             .await
     }
 }
@@ -1003,6 +1027,37 @@ impl EffectiveEmbedConfig {
             .or_else(|| embed_cfg.and_then(|e| e.output_field.clone()))
             .unwrap_or_else(|| "embedding".to_string());
         let dim = cli.embed_dim.or_else(|| embed_cfg.and_then(|e| e.dim));
+        // An expected dimension no provider response can satisfy (0, or
+        // above the response cap) would fail every message at the sink
+        // stage — or, for 0, let an empty vector through — instead of
+        // naming the typo at startup.
+        if let Some(dim) = dim {
+            if dim == 0 || dim > MAX_EMBEDDING_DIM {
+                anyhow::bail!(
+                    "invalid --embed-dim / consume.embed.dim: {dim} (must be between 1 and {MAX_EMBEDDING_DIM})"
+                );
+            }
+        }
+
+        // Empty values (an unset env var expanded into a flag, an empty
+        // config value) are present-but-useless: an empty field or
+        // template embeds the same empty text for every document, and
+        // an empty output field writes the vector under "" — all
+        // silently, while the stage looks configured.
+        for (flag, value) in [
+            ("--embed-url / consume.embed.url", &url),
+            ("--embed-model / consume.embed.model", &model),
+            ("--embed-field / consume.embed.field", &field),
+            ("--embed-template / consume.embed.template", &template),
+            (
+                "--embed-output-field / consume.embed.output_field",
+                &output_field,
+            ),
+        ] {
+            if value.trim().is_empty() {
+                anyhow::bail!("invalid {flag}: must not be empty");
+            }
+        }
 
         Ok(Some(Self {
             url,
@@ -1030,6 +1085,145 @@ fn resolve_sink_kinds(args: &ConsumeArgs, cfg: Option<&ConsumeConfig>) -> Vec<Co
     } else {
         vec![ConsumeSinkKind::Stdout]
     }
+}
+
+/// Reject sink-option flags no resolved sink will consume. `--index prod`
+/// with the default stdout sink (or `--vector-table` / `--mutation` /
+/// `--ttl` without their sink) used to be silently ignored, so the run
+/// looked configured for a destination it never wrote to. Config sinks
+/// carry their own index/key options, so `--index`/`--key-*`/`--ttl` are
+/// only consumed by a CLI-selected sink; `--id-field`, `--vector-table`
+/// and `--mutation` fall back from the args for config sinks too.
+/// Env-backed URL flags are exempt: an ambient `ES_URL` is not an
+/// explicit per-run choice.
+fn validate_sink_option_orphans(
+    args: &ConsumeArgs,
+    kinds: &[ConsumeSinkKind],
+    cfg: Option<&ConsumeConfig>,
+) -> Result<()> {
+    let cli_sink = |t: ConsumeSinkType| {
+        args.sink
+            .iter()
+            .any(|s| std::mem::discriminant(s) == std::mem::discriminant(&t))
+    };
+    let any_kind = |pred: fn(&ConsumeSinkKind) -> bool| kinds.iter().any(pred);
+    let orphans: [(&str, bool, &str); 7] = [
+        (
+            "--index",
+            args.index.is_some() && !cli_sink(ConsumeSinkType::Elasticsearch),
+            "--sink elasticsearch",
+        ),
+        (
+            "--id-field",
+            args.id_field.is_some()
+                && !cli_sink(ConsumeSinkType::Elasticsearch)
+                && !any_kind(|k| matches!(k, ConsumeSinkKind::PostgresVector { .. })),
+            "--sink elasticsearch or --sink postgres-vector",
+        ),
+        (
+            "--key-field",
+            args.key_field.is_some() && !cli_sink(ConsumeSinkType::Kv),
+            "--sink kv",
+        ),
+        (
+            "--key-prefix",
+            args.key_prefix.is_some() && !cli_sink(ConsumeSinkType::Kv),
+            "--sink kv",
+        ),
+        (
+            "--ttl",
+            args.ttl.is_some() && !cli_sink(ConsumeSinkType::Kv),
+            "--sink kv",
+        ),
+        (
+            "--vector-table / consume.vector_table",
+            (args.vector_table.is_some() || cfg.and_then(|c| c.vector_table.as_ref()).is_some())
+                && !any_kind(|k| matches!(k, ConsumeSinkKind::PostgresVector { .. })),
+            "a postgres-vector sink",
+        ),
+        (
+            "--mutation",
+            args.mutation.is_some()
+                && !any_kind(|k| matches!(k, ConsumeSinkKind::GraphqlMutate { .. })),
+            "a graphql-mutate sink",
+        ),
+    ];
+    for (flag, orphan, needs) in orphans {
+        if orphan {
+            anyhow::bail!(
+                "invalid {flag}: has no effect without {needs} (no resolved sink consumes it)"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Reject source-option flags the resolved source will not consume.
+/// `--topic prod` with the default rabbitmq source (or `--queue prod`
+/// with `--source kafka`) used to be silently ignored, so the process
+/// consumed a different broker than the operator named. Runs after
+/// `apply_source_config`, which only merges config fields for the
+/// resolved source kind, so a foreign field present here came from the
+/// CLI. Env-backed URL flags are exempt: an ambient `AMQP_URL` is not
+/// an explicit per-run choice.
+fn validate_source_option_orphans(args: &ConsumeArgs) -> Result<()> {
+    let source = args.source.unwrap_or(ConsumeSourceType::Rabbitmq);
+    let orphans: [(&str, bool, &str); 9] = [
+        (
+            "--queue",
+            args.queue.is_some() && source != ConsumeSourceType::Rabbitmq,
+            "--source rabbitmq",
+        ),
+        (
+            "--exchange",
+            args.exchange.is_some() && source != ConsumeSourceType::Rabbitmq,
+            "--source rabbitmq",
+        ),
+        (
+            "--routing-key",
+            args.routing_key.is_some() && source != ConsumeSourceType::Rabbitmq,
+            "--source rabbitmq",
+        ),
+        (
+            "--prefetch-count",
+            args.prefetch_count.is_some() && source != ConsumeSourceType::Rabbitmq,
+            "--source rabbitmq",
+        ),
+        (
+            "--topic",
+            args.topic.is_some() && source != ConsumeSourceType::Kafka,
+            "--source kafka",
+        ),
+        (
+            "--group-id",
+            args.group_id.is_some() && source != ConsumeSourceType::Kafka,
+            "--source kafka",
+        ),
+        (
+            "--nats-stream",
+            args.nats_stream.is_some() && source != ConsumeSourceType::Nats,
+            "--source nats",
+        ),
+        (
+            "--nats-subject",
+            args.nats_subject.is_some() && source != ConsumeSourceType::Nats,
+            "--source nats",
+        ),
+        (
+            "--nats-consumer / --nats-create-stream",
+            (args.nats_consumer.is_some() || args.nats_create_stream)
+                && source != ConsumeSourceType::Nats,
+            "--source nats",
+        ),
+    ];
+    for (flag, orphan, needs) in orphans {
+        if orphan {
+            anyhow::bail!(
+                "invalid {flag}: has no effect without {needs} (the resolved source does not consume it)"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Whether a multi-sink fan-out runs without a stable sink key. With no
@@ -1158,7 +1352,7 @@ async fn build_one_sink(
             }
         }
 
-        ConsumeSinkKind::Webhook { url, .. } => {
+        ConsumeSinkKind::Webhook { url, headers } => {
             #[cfg(feature = "webhook")]
             {
                 if url.is_empty() {
@@ -1166,9 +1360,11 @@ async fn build_one_sink(
                         "Webhook URL is required — provide --webhook-url or set WEBHOOK_URL env"
                     );
                 }
+                let headers = parse_consume_webhook_headers(headers)?;
                 let webhook = crate::downstream::delivery::webhook::Webhook::with_retries(0);
                 Ok(Arc::new(WebhookConsumeSink {
                     url: url.clone(),
+                    headers,
                     webhook,
                 }))
             }
@@ -1259,7 +1455,7 @@ fn resolve_prefetch_count(configured: Option<u16>) -> u16 {
 
 #[allow(unused_variables)]
 async fn build_consumer(args: &ConsumeArgs) -> Result<Arc<dyn Consumer>> {
-    match args.source {
+    match args.source.unwrap_or(ConsumeSourceType::Rabbitmq) {
         #[cfg(feature = "rabbitmq")]
         ConsumeSourceType::Rabbitmq => {
             let amqp_url = args
@@ -1380,25 +1576,81 @@ struct EffectiveConsumeConfig {
 }
 
 impl EffectiveConsumeConfig {
-    fn merge(cli: &ConsumeArgs, cfg: Option<&ConsumeConfig>) -> Self {
+    fn merge(cli: &ConsumeArgs, cfg: Option<&ConsumeConfig>) -> Result<Self> {
         let max_depth = cli.max_depth.or(cfg.and_then(|c| c.max_depth)).unwrap_or(8);
-        let query_mode = cli
-            .query_mode
-            .clone()
-            .or_else(|| {
-                cfg.and_then(|c| c.query_mode.as_deref())
-                    .and_then(|m| m.parse::<ConsumeQueryMode>().ok())
-            })
-            .unwrap_or(ConsumeQueryMode::Contract);
-        let on_error = cli
-            .on_error
-            .clone()
-            .or_else(|| {
-                cfg.and_then(|c| c.on_error.as_deref())
-                    .and_then(|m| m.parse::<ConsumeErrorMode>().ok())
-            })
-            .unwrap_or(ConsumeErrorMode::Lenient);
-        Self {
+        // Depth 0 rejects every nested field per message with a misleading
+        // "possible circular reference" error; it is a typo, not a mode.
+        if max_depth == 0 {
+            anyhow::bail!(
+                "invalid --max-depth / consume.max_depth: must be at least 1 (0 rejects every nested field)"
+            );
+        }
+        // A typo'd config value must fail loudly, not silently fall back:
+        // `on_error = "strictt"` used to become Lenient, the opposite of
+        // the operator's intent.
+        let query_mode = match cli.query_mode.clone() {
+            Some(m) => m,
+            None => match cfg.and_then(|c| c.query_mode.as_deref()) {
+                Some(m) => m.parse::<ConsumeQueryMode>().map_err(|_| {
+                    anyhow::anyhow!(
+                        "invalid consume.query_mode {m:?} in config (expected \"simple\" or \"contract\")"
+                    )
+                })?,
+                None => ConsumeQueryMode::Contract,
+            },
+        };
+        let on_error = match cli.on_error.clone() {
+            Some(m) => m,
+            None => match cfg.and_then(|c| c.on_error.as_deref()) {
+                Some(m) => m.parse::<ConsumeErrorMode>().map_err(|_| {
+                    anyhow::anyhow!(
+                        "invalid consume.on_error {m:?} in config (expected \"lenient\" or \"strict\")"
+                    )
+                })?,
+                None => ConsumeErrorMode::Lenient,
+            },
+        };
+        crate::utils::validate_id_field(cli.id_field.as_deref())?;
+        crate::utils::validate_key_field(cli.key_field.as_deref())?;
+        // Empty source names (an unset env var expanded into the flag, an
+        // empty config value) are never a mode: `--queue ''` declares a
+        // broker-named random queue and consumes that — healthy-looking,
+        // receives nothing; the Kafka/NATS names fail only at the broker,
+        // after sink connections. Source config is already merged into
+        // `cli` here, so this covers both paths. `--routing-key ''` stays
+        // legal: an empty binding key is valid AMQP.
+        for (flag, value) in [
+            ("--queue", cli.queue.as_deref()),
+            ("--exchange", cli.exchange.as_deref()),
+            ("--topic", cli.topic.as_deref()),
+            ("--group-id", cli.group_id.as_deref()),
+            ("--nats-stream", cli.nats_stream.as_deref()),
+            ("--nats-subject", cli.nats_subject.as_deref()),
+            ("--nats-consumer", cli.nats_consumer.as_deref()),
+        ] {
+            if value == Some("") {
+                anyhow::bail!("invalid {flag}: must not be empty (omit it for the default)");
+            }
+        }
+        let dedup_ttl = cli.dedup_ttl.or(cfg.and_then(|c| c.dedup_ttl));
+        // A zero TTL makes every dedup entry expire instantly (idempotent
+        // mode silently dedups nothing) and panics the sweeper's
+        // tokio::time::interval, so reject it at startup.
+        if dedup_ttl == Some(0) {
+            anyhow::bail!(
+                "invalid --dedup-ttl / consume.dedup_ttl: must be at least 1 second (0 disables deduplication)"
+            );
+        }
+        let idempotent = cli.idempotent || cfg.is_some_and(|c| c.idempotent.unwrap_or(false));
+        // A dedup window without idempotent mode configures a cache that
+        // is never built: redeliveries are not deduplicated at all, while
+        // the setting looks like protection. Fail instead of ignoring it.
+        if dedup_ttl.is_some() && !idempotent {
+            anyhow::bail!(
+                "invalid --dedup-ttl / consume.dedup_ttl: has no effect without --idempotent / consume.idempotent = true (no deduplication happens)"
+            );
+        }
+        Ok(Self {
             query: cli
                 .query
                 .clone()
@@ -1410,9 +1662,9 @@ impl EffectiveConsumeConfig {
             max_depth,
             query_mode,
             on_error,
-            idempotent: cli.idempotent || cfg.is_some_and(|c| c.idempotent.unwrap_or(false)),
-            dedup_ttl: cli.dedup_ttl.or(cfg.and_then(|c| c.dedup_ttl)),
-        }
+            idempotent,
+            dedup_ttl,
+        })
     }
 }
 
@@ -1430,19 +1682,37 @@ pub async fn run(
     // ── Merge connection-level defaults into an effective config ────────────
     let cfg = conn.and_then(|c| c.consume.as_ref());
     if let Some(cfg) = cfg {
-        // Source defaults
-        args.source = match cfg.source {
-            ConsumeSourceKind::Rabbitmq { .. } => ConsumeSourceType::Rabbitmq,
-            ConsumeSourceKind::Kafka { .. } => ConsumeSourceType::Kafka,
-            ConsumeSourceKind::Nats { .. } => ConsumeSourceType::Nats,
-        };
-        merge_source_config(&mut args, &cfg.source);
+        apply_source_config(&mut args, &cfg.source);
     }
-    let eff = EffectiveConsumeConfig::merge(&args, cfg);
+    validate_source_option_orphans(&args)?;
+    ReconnectConfig {
+        max_attempts: args.max_reconnect_attempts,
+        base_ms: args.reconnect_base_ms,
+        max_ms: args.reconnect_max_ms,
+    }
+    .validate()?;
+    let eff = EffectiveConsumeConfig::merge(&args, cfg)?;
+    // Resolve DLQ/retry before connecting sinks/mutation targets so an
+    // invalid retry policy fails before any side effect.
+    let dlq = args.dlq.resolve(dlq_cfg)?;
 
     // ── Embedding stage: resolve once, before the session loop ──────────────
     let eff_embed = EffectiveEmbedConfig::resolve(&args, cfg)?;
     let sink_kinds = resolve_sink_kinds(&args, cfg);
+    validate_sink_option_orphans(&args, &sink_kinds, cfg)?;
+    // Config sink kinds carry their own id_field; an empty one is the
+    // same silent-fallback trap as an empty --id-field.
+    for kind in &sink_kinds {
+        match kind {
+            ConsumeSinkKind::Elasticsearch { id_field, .. } => {
+                crate::utils::validate_id_field(id_field.as_deref())?;
+            }
+            ConsumeSinkKind::Kv { key_field, .. } => {
+                crate::utils::validate_key_field(key_field.as_deref())?;
+            }
+            _ => {}
+        }
+    }
     if eff_embed.is_none()
         && sink_kinds
             .iter()
@@ -1542,7 +1812,6 @@ pub async fn run(
     });
 
     // ── Build the session (owns the dedupe lifecycle) ────────────────────────
-    let dlq = args.dlq.resolve(dlq_cfg);
     let session = Arc::new(ConsumeSession::new(
         eff.query_mode.clone(),
         eff.on_error.clone(),
@@ -1593,6 +1862,27 @@ pub async fn run(
         &reconnect,
     )
     .await
+}
+
+/// Config source fills gaps only: an explicit `--source kafka` must not
+/// be silently replaced by a config rabbitmq source (the process would
+/// consume a different broker than the operator named). When the CLI
+/// source differs from the config kind, the config's per-source fields
+/// belong to that other broker and are not merged either.
+fn apply_source_config(args: &mut ConsumeArgs, source: &ConsumeSourceKind) {
+    let cfg_type = match source {
+        ConsumeSourceKind::Rabbitmq { .. } => ConsumeSourceType::Rabbitmq,
+        ConsumeSourceKind::Kafka { .. } => ConsumeSourceType::Kafka,
+        ConsumeSourceKind::Nats { .. } => ConsumeSourceType::Nats,
+    };
+    match args.source {
+        None => {
+            args.source = Some(cfg_type);
+            merge_source_config(args, source);
+        }
+        Some(t) if t == cfg_type => merge_source_config(args, source),
+        Some(_) => {}
+    }
 }
 
 fn merge_source_config(args: &mut ConsumeArgs, source: &ConsumeSourceKind) {
@@ -1789,7 +2079,7 @@ mod effective_config_tests {
 
     pub(super) fn cli() -> ConsumeArgs {
         ConsumeArgs {
-            source: ConsumeSourceType::Rabbitmq,
+            source: None,
             sink: vec![],
             amqp_url: None,
             queue: None,
@@ -1870,7 +2160,7 @@ mod effective_config_tests {
         c.idempotent = true;
         c.dedup_ttl = Some(5);
 
-        let eff = EffectiveConsumeConfig::merge(&c, Some(&cfg()));
+        let eff = EffectiveConsumeConfig::merge(&c, Some(&cfg())).unwrap();
         assert_eq!(eff.query_mode, ConsumeQueryMode::Simple);
         assert_eq!(eff.on_error, ConsumeErrorMode::Strict);
         assert_eq!(eff.max_depth, 3);
@@ -1882,7 +2172,7 @@ mod effective_config_tests {
 
     #[test]
     fn config_fills_when_cli_absent() {
-        let eff = EffectiveConsumeConfig::merge(&cli(), Some(&cfg()));
+        let eff = EffectiveConsumeConfig::merge(&cli(), Some(&cfg())).unwrap();
         assert_eq!(eff.query_mode, ConsumeQueryMode::Contract);
         assert_eq!(eff.on_error, ConsumeErrorMode::Lenient);
         assert_eq!(eff.max_depth, 16);
@@ -1894,7 +2184,7 @@ mod effective_config_tests {
 
     #[test]
     fn defaults_apply_when_nothing_provided() {
-        let eff = EffectiveConsumeConfig::merge(&cli(), None);
+        let eff = EffectiveConsumeConfig::merge(&cli(), None).unwrap();
         assert_eq!(eff.query_mode, ConsumeQueryMode::Contract);
         assert_eq!(eff.on_error, ConsumeErrorMode::Lenient);
         assert_eq!(eff.max_depth, 8);
@@ -1910,8 +2200,249 @@ mod effective_config_tests {
         // be indistinguishable from the clap default, so config silently won.
         let mut c = cli();
         c.max_depth = Some(8);
-        let eff = EffectiveConsumeConfig::merge(&c, Some(&cfg()));
+        let eff = EffectiveConsumeConfig::merge(&c, Some(&cfg())).unwrap();
         assert_eq!(eff.max_depth, 8);
+    }
+
+    #[test]
+    fn config_source_never_overrides_explicit_cli_source() {
+        let cfg_source = ConsumeSourceKind::Rabbitmq {
+            amqp_url: None,
+            queue: Some("cfg-queue".to_string()),
+            exchange: None,
+            routing_key: None,
+            prefetch_count: None,
+        };
+        // Explicit CLI source wins; the other broker's fields stay unmerged.
+        let mut c = cli();
+        c.source = Some(ConsumeSourceType::Kafka);
+        apply_source_config(&mut c, &cfg_source);
+        assert_eq!(c.source, Some(ConsumeSourceType::Kafka));
+        assert_eq!(c.queue, None);
+        // No CLI source: config picks the source and fills its fields.
+        let mut c = cli();
+        apply_source_config(&mut c, &cfg_source);
+        assert_eq!(c.source, Some(ConsumeSourceType::Rabbitmq));
+        assert_eq!(c.queue.as_deref(), Some("cfg-queue"));
+        // Same source both sides: config fills gaps, CLI fields win.
+        let mut c = cli();
+        c.source = Some(ConsumeSourceType::Rabbitmq);
+        c.queue = Some("cli-queue".to_string());
+        apply_source_config(&mut c, &cfg_source);
+        assert_eq!(c.queue.as_deref(), Some("cli-queue"));
+    }
+
+    #[test]
+    fn invalid_config_mode_strings_fail_instead_of_falling_back() {
+        let mut bad = cfg();
+        bad.on_error = Some("strictt".to_string());
+        let err = EffectiveConsumeConfig::merge(&cli(), Some(&bad))
+            .err()
+            .expect("typo on_error must error, not become Lenient");
+        assert!(err.to_string().contains("on_error"), "{err}");
+
+        let mut bad = cfg();
+        bad.query_mode = Some("simpe".to_string());
+        let err = EffectiveConsumeConfig::merge(&cli(), Some(&bad))
+            .err()
+            .expect("typo query_mode must error, not become Contract");
+        assert!(err.to_string().contains("query_mode"), "{err}");
+    }
+
+    #[test]
+    fn zero_dedup_ttl_fails_instead_of_disabling_dedup() {
+        let mut c = cli();
+        c.dedup_ttl = Some(0);
+        let err = EffectiveConsumeConfig::merge(&c, None)
+            .err()
+            .expect("zero dedup_ttl must error");
+        assert!(err.to_string().contains("dedup_ttl"), "{err}");
+
+        let mut bad = cfg();
+        bad.dedup_ttl = Some(0);
+        assert!(EffectiveConsumeConfig::merge(&cli(), Some(&bad)).is_err());
+    }
+
+    #[test]
+    fn dedup_ttl_without_idempotent_fails_instead_of_being_ignored() {
+        // CLI window, no --idempotent: no dedupe cache is ever built.
+        let mut c = cli();
+        c.dedup_ttl = Some(60);
+        let err = EffectiveConsumeConfig::merge(&c, None)
+            .err()
+            .expect("orphan dedup_ttl must error");
+        assert!(err.to_string().contains("--idempotent"), "{err}");
+
+        // Config window with idempotent explicitly off: same trap.
+        let mut bad = cfg();
+        bad.idempotent = Some(false);
+        assert!(EffectiveConsumeConfig::merge(&cli(), Some(&bad)).is_err());
+
+        // Config window, CLI --idempotent turns the cache on: fine.
+        let mut c = cli();
+        c.idempotent = true;
+        let eff = EffectiveConsumeConfig::merge(&c, Some(&bad)).unwrap();
+        assert!(eff.idempotent);
+        assert_eq!(eff.dedup_ttl, Some(60));
+    }
+
+    #[test]
+    fn sink_option_flags_without_their_sink_fail_instead_of_being_ignored() {
+        // Default stdout sink: every sink-option flag is an orphan.
+        let stdout = vec![ConsumeSinkKind::Stdout];
+        let mut c = cli();
+        c.index = Some("prod".to_string());
+        let err = validate_sink_option_orphans(&c, &stdout, None).unwrap_err();
+        assert!(err.to_string().contains("--index"), "{err}");
+
+        let mut c = cli();
+        c.ttl = Some(60);
+        assert!(validate_sink_option_orphans(&c, &stdout, None).is_err());
+
+        let mut c = cli();
+        c.mutation = Some("sync_user".to_string());
+        assert!(validate_sink_option_orphans(&c, &stdout, None).is_err());
+
+        // Config vector_table with no postgres-vector sink: same trap.
+        let mut bad = cfg();
+        bad.vector_table = Some("embeddings".to_string());
+        assert!(validate_sink_option_orphans(&cli(), &stdout, Some(&bad)).is_err());
+
+        // Config ES sink carries its own index: CLI --index still orphan.
+        let cfg_es = vec![ConsumeSinkKind::Elasticsearch {
+            url: "http://localhost:9200".to_string(),
+            index: "cfg-index".to_string(),
+            id_field: None,
+        }];
+        let mut c = cli();
+        c.index = Some("prod".to_string());
+        assert!(validate_sink_option_orphans(&c, &cfg_es, None).is_err());
+
+        // Consumed combinations pass: CLI ES + --index/--id-field,
+        // config postgres-vector + --vector-table/--id-field,
+        // config graphql-mutate + --mutation, CLI kv + --ttl.
+        let mut c = cli();
+        c.sink = vec![ConsumeSinkType::Elasticsearch];
+        c.index = Some("prod".to_string());
+        c.id_field = Some("id".to_string());
+        let kinds = resolve_sink_kinds(&c, None);
+        validate_sink_option_orphans(&c, &kinds, None).unwrap();
+
+        let mut c = cli();
+        c.vector_table = Some("embeddings".to_string());
+        c.id_field = Some("id".to_string());
+        let kinds = vec![ConsumeSinkKind::PostgresVector { table: None }];
+        validate_sink_option_orphans(&c, &kinds, None).unwrap();
+
+        let mut c = cli();
+        c.mutation = Some("sync_user".to_string());
+        let kinds = vec![ConsumeSinkKind::GraphqlMutate {
+            mutation: None,
+            target_url: None,
+        }];
+        validate_sink_option_orphans(&c, &kinds, None).unwrap();
+
+        let mut c = cli();
+        c.sink = vec![ConsumeSinkType::Kv];
+        c.ttl = Some(60);
+        let kinds = resolve_sink_kinds(&c, None);
+        validate_sink_option_orphans(&c, &kinds, None).unwrap();
+    }
+
+    #[test]
+    fn source_option_flags_for_another_source_fail_instead_of_being_ignored() {
+        // Default rabbitmq source: kafka/nats options are orphans.
+        let mut c = cli();
+        c.topic = Some("prod".to_string());
+        let err = validate_source_option_orphans(&c).unwrap_err();
+        assert!(err.to_string().contains("--topic"), "{err}");
+
+        let mut c = cli();
+        c.nats_create_stream = true;
+        assert!(validate_source_option_orphans(&c).is_err());
+
+        // Explicit kafka: rabbitmq queue/prefetch are orphans.
+        let mut c = cli();
+        c.source = Some(ConsumeSourceType::Kafka);
+        c.queue = Some("prod".to_string());
+        let err = validate_source_option_orphans(&c).unwrap_err();
+        assert!(err.to_string().contains("--queue"), "{err}");
+
+        let mut c = cli();
+        c.source = Some(ConsumeSourceType::Nats);
+        c.prefetch_count = Some(10);
+        assert!(validate_source_option_orphans(&c).is_err());
+
+        // Matching combinations pass, including config-merged fields
+        // for the resolved source and ambient env-backed URLs.
+        let mut c = cli();
+        c.queue = Some("prod".to_string());
+        c.prefetch_count = Some(10);
+        c.brokers = Some("localhost:9092".to_string());
+        validate_source_option_orphans(&c).unwrap();
+
+        let mut c = cli();
+        c.source = Some(ConsumeSourceType::Kafka);
+        c.topic = Some("prod".to_string());
+        c.group_id = Some("g1".to_string());
+        validate_source_option_orphans(&c).unwrap();
+
+        let mut c = cli();
+        c.source = Some(ConsumeSourceType::Nats);
+        c.nats_stream = Some("prod".to_string());
+        c.nats_create_stream = true;
+        validate_source_option_orphans(&c).unwrap();
+    }
+
+    #[test]
+    fn zero_max_depth_fails_at_startup() {
+        let mut c = cli();
+        c.max_depth = Some(0);
+        let err = EffectiveConsumeConfig::merge(&c, None)
+            .err()
+            .expect("zero max_depth must error");
+        assert!(err.to_string().contains("max_depth"), "{err}");
+
+        let mut bad = cfg();
+        bad.max_depth = Some(0);
+        assert!(EffectiveConsumeConfig::merge(&cli(), Some(&bad)).is_err());
+    }
+
+    #[test]
+    fn empty_source_names_fail_at_startup() {
+        // `--queue ''` would declare a broker-named random queue and
+        // consume that: healthy-looking, receives nothing.
+        for flag in [
+            "queue",
+            "exchange",
+            "topic",
+            "group_id",
+            "nats_stream",
+            "nats_subject",
+            "nats_consumer",
+        ] {
+            let mut c = cli();
+            match flag {
+                "queue" => c.queue = Some(String::new()),
+                "exchange" => c.exchange = Some(String::new()),
+                "topic" => c.topic = Some(String::new()),
+                "group_id" => c.group_id = Some(String::new()),
+                "nats_stream" => c.nats_stream = Some(String::new()),
+                "nats_subject" => c.nats_subject = Some(String::new()),
+                _ => c.nats_consumer = Some(String::new()),
+            }
+            let err = EffectiveConsumeConfig::merge(&c, None)
+                .err()
+                .unwrap_or_else(|| panic!("empty {flag} must error"));
+            assert!(
+                err.to_string().contains("must not be empty"),
+                "{flag}: {err}"
+            );
+        }
+        // An empty routing key is a valid AMQP binding key.
+        let mut c = cli();
+        c.routing_key = Some(String::new());
+        assert!(EffectiveConsumeConfig::merge(&c, None).is_ok());
     }
 }
 
@@ -1981,6 +2512,30 @@ mod sink_resolution_tests {
                 target_url: Some("postgres://dbb".to_string()),
             }]
         );
+    }
+
+    #[cfg(feature = "webhook")]
+    #[test]
+    fn consume_webhook_config_headers_parse_and_reject_silent_drops() {
+        let ok = parse_consume_webhook_headers(&Some(vec!["Authorization=Bearer x".to_string()]))
+            .unwrap();
+        assert_eq!(
+            ok.get("Authorization").map(String::as_str),
+            Some("Bearer x")
+        );
+        assert!(parse_consume_webhook_headers(&None).unwrap().is_empty());
+        // Malformed entry: fails, and never echoes the entry (bare secret).
+        let err = parse_consume_webhook_headers(&Some(vec!["bare-secret".to_string()]))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("bare-secret"), "{err}");
+        // Exact and case-variant duplicates both fail.
+        for dup in [
+            vec!["Authorization=a".to_string(), "Authorization=b".to_string()],
+            vec!["Authorization=a".to_string(), "authorization=b".to_string()],
+        ] {
+            assert!(parse_consume_webhook_headers(&Some(dup)).is_err());
+        }
     }
 
     fn fanout_kinds() -> Vec<ConsumeSinkKind> {
@@ -2093,6 +2648,29 @@ mod embed_config_tests {
     }
 
     #[test]
+    fn unsatisfiable_embed_dim_fails_fast() {
+        for dim in [0, MAX_EMBEDDING_DIM + 1] {
+            let mut c = cli();
+            c.embed_url = Some("http://localhost:11434".to_string());
+            c.embed_model = Some("bge-m3".to_string());
+            c.embed_dim = Some(dim);
+            let err = EffectiveEmbedConfig::resolve(&c, None)
+                .err()
+                .expect("unsatisfiable dim must error");
+            assert!(err.to_string().contains("embed-dim"), "{err}");
+        }
+        // Config-supplied dim is validated the same way.
+        let mut cfg = cfg();
+        cfg.embed = Some(EmbedConfig {
+            url: Some("http://ollama:11434".to_string()),
+            model: Some("bge-m3".to_string()),
+            dim: Some(0),
+            ..EmbedConfig::default()
+        });
+        assert!(EffectiveEmbedConfig::resolve(&cli(), Some(&cfg)).is_err());
+    }
+
+    #[test]
     fn url_without_model_fails_fast() {
         let mut c = cli();
         c.embed_url = Some("http://localhost:11434".to_string());
@@ -2107,6 +2685,28 @@ mod embed_config_tests {
             ..EmbedConfig::default()
         });
         assert!(EffectiveEmbedConfig::resolve(&cli(), Some(&cfg)).is_err());
+    }
+
+    #[test]
+    fn empty_embed_values_fail_fast_instead_of_embedding_nothing() {
+        // Empty template/field would embed the same empty text for
+        // every document; empty output field writes under "".
+        for mutate in [
+            (|c: &mut ConsumeArgs| c.embed_template = Some(String::new())) as fn(&mut ConsumeArgs),
+            |c: &mut ConsumeArgs| c.embed_field = Some(String::new()),
+            |c: &mut ConsumeArgs| c.embed_output_field = Some(" ".to_string()),
+            |c: &mut ConsumeArgs| c.embed_model = Some(String::new()),
+            |c: &mut ConsumeArgs| c.embed_url = Some(String::new()),
+        ] {
+            let mut c = cli();
+            c.embed_url = Some("http://localhost:11434".to_string());
+            c.embed_model = Some("bge-m3".to_string());
+            mutate(&mut c);
+            let err = EffectiveEmbedConfig::resolve(&c, None)
+                .err()
+                .expect("empty embed value must error");
+            assert!(err.to_string().contains("must not be empty"), "{err}");
+        }
     }
 
     #[test]

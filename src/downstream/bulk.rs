@@ -18,6 +18,9 @@ pub struct BulkBuffer {
     max_items: usize,
 }
 
+/// Cap on the item Vec's initial allocation; see `BulkBuffer::new`.
+const MAX_PREALLOC_ITEMS: usize = 1024;
+
 struct Inner {
     items: Vec<BulkItem>,
 }
@@ -39,7 +42,13 @@ impl BulkBuffer {
     pub fn new(client: reqwest::Client, es_url: String, max_items: usize) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
-                items: Vec::with_capacity(max_items),
+                // `max_items` is operator-controlled (`--es-batch-size`);
+                // it is a flush threshold, not an allocation request.
+                // Preallocating it verbatim lets a typo abort the process
+                // on a multi-gigabyte allocation before any document
+                // arrives, so cap the hint — the Vec still grows to the
+                // threshold as items actually enqueue.
+                items: Vec::with_capacity(max_items.min(MAX_PREALLOC_ITEMS)),
             }),
             flush_lock: Mutex::new(()),
             client,
@@ -604,6 +613,20 @@ mod tests {
                 "{text} must fall back"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn huge_max_items_does_not_preallocate() {
+        // Regression: `--es-batch-size` flowed straight into
+        // `Vec::with_capacity`, so an absurd value aborted the process
+        // allocating instead of merely raising the flush threshold.
+        let buffer = BulkBuffer::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1:1".to_string(),
+            usize::MAX,
+        );
+        assert_eq!(buffer.max_items, usize::MAX);
+        assert!(buffer.inner.lock().await.items.capacity() <= MAX_PREALLOC_ITEMS);
     }
 
     #[tokio::test]

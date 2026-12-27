@@ -198,8 +198,10 @@ pub struct ReplayNatsArgs {
     /// Create the JetStream stream capturing the subject if missing.
     #[arg(long)]
     pub create_stream: bool,
-    #[arg(long, default_value = "pgx-events")]
-    pub stream: String,
+    /// JetStream stream capturing the subject (used with
+    /// --create-stream; default: pgx-events).
+    #[arg(long)]
+    pub stream: Option<String>,
 }
 
 #[cfg(feature = "elasticsearch")]
@@ -244,6 +246,12 @@ pub struct PurgeArgs {
 }
 
 pub async fn run(args: DlqArgs, cfg: Option<&DlqConfig>) -> Result<()> {
+    if args.path.as_deref() == Some(std::path::Path::new("")) {
+        anyhow::bail!(
+            "invalid --path: must not be empty (check for an unset env var; \
+             omit --path for the configured/default DLQ file)"
+        );
+    }
     let path = args
         .path
         .clone()
@@ -268,7 +276,87 @@ pub async fn run(args: DlqArgs, cfg: Option<&DlqConfig>) -> Result<()> {
     }
 }
 
+/// `--limit 0` selects nothing: list would show a count with no records
+/// and replay would print "Nothing to replay" and exit 0 over a non-empty
+/// DLQ, which scripts read as success. Omit `--limit` for "all".
+fn validate_limit(limit: Option<usize>) -> Result<()> {
+    if limit == Some(0) {
+        anyhow::bail!("--limit must be at least 1 (omit --limit to select all records)");
+    }
+    Ok(())
+}
+
+/// An empty `--id` (unset env var expanded into the flag) matches no
+/// record; name the flag instead of reporting a missing record.
+fn validate_id(id: Option<&str>) -> Result<()> {
+    crate::utils::validate_destination_name("--id", id)
+}
+
+/// Empty replay destination names/URLs fail before connecting (and
+/// before the empty-DLQ early return): `--exchange ''` is AMQP's
+/// default exchange, silently rerouting replayed records to the
+/// queue named by the routing key; the rest fail only after
+/// connecting, or report "Nothing to replay" exit 0 over a
+/// misconfigured sink. An empty `--routing-key` stays legal AMQP,
+/// matching replicate/listen.
+fn validate_replay_sink(sink: Option<&ReplaySink>) -> Result<()> {
+    use crate::utils::validate_destination_name as v;
+    match sink {
+        None | Some(ReplaySink::Stdout) => {}
+        #[cfg(feature = "webhook")]
+        Some(ReplaySink::Webhook(a)) => v("--url", Some(&a.url))?,
+        Some(ReplaySink::Shell(a)) => {
+            crate::downstream::delivery::shell::validate_shell_command(&a.command)?;
+        }
+        #[cfg(feature = "rabbitmq")]
+        Some(ReplaySink::Rabbitmq(a)) => {
+            v("--amqp-url", Some(&a.amqp_url))?;
+            v("--exchange", Some(&a.exchange))?;
+        }
+        #[cfg(feature = "kafka")]
+        Some(ReplaySink::Kafka(a)) => {
+            v("--brokers", Some(&a.brokers))?;
+            v("--topic", Some(&a.topic))?;
+        }
+        #[cfg(feature = "nats")]
+        Some(ReplaySink::Nats(a)) => {
+            v("--nats-url", Some(&a.nats_url))?;
+            v("--subject", Some(&a.subject))?;
+            v("--stream", a.stream.as_deref())?;
+            if a.stream.is_some() && !a.create_stream {
+                anyhow::bail!(
+                    "--stream has no effect without --create-stream: \
+                     publishing goes to the subject, and the stream name is only \
+                     used when provisioning it. Add --create-stream or drop --stream"
+                );
+            }
+        }
+        #[cfg(feature = "elasticsearch")]
+        Some(ReplaySink::Elasticsearch(a)) => {
+            v("--es-url", Some(&a.es_url))?;
+            v("--index", Some(&a.index))?;
+        }
+        Some(ReplaySink::Postgres(a)) => {
+            v("--target-url", Some(&a.target_url))?;
+            crate::commands::replicate::parse_schema_map(&a.schema_map)?;
+        }
+        #[cfg(feature = "parquet")]
+        Some(ReplaySink::Parquet(a)) => {
+            v("--output-dir", Some(&a.output_dir))?;
+            crate::utils::validate_parquet_compression(&a.compression)?;
+        }
+        #[cfg(feature = "iceberg")]
+        Some(ReplaySink::Iceberg(a)) => {
+            v("--warehouse-path", Some(&a.warehouse_path))?;
+            v("--namespace", Some(&a.namespace))?;
+            crate::utils::validate_parquet_compression(&a.compression)?;
+        }
+    }
+    Ok(())
+}
+
 fn list(store: &DlqStore, args: &ListArgs) -> Result<()> {
+    validate_limit(args.limit)?;
     // Index only (summaries + offsets): listing a huge DLQ must not load
     // every payload. JSON output loads just the shown records.
     let (entries, corrupt) = store.index()?;
@@ -314,6 +402,7 @@ fn list(store: &DlqStore, args: &ListArgs) -> Result<()> {
 }
 
 fn purge(store: &DlqStore, args: &PurgeArgs) -> Result<()> {
+    validate_id(args.id.as_deref())?;
     match &args.id {
         Some(id) => {
             let (entries, _) = store.index()?;
@@ -339,16 +428,36 @@ fn purge(store: &DlqStore, args: &PurgeArgs) -> Result<()> {
 }
 
 async fn replay(store: &Arc<DlqStore>, args: &ReplayArgs) -> Result<()> {
+    validate_limit(args.limit)?;
+    // Validate sink options before the empty-DLQ early return: a typo'd
+    // --compression must fail even when there is nothing to replay,
+    // or scripts read exit 0 as "replay configured correctly".
+    validate_id(args.id.as_deref())?;
+    validate_replay_sink(args.sink.as_ref())?;
     let policy = RetryPolicy {
         max_retries: args.max_retries.unwrap_or(3),
         base_ms: args.retry_base_ms.unwrap_or(500),
         max_ms: args.retry_max_ms.unwrap_or(30_000),
     };
+    crate::utils::backoff::validate(
+        policy.base_ms,
+        policy.max_ms,
+        "--retry-base-ms",
+        "--retry-max-ms",
+    )?;
     // Select from the index, then load only the selected payloads:
     // `--id` / `--limit` replay of a huge DLQ stays bounded.
     let (entries, corrupt) = store.index()?;
     if corrupt > 0 {
         warn!(corrupt, "Skipped corrupt DLQ lines during replay");
+    }
+    // An explicit --id that matches nothing is an operator error (typo,
+    // already replayed/purged), not a successful no-op: scripts must not
+    // read exit 0 as "that record was replayed". Same contract as purge.
+    if let Some(id) = &args.id {
+        if !entries.iter().any(|r| &r.id == id) {
+            anyhow::bail!("No DLQ record with id {id}");
+        }
     }
     let selected: Vec<DlqRecord> = entries
         .iter()
@@ -470,12 +579,12 @@ async fn prepare_batch_replay_sink(
         Some(ReplaySink::Parquet(a)) => Some(Arc::new(
             crate::commands::replicate::ParquetSink::new(
                 &crate::commands::replicate::ParquetArgs {
-                    output_dir: a.output_dir.clone(),
-                    max_rows: usize::MAX,
-                    flush_interval: 3600,
-                    compression: a.compression.clone(),
+                    output_dir: Some(a.output_dir.clone()),
+                    max_rows: Some(usize::MAX),
+                    flush_interval: Some(3600),
+                    compression: Some(a.compression.clone()),
                 },
-            )
+            )?
             .with_max_buffer_bytes(usize::MAX),
         )
             as Arc<dyn crate::commands::replicate::WalSink>),
@@ -486,11 +595,11 @@ async fn prepare_batch_replay_sink(
             Some(Arc::new(
                 crate::commands::replicate::IcebergSink::new(
                     &crate::commands::replicate::IcebergArgs {
-                        warehouse_path: a.warehouse_path.clone(),
-                        namespace: a.namespace.clone(),
-                        max_rows: usize::MAX,
-                        flush_interval: 3600,
-                        compression: a.compression.clone(),
+                        warehouse_path: Some(a.warehouse_path.clone()),
+                        namespace: Some(a.namespace.clone()),
+                        max_rows: Some(usize::MAX),
+                        flush_interval: Some(3600),
+                        compression: Some(a.compression.clone()),
                     },
                 )
                 .await?
@@ -678,8 +787,28 @@ async fn prepare_replay_sink(sink: Option<&ReplaySink>) -> Result<PreparedSink> 
         None => PreparedSink::Original,
         Some(ReplaySink::Stdout) => PreparedSink::Stdout,
         #[cfg(feature = "webhook")]
-        Some(ReplaySink::Webhook(a)) => PreparedSink::Webhook(a.clone()),
-        Some(ReplaySink::Shell(a)) => PreparedSink::Shell(a.clone()),
+        Some(ReplaySink::Webhook(a)) => {
+            let headers: std::collections::HashMap<String, String> =
+                a.headers.iter().cloned().collect();
+            crate::downstream::delivery::webhook::validate_headers(&headers)?;
+            PreparedSink::Webhook(a.clone())
+        }
+        Some(ReplaySink::Shell(a)) => {
+            crate::downstream::delivery::shell::validate_shell_command(&a.command)?;
+            crate::downstream::delivery::shell::validate_shell_envs(
+                &a.envs,
+                &[
+                    "PGX_PAYLOAD",
+                    "PGX_DLQ_ID",
+                    "PGX_SOURCE",
+                    "PGX_SINK_KIND",
+                    "PGX_CHANNEL",
+                    "PGX_TOPIC",
+                    "PGX_LSN",
+                ],
+            )?;
+            PreparedSink::Shell(a.clone())
+        }
         #[cfg(feature = "rabbitmq")]
         Some(ReplaySink::Rabbitmq(a)) => {
             let client =
@@ -700,7 +829,9 @@ async fn prepare_replay_sink(sink: Option<&ReplaySink>) -> Result<PreparedSink> 
         Some(ReplaySink::Nats(a)) => {
             let client = crate::downstream::delivery::nats::Nats::connect(&a.nats_url).await?;
             if a.create_stream {
-                client.ensure_stream(&a.stream, &a.subject).await?;
+                client
+                    .ensure_stream(a.stream.as_deref().unwrap_or("pgx-events"), &a.subject)
+                    .await?;
             }
             PreparedSink::Nats {
                 client: Box::new(client),
@@ -724,8 +855,8 @@ async fn prepare_replay_sink(sink: Option<&ReplaySink>) -> Result<PreparedSink> 
             let args = crate::commands::replicate::PostgresArgs {
                 target_url: Some(a.target_url.clone()),
                 schema_map: a.schema_map.clone(),
-                batch_size: 1,
-                on_conflict: a.on_conflict,
+                batch_size: Some(1),
+                on_conflict: Some(a.on_conflict),
             };
             PreparedSink::Postgres(Box::new(tokio::sync::Mutex::new(
                 crate::commands::replicate::PostgresApplier::connect(&args).await?,
@@ -995,6 +1126,48 @@ mod tests {
         assert_eq!(records[0].replay_attempts, 1);
         assert!(records[0].last_error.contains("still down"));
         assert_eq!(records[0].idempotency_key.as_deref(), Some("msg-42"));
+    }
+
+    /// `replay --id <missing>` must fail loudly (exit 1 via main), not
+    /// print "Nothing to replay" and exit 0 — a typo'd id in a script
+    /// would otherwise read as a successful replay. Purge --id already
+    /// behaves this way. An empty DLQ without --id stays a clean no-op.
+    #[tokio::test]
+    async fn replay_with_unknown_id_fails_instead_of_silent_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DlqStore::new(dir.path().join("dlq.jsonl")));
+        let record = DlqRecord::new("consume", "webhook", json!({"a": 1}), 4, "down");
+        store.append(&record).unwrap();
+
+        let args = |id: Option<String>| ReplayArgs {
+            id,
+            limit: None,
+            max_retries: Some(0),
+            retry_base_ms: Some(1),
+            retry_max_ms: Some(1),
+            sink: Some(ReplaySink::Stdout),
+        };
+        let err = replay(&store, &args(Some("no-such-id".to_string())))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("No DLQ record with id no-such-id"));
+        // The real record is untouched by the failed lookup.
+        assert_eq!(store.list().unwrap().0.len(), 1);
+        // Known id replays (stdout sink) and clears the record.
+        replay(&store, &args(Some(record.id.clone())))
+            .await
+            .unwrap();
+        assert!(store.list().unwrap().0.is_empty());
+        // No --id on an empty DLQ is still a successful no-op.
+        replay(&store, &args(None)).await.unwrap();
+    }
+
+    #[test]
+    fn zero_limit_is_rejected_instead_of_silent_noop() {
+        let err = validate_limit(Some(0)).unwrap_err().to_string();
+        assert!(err.contains("--limit"), "{err}");
+        assert!(validate_limit(None).is_ok());
+        assert!(validate_limit(Some(1)).is_ok());
     }
 
     #[test]
@@ -1351,7 +1524,7 @@ mod tests {
             nats_url: url.clone(),
             subject,
             create_stream: true,
-            stream: stream.clone(),
+            stream: Some(stream.clone()),
         })))
         .await
         .unwrap();
@@ -1559,5 +1732,57 @@ mod tests {
             count_files(&warehouse) > 1,
             "iceberg data file written besides dlq.jsonl"
         );
+    }
+
+    #[test]
+    fn empty_replay_destinations_fail_instead_of_rerouting() {
+        assert!(validate_id(Some("")).is_err());
+        assert!(validate_id(None).is_ok());
+        assert!(validate_id(Some("abc")).is_ok());
+        #[cfg(feature = "rabbitmq")]
+        {
+            let sink = ReplaySink::Rabbitmq(ReplayRabbitmqArgs {
+                amqp_url: "amqp://localhost".into(),
+                exchange: String::new(),
+                routing_key: "pgx.wal".into(),
+            });
+            let err = validate_replay_sink(Some(&sink)).unwrap_err();
+            assert!(err.to_string().contains("--exchange"), "{err}");
+            // Empty routing key is legal AMQP and stays allowed.
+            let sink = ReplaySink::Rabbitmq(ReplayRabbitmqArgs {
+                amqp_url: "amqp://localhost".into(),
+                exchange: "pgx".into(),
+                routing_key: String::new(),
+            });
+            assert!(validate_replay_sink(Some(&sink)).is_ok());
+        }
+        let sink = ReplaySink::Postgres(ReplayPostgresArgs {
+            target_url: String::new(),
+            schema_map: vec![],
+            on_conflict: crate::commands::replicate::OnConflict::DoNothing,
+        });
+        let err = validate_replay_sink(Some(&sink)).unwrap_err();
+        assert!(err.to_string().contains("--target-url"), "{err}");
+        #[cfg(feature = "nats")]
+        {
+            // --stream without --create-stream provisions nothing.
+            let sink = ReplaySink::Nats(ReplayNatsArgs {
+                nats_url: "nats://localhost:4222".into(),
+                subject: "pgx.wal".into(),
+                create_stream: false,
+                stream: Some("pgx-events".into()),
+            });
+            let err = validate_replay_sink(Some(&sink)).unwrap_err();
+            assert!(err.to_string().contains("--create-stream"), "{err}");
+            let sink = ReplaySink::Nats(ReplayNatsArgs {
+                nats_url: "nats://localhost:4222".into(),
+                subject: "pgx.wal".into(),
+                create_stream: true,
+                stream: Some("pgx-events".into()),
+            });
+            assert!(validate_replay_sink(Some(&sink)).is_ok());
+        }
+        assert!(validate_replay_sink(None).is_ok());
+        assert!(validate_replay_sink(Some(&ReplaySink::Stdout)).is_ok());
     }
 }

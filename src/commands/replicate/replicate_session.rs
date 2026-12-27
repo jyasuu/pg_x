@@ -3,7 +3,7 @@
 //! The source and the applier sit behind narrow traits so the whole loop is
 //! testable without a live Postgres, mirroring the consume session.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -544,6 +544,19 @@ impl ReplicateSession {
 // Filter helpers (table name, op)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// An empty `--table` entry can never match a real table (PostgreSQL
+/// identifiers are non-empty), so it would silently drop every event
+/// while the slot advances past them. Fail at startup instead; omit
+/// `--table` entirely to forward all published tables.
+pub(crate) fn validate_table_filters(filter: &[String]) -> Result<()> {
+    if filter.iter().any(|f| f.is_empty()) {
+        bail!(
+            "--table must not be empty (an empty entry matches no table and              would silently drop every event); omit --table to forward all              published tables"
+        );
+    }
+    Ok(())
+}
+
 fn table_matches(schema: &str, table: &str, filter: &[String]) -> bool {
     if filter.is_empty() {
         return true;
@@ -720,6 +733,17 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn empty_table_filter_fails_instead_of_dropping_everything() {
+        assert!(validate_table_filters(&[]).is_ok());
+        assert!(validate_table_filters(&["orders".into(), "public.users".into()]).is_ok());
+        let err = validate_table_filters(&["orders".into(), String::new()]).unwrap_err();
+        assert!(
+            err.to_string().contains("--table must not be empty"),
+            "{err}"
+        );
+    }
 
     struct FailingSink;
     #[async_trait::async_trait]

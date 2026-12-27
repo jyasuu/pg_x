@@ -96,7 +96,7 @@ impl DlqArgs {
     /// defaults. The DLQ is enabled by default: `listen` is otherwise
     /// at-most-once, so silently dropping failed events is the worse
     /// default. The file is only created on the first dead-lettered event.
-    pub fn resolve(&self, cfg: Option<&DlqConfig>) -> DlqSettings {
+    pub fn resolve(&self, cfg: Option<&DlqConfig>) -> Result<DlqSettings> {
         let retry = RetryPolicy {
             max_retries: self
                 .dlq_max_retries
@@ -111,11 +111,17 @@ impl DlqArgs {
                 .or(cfg.and_then(|c| c.retry_max_ms))
                 .unwrap_or(30_000),
         };
+        crate::utils::backoff::validate(
+            retry.base_ms,
+            retry.max_ms,
+            "--dlq-retry-base-ms",
+            "--dlq-retry-max-ms",
+        )?;
 
         let enabled = !self.disable_dlq && cfg.and_then(|c| c.enabled).unwrap_or(true);
         if !enabled {
             warn!("DLQ disabled — events whose sink delivery fails will not be persisted");
-            return DlqSettings { store: None, retry };
+            return Ok(DlqSettings { store: None, retry });
         }
 
         let path = self
@@ -127,17 +133,17 @@ impl DlqArgs {
             Some(path) => {
                 info!(dlq_path = %path.display(), max_retries = retry.max_retries,
                     "DLQ enabled (file created 0600 on first dead-lettered event)");
-                DlqSettings {
+                Ok(DlqSettings {
                     store: Some(Arc::new(DlqStore::new(path))),
                     retry,
-                }
+                })
             }
             None => {
                 warn!(
                     "DLQ enabled but no path could be resolved (no home directory); \
                        pass --dlq-path. Failed events will not be persisted"
                 );
-                DlqSettings { store: None, retry }
+                Ok(DlqSettings { store: None, retry })
             }
         }
     }

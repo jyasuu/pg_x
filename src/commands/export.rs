@@ -71,57 +71,83 @@ pub struct ExportArgs {
     #[arg(short = 'f', long, conflicts_with = "query")]
     pub file: Option<PathBuf>,
 
-    /// Output file path (default: ./export_<timestamp>.xlsx)
+    /// Output file path (default: ./export_<timestamp>.<format extension>)
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
 
     /// Output format
-    #[arg(short = 'm', long, value_enum, default_value = "excel")]
+    // Excel left the default feature set, so a hard-coded
+    // default_value = "excel" made every `pgx export` without -m
+    // fail clap validation (exit 2) on default/minimal builds.
+    #[cfg_attr(
+        feature = "excel",
+        arg(short = 'm', long, value_enum, default_value = "excel")
+    )]
+    #[cfg_attr(
+        not(feature = "excel"),
+        arg(short = 'm', long, value_enum, default_value = "csv")
+    )]
     pub format: OutputFormat,
 
-    /// Sheet name (Excel only)
-    #[arg(long, default_value = "Query Result")]
-    pub sheet: String,
+    /// Sheet name (Excel only; default: Query Result)
+    #[arg(long)]
+    pub sheet: Option<String>,
 
-    /// Freeze the header row (Excel only)
-    #[arg(long, default_value_t = true)]
-    pub freeze_header: bool,
+    // The Excel toggles are Option<bool> so an explicit flag for a
+    // non-Excel format is distinguishable from the default (orphan
+    // check in validate_export_names). A plain bool with
+    // default_value_t = true is a SetTrue flag that can never be
+    // turned off; `--freeze-header=false` now works, bare
+    // `--freeze-header` still means true, absent defaults to true.
+    /// Freeze the header row (Excel only; default: true)
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub freeze_header: Option<bool>,
 
-    /// Auto-fit column widths (Excel only)
-    #[arg(long, default_value_t = true)]
-    pub autofit: bool,
+    /// Auto-fit column widths (Excel only; default: true)
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub autofit: Option<bool>,
 
-    /// Apply alternating row colours (Excel only)
-    #[arg(long, default_value_t = true)]
-    pub stripe: bool,
+    /// Apply alternating row colours (Excel only; default: true)
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub stripe: Option<bool>,
 
     /// Max rows to export (0 = unlimited)
     #[arg(long, default_value_t = 0)]
     pub limit: usize,
 
-    /// Print progress bar
-    #[arg(long, default_value_t = true)]
+    /// Print progress bar (default: true; --progress=false disables)
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = true,
+        default_missing_value = "true"
+    )]
     pub progress: bool,
 
     #[cfg(feature = "iceberg")]
     #[arg(long)]
     pub iceberg_table: Option<String>,
 
+    /// Iceberg warehouse path (default: ./iceberg_warehouse)
     #[cfg(feature = "iceberg")]
-    #[arg(long, default_value = "./iceberg_warehouse")]
-    pub warehouse_path: String,
+    #[arg(long)]
+    pub warehouse_path: Option<String>,
 
+    /// Iceberg namespace (default: default)
     #[cfg(feature = "iceberg")]
-    #[arg(long, default_value = "default")]
-    pub namespace: String,
+    #[arg(long)]
+    pub namespace: Option<String>,
 
+    /// Iceberg write mode (default: create)
     #[cfg(feature = "iceberg")]
-    #[arg(long, value_enum, default_value_t = IcebergMode::Create)]
-    pub iceberg_mode: IcebergMode,
+    #[arg(long, value_enum)]
+    pub iceberg_mode: Option<IcebergMode>,
 
+    /// Iceberg compression (default: snappy)
     #[cfg(feature = "iceberg")]
-    #[arg(long, default_value = "snappy")]
-    pub compression: String,
+    #[arg(long)]
+    pub compression: Option<String>,
 
     // ── Sink: Elasticsearch ──
     #[cfg(feature = "elasticsearch")]
@@ -133,20 +159,23 @@ pub struct ExportArgs {
     #[cfg(feature = "elasticsearch")]
     #[arg(long)]
     pub id_field: Option<String>,
+    /// Elasticsearch bulk batch size (default: 500)
     #[cfg(feature = "elasticsearch")]
-    #[arg(long, default_value_t = 500)]
-    pub es_batch_size: usize,
+    #[arg(long)]
+    pub es_batch_size: Option<usize>,
 
     // ── Sink: RabbitMQ ──
     #[cfg(feature = "rabbitmq")]
     #[arg(long, env = "AMQP_URL")]
     pub amqp_url: Option<String>,
+    /// RabbitMQ exchange (default: pgx)
     #[cfg(feature = "rabbitmq")]
-    #[arg(long, default_value = "pgx")]
-    pub exchange: String,
+    #[arg(long)]
+    pub exchange: Option<String>,
+    /// RabbitMQ routing key (default: pgx.notify)
     #[cfg(feature = "rabbitmq")]
-    #[arg(long, default_value = "pgx.notify")]
-    pub routing_key: String,
+    #[arg(long)]
+    pub routing_key: Option<String>,
     #[cfg(feature = "rabbitmq")]
     #[arg(long)]
     pub event_type: Option<String>,
@@ -155,7 +184,18 @@ pub struct ExportArgs {
 pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
     // ── 1. Read query blocks ─────────────────────────────────────────────────
     let blocks = read_queries(&args)?;
+    ensure_blocks(&blocks)?;
+    validate_export_names(&args)?;
     let multi = blocks.len() > 1;
+    // CSV/JSON have no sheet concept: writing only results[0] would
+    // silently drop every later query in a multi-sheet .sql file.
+    // Fail before connecting, like the ES/RabbitMQ/Iceberg paths do.
+    if multi && matches!(args.format, OutputFormat::Csv | OutputFormat::Json) {
+        anyhow::bail!(
+            "CSV/JSON export supports only a single query ({} found); use Excel for multi-sheet files or split the .sql file",
+            blocks.len()
+        );
+    }
 
     for (i, block) in blocks.iter().enumerate() {
         if multi {
@@ -191,7 +231,7 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
             );
         }
         if rows.is_empty() {
-            match args.iceberg_mode {
+            match args.iceberg_mode.clone().unwrap_or(IcebergMode::Create) {
                 IcebergMode::Append => {
                     crate::println_or_exit!(
                         "  {} Query returned no rows — nothing to append",
@@ -213,10 +253,12 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
         export_to_iceberg(
             &rows,
             table_name,
-            &args.namespace,
-            &args.warehouse_path,
-            &args.iceberg_mode,
-            &args.compression,
+            args.namespace.as_deref().unwrap_or("default"),
+            args.warehouse_path
+                .as_deref()
+                .unwrap_or("./iceberg_warehouse"),
+            &args.iceberg_mode.clone().unwrap_or(IcebergMode::Create),
+            args.compression.as_deref().unwrap_or("snappy"),
         )
         .await?;
         crate::println_or_exit!(
@@ -287,7 +329,14 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
         }
 
         if rowset.rows.is_empty() {
+            // Keep the empty result: skipping it made a zero-row export
+            // exit 0 with no file at all (a script then reads yesterday's
+            // stale output as today's), and silently dropped the sheet
+            // from multi-sheet Excel files. The writers render it as
+            // `[]` (JSON), an empty/header-only file (CSV), or an empty
+            // sheet (Excel).
             crate::println_or_exit!("  {} «{}» — no rows returned", "⚠".yellow(), block.sheet);
+            results.push((block.sheet.clone(), rowset));
             continue;
         }
 
@@ -307,11 +356,6 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
         results.push((block.sheet.clone(), rowset));
     }
 
-    if results.is_empty() {
-        crate::println_or_exit!("{}", "No data returned — nothing to export.".yellow());
-        return Ok(());
-    }
-
     // ── 4. Output ────────────────────────────────────────────────────────────
     let out_path = resolve_output_path(&args)?;
 
@@ -322,9 +366,9 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
             write_excel(
                 &refs,
                 &out_path,
-                args.freeze_header,
-                args.autofit,
-                args.stripe,
+                args.freeze_header.unwrap_or(true),
+                args.autofit.unwrap_or(true),
+                args.stripe.unwrap_or(true),
             )?;
         }
         OutputFormat::Csv => {
@@ -358,18 +402,166 @@ pub async fn run(url: String, args: ExportArgs, use_tls: bool) -> Result<()> {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+/// An empty/comment-only .sql file parses to zero blocks; exporting
+/// that used to print "nothing to export" and exit 0 with no file.
+fn ensure_blocks(blocks: &[QueryBlock]) -> Result<()> {
+    if blocks.is_empty() {
+        anyhow::bail!("No queries found — the SQL input is empty");
+    }
+    // `--query ''` parses as one block with empty SQL, which
+    // PostgreSQL answers with no error and no rows: the export then
+    // wrote an empty file and exited 0.
+    for block in blocks {
+        crate::utils::validate_sql_not_empty(&block.sql)?;
+    }
+    Ok(())
+}
+
+/// Reject empty destination names for the chosen format before
+/// connecting: `--exchange ''` is AMQP's default exchange (publishes
+/// reroute to the queue named by the routing key), `--index ''` /
+/// `--iceberg-table ''` fail only after the query has run, and
+/// `--id-field ''` silently falls back to generated ids. Names for
+/// other formats are ignored, as before.
+fn validate_export_names(args: &ExportArgs) -> Result<()> {
+    // Format-specific flags for a format that was not selected used to
+    // be silently ignored: `export -m csv --index orders` wrote a CSV
+    // file while the operator believed rows went to Elasticsearch.
+    // Only flags with no env source are checked — ES_URL/AMQP_URL may
+    // be set globally for other commands and must not break file
+    // exports. Format-specific flags are Option (defaults live in
+    // help and at the use points) so an explicit value for an
+    // unselected format is distinguishable from the default:
+    // `export -m csv --exchange prod` wrote a CSV while the operator
+    // believed rows were published to that exchange.
+    // Excel-only flags likewise: `--sheet`/`--freeze-header` with
+    // -m csv named a worksheet that never exists. On builds without
+    // the excel feature there is no Excel format at all, so these
+    // flags are always orphans there.
+    #[cfg(feature = "excel")]
+    let excel_selected = matches!(args.format, OutputFormat::Excel);
+    #[cfg(not(feature = "excel"))]
+    let excel_selected = false;
+    if !excel_selected {
+        for (flag, set) in [
+            ("--sheet", args.sheet.is_some()),
+            ("--freeze-header", args.freeze_header.is_some()),
+            ("--autofit", args.autofit.is_some()),
+            ("--stripe", args.stripe.is_some()),
+        ] {
+            if set {
+                anyhow::bail!("{flag} only applies to -m excel; remove it or select that format");
+            }
+        }
+    }
+    #[cfg(feature = "elasticsearch")]
+    if !matches!(args.format, OutputFormat::Elasticsearch) {
+        for (flag, set) in [
+            ("--index", args.index.is_some()),
+            ("--id-field", args.id_field.is_some()),
+            ("--es-batch-size", args.es_batch_size.is_some()),
+        ] {
+            if set {
+                anyhow::bail!(
+                    "{flag} only applies to -m elasticsearch; remove it or select that format"
+                );
+            }
+        }
+    }
+    #[cfg(feature = "rabbitmq")]
+    if !matches!(args.format, OutputFormat::Rabbitmq) {
+        for (flag, set) in [
+            ("--event-type", args.event_type.is_some()),
+            ("--exchange", args.exchange.is_some()),
+            ("--routing-key", args.routing_key.is_some()),
+        ] {
+            if set {
+                anyhow::bail!(
+                    "{flag} only applies to -m rabbitmq; remove it or select that format"
+                );
+            }
+        }
+    }
+    #[cfg(feature = "iceberg")]
+    if !matches!(args.format, OutputFormat::Iceberg) {
+        for (flag, set) in [
+            ("--iceberg-table", args.iceberg_table.is_some()),
+            ("--warehouse-path", args.warehouse_path.is_some()),
+            ("--namespace", args.namespace.is_some()),
+            ("--iceberg-mode", args.iceberg_mode.is_some()),
+            ("--compression", args.compression.is_some()),
+        ] {
+            if set {
+                anyhow::bail!("{flag} only applies to -m iceberg; remove it or select that format");
+            }
+        }
+    }
+    // -o names a file; the sink formats never write one, so the path
+    // was silently dropped and no file appeared where expected.
+    let file_format = match args.format {
+        #[cfg(feature = "excel")]
+        OutputFormat::Excel => true,
+        OutputFormat::Csv | OutputFormat::Json => true,
+        #[cfg(feature = "elasticsearch")]
+        OutputFormat::Elasticsearch => false,
+        #[cfg(feature = "rabbitmq")]
+        OutputFormat::Rabbitmq => false,
+        #[cfg(feature = "iceberg")]
+        OutputFormat::Iceberg => false,
+    };
+    if !file_format && args.output.is_some() {
+        anyhow::bail!("-o/--output only applies to file formats (excel/csv/json); this format writes to its sink, not a file");
+    }
+    match args.format {
+        #[cfg(feature = "excel")]
+        OutputFormat::Excel => {
+            crate::utils::validate_destination_name("--sheet", args.sheet.as_deref())?
+        }
+        #[cfg(feature = "elasticsearch")]
+        OutputFormat::Elasticsearch => {
+            crate::utils::validate_destination_name("--index", args.index.as_deref())?;
+            crate::utils::validate_id_field(args.id_field.as_deref())?;
+            crate::utils::validate_batch_threshold(
+                "--es-batch-size",
+                args.es_batch_size.unwrap_or(500) as u64,
+            )?;
+        }
+        #[cfg(feature = "rabbitmq")]
+        OutputFormat::Rabbitmq => {
+            crate::utils::validate_destination_name("--exchange", args.exchange.as_deref())?;
+            crate::utils::validate_destination_name("--routing-key", args.routing_key.as_deref())?
+        }
+        #[cfg(feature = "iceberg")]
+        OutputFormat::Iceberg => {
+            crate::utils::validate_destination_name(
+                "--iceberg-table",
+                args.iceberg_table.as_deref(),
+            )?;
+            crate::utils::validate_destination_name("--namespace", args.namespace.as_deref())?;
+            crate::utils::validate_destination_name(
+                "--warehouse-path",
+                args.warehouse_path.as_deref(),
+            )?;
+            crate::utils::validate_destination_name("--compression", args.compression.as_deref())?;
+        }
+        OutputFormat::Csv | OutputFormat::Json => {}
+    }
+    Ok(())
+}
+
 /// Parse `--query` or `--file` into a list of `(sheet_name, sql)` blocks.
 fn read_queries(args: &ExportArgs) -> Result<Vec<QueryBlock>> {
+    let sheet = args.sheet.as_deref().unwrap_or("Query Result");
     if let Some(ref q) = args.query {
         return Ok(vec![QueryBlock {
-            sheet: args.sheet.clone(),
+            sheet: sheet.to_owned(),
             sql: q.clone(),
         }]);
     }
     if let Some(ref path) = args.file {
         let content = crate::utils::fs::read_text_capped(path, crate::utils::fs::OPERATOR_FILE_CAP)
             .with_context(|| format!("Cannot read SQL file: {}", path.display()))?;
-        return Ok(parse_sql_file(&content, &args.sheet));
+        return Ok(parse_sql_file(&content, sheet));
     }
     anyhow::bail!("Provide --query or --file");
 }
@@ -445,7 +637,7 @@ async fn export_to_elasticsearch(
         .to_string();
     let index = args.index.as_deref().unwrap_or("pgx");
     let client = crate::utils::tls::http_client(std::time::Duration::from_secs(30))?;
-    let bulk_buffer = BulkBuffer::new(client, es_url, args.es_batch_size);
+    let bulk_buffer = BulkBuffer::new(client, es_url, args.es_batch_size.unwrap_or(500));
 
     let mut indexed = 0usize;
     let mut truncated = false;
@@ -524,7 +716,9 @@ async fn export_to_rabbitmq(
         .as_deref()
         .unwrap_or("amqp://guest:guest@localhost:5672/%2F");
     let rabbitmq = Rabbitmq::connect(amqp_url).await?;
-    rabbitmq.declare_exchange(&args.exchange).await?;
+    let exchange = args.exchange.as_deref().unwrap_or("pgx");
+    let routing_key = args.routing_key.as_deref().unwrap_or("pgx.notify");
+    rabbitmq.declare_exchange(exchange).await?;
 
     let mut published = 0usize;
     let mut truncated = false;
@@ -546,9 +740,7 @@ async fn export_to_rabbitmq(
             None => serde_json::to_vec(&Value::Object(doc))?,
         };
 
-        rabbitmq
-            .publish(&args.exchange, &args.routing_key, &[], &body)
-            .await?;
+        rabbitmq.publish(exchange, routing_key, &[], &body).await?;
         published += 1;
     }
 
@@ -563,8 +755,8 @@ async fn export_to_rabbitmq(
         "  {} {} messages published to «{}» / {}{}",
         "✔ Published".green().bold(),
         published.to_string().yellow(),
-        args.exchange,
-        args.routing_key,
+        exchange,
+        routing_key,
         if truncated {
             format!(" (stopped at --limit {}; more rows exist)", args.limit)
         } else {
@@ -766,6 +958,7 @@ async fn export_to_iceberg(
     use parquet::basic::{Compression as ParquetCompression, ZstdLevel};
     use parquet::file::properties::WriterProperties;
 
+    crate::utils::validate_parquet_compression(compression)?;
     let num_rows = rows.len();
 
     // 1. Extract column names and PG types from the first row.
@@ -970,4 +1163,317 @@ fn resolve_output_path(args: &ExportArgs) -> Result<PathBuf> {
 
     let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
     Ok(PathBuf::from(format!("export_{ts}.{ext}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_sheet_sql_file_parses_all_blocks() {
+        // The CSV/JSON guard in run() keys off this count: a two-sheet
+        // file must be seen as multi so the second query is not
+        // silently dropped by the results[0] file writers.
+        let blocks = parse_sql_file(
+            "-- sheet: Users\nSELECT 1;\n-- sheet: Orders\nSELECT 2;\n",
+            "Query Result",
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].sheet, "Users");
+        assert_eq!(blocks[1].sheet, "Orders");
+    }
+
+    #[test]
+    fn empty_sql_input_is_an_error_not_a_silent_noop() {
+        // Zero blocks (empty/comment-only file) must fail loudly;
+        // a zero-row *result* is different — it is kept and written
+        // as an empty file/sheet by the writers.
+        assert!(ensure_blocks(&parse_sql_file("", "Sheet")).is_err());
+        assert!(ensure_blocks(&parse_sql_file("-- sheet: Empty\n", "Sheet")).is_err());
+        assert!(ensure_blocks(&parse_sql_file("SELECT 1;", "Sheet")).is_ok());
+        // `--query ''` is one block with empty SQL, not zero blocks.
+        let empty_query = vec![QueryBlock {
+            sheet: "Sheet".into(),
+            sql: "  ".into(),
+        }];
+        assert!(ensure_blocks(&empty_query).is_err());
+    }
+
+    #[test]
+    fn empty_export_destination_names_fail_before_connecting() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: ExportArgs,
+        }
+        let parse = |argv: &[&str]| Wrapper::try_parse_from(argv).unwrap().args;
+        // Default (file) format with no format-specific flags: fine.
+        assert!(validate_export_names(&parse(&["pgx-export", "-q", "SELECT 1"])).is_ok());
+        #[cfg(feature = "rabbitmq")]
+        {
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "rabbitmq",
+                "--exchange",
+                "",
+            ]);
+            let err = validate_export_names(&args).unwrap_err().to_string();
+            assert!(err.contains("--exchange"), "{err}");
+        }
+        #[cfg(feature = "elasticsearch")]
+        {
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "elasticsearch",
+                "--index",
+                "",
+            ]);
+            assert!(validate_export_names(&args).is_err());
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "elasticsearch",
+                "--id-field",
+                "",
+            ]);
+            assert!(validate_export_names(&args).is_err());
+            // Zero batch size flushes one _bulk request per document.
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "elasticsearch",
+                "--es-batch-size",
+                "0",
+            ]);
+            let err = validate_export_names(&args).unwrap_err().to_string();
+            assert!(err.contains("--es-batch-size"), "{err}");
+        }
+        #[cfg(feature = "iceberg")]
+        {
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "iceberg",
+                "--iceberg-table",
+                "",
+            ]);
+            assert!(validate_export_names(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn orphaned_format_flags_fail_instead_of_being_ignored() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: ExportArgs,
+        }
+        let parse = |argv: &[&str]| Wrapper::try_parse_from(argv).unwrap().args;
+        // Sink-format flag with a file format: rows would go to the
+        // file, not the sink the flag names.
+        #[cfg(feature = "elasticsearch")]
+        for flag in ["--index", "--id-field"] {
+            let args = parse(&["pgx-export", "-q", "SELECT 1", "-m", "csv", flag, "x"]);
+            let err = validate_export_names(&args).unwrap_err().to_string();
+            assert!(err.contains(flag), "{err}");
+            // Same flag with its own format: fine.
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "elasticsearch",
+                flag,
+                "x",
+            ]);
+            assert!(validate_export_names(&args).is_ok());
+        }
+        #[cfg(feature = "rabbitmq")]
+        {
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "csv",
+                "--event-type",
+                "x",
+            ]);
+            assert!(validate_export_names(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("--event-type"));
+        }
+        #[cfg(feature = "iceberg")]
+        {
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "csv",
+                "--iceberg-table",
+                "x",
+            ]);
+            assert!(validate_export_names(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("--iceberg-table"));
+        }
+        // Default-valued destination flags are Option now, so an
+        // explicit value for an unselected format is an orphan too.
+        #[cfg(feature = "elasticsearch")]
+        {
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "csv",
+                "--es-batch-size",
+                "10",
+            ]);
+            assert!(validate_export_names(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("--es-batch-size"));
+        }
+        #[cfg(feature = "rabbitmq")]
+        for flag in ["--exchange", "--routing-key"] {
+            let args = parse(&["pgx-export", "-q", "SELECT 1", "-m", "csv", flag, "prod"]);
+            assert!(validate_export_names(&args)
+                .unwrap_err()
+                .to_string()
+                .contains(flag));
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "rabbitmq",
+                flag,
+                "prod",
+            ]);
+            assert!(validate_export_names(&args).is_ok());
+        }
+        #[cfg(feature = "iceberg")]
+        for (flag, value) in [
+            ("--warehouse-path", "./wh"),
+            ("--namespace", "prod"),
+            ("--iceberg-mode", "append"),
+            ("--compression", "zstd"),
+        ] {
+            let args = parse(&["pgx-export", "-q", "SELECT 1", "-m", "csv", flag, value]);
+            assert!(validate_export_names(&args)
+                .unwrap_err()
+                .to_string()
+                .contains(flag));
+        }
+        // Excel-only flags with a non-Excel format name a worksheet
+        // that never exists; the toggles also used to be impossible
+        // to turn off (SetTrue with default true).
+        for argv_flag in [
+            vec!["--sheet", "Orders"],
+            vec!["--freeze-header=false"],
+            vec!["--autofit"],
+            vec!["--stripe=false"],
+        ] {
+            let flag = argv_flag[0].split('=').next().unwrap();
+            let mut argv = vec!["pgx-export", "-q", "SELECT 1", "-m", "csv"];
+            argv.extend(argv_flag);
+            let args = parse(&argv);
+            assert!(
+                validate_export_names(&args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(flag),
+                "{flag}"
+            );
+        }
+        #[cfg(feature = "excel")]
+        {
+            // Same flags with Excel: fine, and =false really parses.
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "excel",
+                "--sheet",
+                "Orders",
+                "--freeze-header=false",
+                "--autofit",
+            ]);
+            assert!(validate_export_names(&args).is_ok());
+            assert_eq!(args.freeze_header, Some(false));
+            assert_eq!(args.autofit, Some(true));
+            assert_eq!(args.stripe, None);
+        }
+        // --progress defaults on but can finally be turned off.
+        let args = parse(&["pgx-export", "-q", "SELECT 1", "-m", "csv"]);
+        assert!(args.progress);
+        let args = parse(&[
+            "pgx-export",
+            "-q",
+            "SELECT 1",
+            "-m",
+            "csv",
+            "--progress=false",
+        ]);
+        assert!(!args.progress);
+        // -o with a sink format: no file is ever written there.
+        #[cfg(feature = "elasticsearch")]
+        {
+            let args = parse(&[
+                "pgx-export",
+                "-q",
+                "SELECT 1",
+                "-m",
+                "elasticsearch",
+                "-o",
+                "out.csv",
+            ]);
+            assert!(validate_export_names(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("--output"));
+        }
+        // -o with a file format: fine.
+        let args = parse(&["pgx-export", "-q", "SELECT 1", "-m", "csv", "-o", "out.csv"]);
+        assert!(validate_export_names(&args).is_ok());
+    }
+
+    #[test]
+    fn export_without_format_flag_parses() {
+        // Regression: the default format must be a value this build
+        // actually offers. With excel out of the default features,
+        // default_value = "excel" made bare `pgx export -q ...`
+        // exit 2 before doing anything.
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: ExportArgs,
+        }
+        let parsed = Wrapper::try_parse_from(["pgx-export", "-q", "SELECT 1"])
+            .expect("export without -m must parse on every feature set");
+        #[cfg(feature = "excel")]
+        assert!(matches!(parsed.args.format, OutputFormat::Excel));
+        #[cfg(not(feature = "excel"))]
+        assert!(matches!(parsed.args.format, OutputFormat::Csv));
+    }
 }

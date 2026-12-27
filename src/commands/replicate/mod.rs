@@ -123,6 +123,7 @@ use crate::utils::session_loop::{self, ReconnectConfig, SessionExit};
 use crate::utils::signal::{parse_key_val, spawn_shutdown_watcher, until_shutdown};
 use crate::utils::{db, tls};
 
+pub(crate) use self::applier::parse_schema_map;
 pub(crate) use self::applier::PostgresApplier;
 #[cfg(test)]
 pub(crate) use self::applier::{statement_for, SchemaMap};
@@ -131,10 +132,15 @@ use self::filter::RowFilter;
 pub(crate) use self::iceberg::{IcebergArgs, IcebergSink};
 #[cfg(feature = "parquet")]
 pub(crate) use self::parquet::{ParquetArgs, ParquetSink};
-use self::replicate_session::{Applier, ReplicateSession, ReplicateSessionConfig};
-use self::sinks::build_fan_out_sink;
+use self::replicate_session::{
+    validate_table_filters, Applier, ReplicateSession, ReplicateSessionConfig,
+};
 #[cfg(any(feature = "parquet", feature = "iceberg"))]
 pub(crate) use self::sinks::WalSink;
+use self::sinks::{
+    build_fan_out_sink, parse_sink_string, validate_downstream_names, validate_replicate_sink_kind,
+    validate_sink_kind,
+};
 use self::transforms::ColumnTransforms;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -335,6 +341,41 @@ impl std::str::FromStr for OpFilter {
     }
 }
 
+/// Parse the config-file `ops` list strictly, like the CLI `--op`
+/// value-enum. Silently dropping an unrecognized entry would widen
+/// the filter the operator wrote — and if every entry was a typo
+/// (e.g. `ops = ["deletes"]`), the empty result means "forward all
+/// operations", the opposite of the intent.
+fn parse_config_ops(ops: &[String]) -> Result<Vec<OpFilter>> {
+    ops.iter()
+        .map(|o| {
+            o.parse::<OpFilter>()
+                .map_err(|e| anyhow::anyhow!("Invalid op filter in config: {e}"))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod config_ops_tests {
+    use super::*;
+
+    #[test]
+    fn config_ops_parse_strictly_instead_of_widening_the_filter() {
+        let valid: Vec<String> = vec!["insert".into(), "DELETE".into()];
+        assert_eq!(
+            parse_config_ops(&valid).unwrap(),
+            vec![OpFilter::Insert, OpFilter::Delete]
+        );
+        // A typo among valid entries must fail, not be dropped.
+        let mixed: Vec<String> = vec!["insert".into(), "deletes".into()];
+        let err = parse_config_ops(&mixed).unwrap_err().to_string();
+        assert!(err.contains("deletes"), "{err}");
+        // All-typo must fail too: an empty filter forwards everything.
+        let all_bad: Vec<String> = vec!["deletes".into()];
+        assert!(parse_config_ops(&all_bad).is_err());
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Downstream sub-commands
 // ─────────────────────────────────────────────────────────────────────────────
@@ -426,37 +467,41 @@ pub struct WebhookArgs {
 #[cfg(feature = "rabbitmq")]
 #[derive(Args)]
 pub struct RabbitmqArgs {
-    #[arg(
-        long,
-        env = "AMQP_URL",
-        default_value = "amqp://guest:guest@localhost:5672/%2F"
-    )]
-    pub amqp_url: String,
-    #[arg(long, default_value = "pgx")]
-    pub exchange: String,
-    #[arg(long, default_value = "pgx.wal")]
-    pub routing_key: String,
+    /// AMQP URL (default: amqp://guest:guest@localhost:5672/%2F).
+    #[arg(long, env = "AMQP_URL")]
+    pub amqp_url: Option<String>,
+    /// Exchange to publish to (default: pgx).
+    #[arg(long)]
+    pub exchange: Option<String>,
+    /// Routing key (default: pgx.wal).
+    #[arg(long)]
+    pub routing_key: Option<String>,
 }
 
 #[cfg(feature = "kafka")]
 #[derive(Args)]
 pub struct KafkaArgs {
-    #[arg(long, env = "KAFKA_BROKERS", default_value = "localhost:9092")]
-    pub brokers: String,
-    #[arg(long, default_value = "pgx-wal")]
-    pub topic: String,
+    /// Kafka brokers (default: localhost:9092).
+    #[arg(long, env = "KAFKA_BROKERS")]
+    pub brokers: Option<String>,
+    /// Topic to produce to (default: pgx-wal).
+    #[arg(long)]
+    pub topic: Option<String>,
 }
 
 #[cfg(feature = "nats")]
 #[derive(Args)]
 pub struct NatsArgs {
-    #[arg(long, env = "NATS_URL", default_value = "nats://localhost:4222")]
-    pub nats_url: String,
-    #[arg(long, default_value = "pgx.wal")]
-    pub nats_subject: String,
-    /// JetStream stream that captures the subject (used with --nats-create-stream).
-    #[arg(long, default_value = "pgx-events")]
-    pub nats_stream: String,
+    /// NATS URL (default: nats://localhost:4222).
+    #[arg(long, env = "NATS_URL")]
+    pub nats_url: Option<String>,
+    /// Subject to publish to (default: pgx.wal).
+    #[arg(long)]
+    pub nats_subject: Option<String>,
+    /// JetStream stream that captures the subject (used with
+    /// --nats-create-stream; default: pgx-events).
+    #[arg(long)]
+    pub nats_stream: Option<String>,
     /// Create the stream if it does not exist.
     #[arg(long)]
     pub nats_create_stream: bool,
@@ -465,11 +510,16 @@ pub struct NatsArgs {
 #[cfg(feature = "elasticsearch")]
 #[derive(Args)]
 pub struct ElasticsearchArgs {
-    #[arg(long, env = "ES_URL", default_value = "http://localhost:9200")]
-    pub es_url: String,
-    /// Index the WAL event documents land in.
-    #[arg(long, default_value = "pgx-wal")]
-    pub index: String,
+    /// Elasticsearch URL (default: http://localhost:9200).
+    #[arg(long, env = "ES_URL")]
+    pub es_url: Option<String>,
+    /// Index the WAL event documents land in (default: pgx-wal).
+    #[arg(long)]
+    pub index: Option<String>,
+    /// Event field to use as the document _id (default: the stable
+    /// event_id, so redelivery upserts instead of duplicating).
+    #[arg(long = "id-field")]
+    pub id_field: Option<String>,
 }
 
 /// What the PostgreSQL applier does when an INSERT hits a unique-index
@@ -512,44 +562,186 @@ pub struct PostgresArgs {
     #[arg(long = "schema-map")]
     pub schema_map: Vec<String>,
 
-    /// Target buffer pre-allocation per source transaction (statements).
-    /// Target transactions follow source WAL transaction boundaries, so this
-    /// only bounds memory, never splits a transaction.
-    #[arg(long, default_value = "1000")]
-    pub batch_size: u32,
+    /// Target buffer pre-allocation per source transaction (statements,
+    /// default: 1000). Target transactions follow source WAL transaction
+    /// boundaries, so this only bounds memory, never splits a transaction.
+    #[arg(long)]
+    pub batch_size: Option<u32>,
 
-    /// INSERT conflict behaviour on the target. `do-nothing` (default)
-    /// appends ON CONFLICT DO NOTHING so at-least-once redelivery of an
-    /// already-applied transaction is a no-op; `error` uses plain INSERTs
-    /// and fails the target transaction on any unique conflict.
-    #[arg(long = "on-conflict", value_enum, default_value_t = OnConflict::DoNothing)]
-    pub on_conflict: OnConflict,
+    /// INSERT conflict behaviour on the target (default: do-nothing).
+    /// `do-nothing` appends ON CONFLICT DO NOTHING so at-least-once
+    /// redelivery of an already-applied transaction is a no-op; `error`
+    /// uses plain INSERTs and fails the target transaction on any unique
+    /// conflict.
+    #[arg(long = "on-conflict", value_enum)]
+    pub on_conflict: Option<OnConflict>,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Parse a postgres:// URL into (host, port, user, password, database)
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn parse_postgres_url(url: &str) -> Result<(String, u16, String, String, String)> {
-    let parsed = url::Url::parse(url).with_context(|| {
-        format!(
-            "Invalid database URL: {}",
-            crate::utils::db::redact_url(url)
-        )
-    })?;
-
-    let host = parsed.host_str().unwrap_or("127.0.0.1").to_string();
-    let port = parsed.port().unwrap_or(5432);
-    let user = parsed.username().to_string();
-    let password = parsed.password().unwrap_or("").to_string();
-    let database = parsed.path().trim_start_matches('/').to_string();
-
-    Ok((host, port, user, password, database))
-}
+// Connection parts for the replication plane come from
+// `db::replication_parts`, derived from the same parsed config as the
+// management connection so the two planes cannot silently disagree
+// about host or credentials.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main entry point
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Merge config sink defaults into the CLI downstream subcommand.
+/// Explicit CLI flags (and env vars) win; config only fills gaps.
+/// Destination fields used to be overwritten unconditionally, so
+/// `replicate rabbitmq --exchange prod` with `exchange = "dev"` in
+/// config silently published to dev.
+fn merge_config_sink(
+    downstream: &mut ReplicateDownstreamCommand,
+    sink_cfg: &DownstreamSinkKind,
+) -> Result<()> {
+    // Options replicate cannot honour (mode=contract, ES schema_dir)
+    // must fail here, not be silently dropped by the merge below.
+    validate_sink_kind(sink_cfg, false)?;
+    match (downstream, sink_cfg) {
+        (ReplicateDownstreamCommand::Stdout(a), DownstreamSinkKind::Stdout { pretty: Some(p) }) => {
+            a.pretty |= *p;
+        }
+        (ReplicateDownstreamCommand::Stdout(_), DownstreamSinkKind::Stdout { pretty: None }) => {}
+        (ReplicateDownstreamCommand::Shell(a), DownstreamSinkKind::Shell { command, envs, .. }) => {
+            merge_opt(&mut a.command, &Some(command.clone()));
+            // Config envs used to be silently dropped, so the
+            // command ran without the variables it was
+            // configured with.
+            if a.envs.is_empty() {
+                if let Some(env_list) = envs {
+                    for e in env_list {
+                        let (k, v) = e.split_once('=').ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "invalid shell env in config: expected NAME=value (entry not shown: it may be a secret)"
+                                )
+                            })?;
+                        a.envs.push((k.to_string(), v.to_string()));
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "webhook")]
+        (
+            ReplicateDownstreamCommand::Webhook(a),
+            DownstreamSinkKind::Webhook { url, headers, .. },
+        ) => {
+            merge_opt(&mut a.url, &Some(url.clone()));
+            // Config headers (typically Authorization) used to
+            // be silently dropped on this path.
+            if a.headers.is_empty() {
+                if let Some(hdrs) = headers {
+                    for entry in hdrs {
+                        let (k, v) = entry.split_once('=').ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "invalid webhook header in config: expected Name=value (entry not shown: it may be a secret)"
+                                )
+                            })?;
+                        a.headers.push((k.to_string(), v.to_string()));
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "rabbitmq")]
+        (
+            ReplicateDownstreamCommand::Rabbitmq(a),
+            DownstreamSinkKind::Rabbitmq {
+                amqp_url,
+                exchange,
+                routing_key,
+                ..
+            },
+        ) => {
+            merge_opt(&mut a.amqp_url, amqp_url);
+            merge_opt(&mut a.exchange, exchange);
+            merge_opt(&mut a.routing_key, routing_key);
+        }
+        #[cfg(feature = "kafka")]
+        (
+            ReplicateDownstreamCommand::Kafka(a),
+            DownstreamSinkKind::Kafka { brokers, topic, .. },
+        ) => {
+            merge_opt(&mut a.brokers, brokers);
+            merge_opt(&mut a.topic, topic);
+        }
+        #[cfg(feature = "nats")]
+        (
+            ReplicateDownstreamCommand::Nats(a),
+            DownstreamSinkKind::Nats {
+                url,
+                subject,
+                stream,
+                create_stream,
+                ..
+            },
+        ) => {
+            // No arm existed: a config NATS sink was silently
+            // ignored and the CLI defaults were used instead.
+            merge_opt(&mut a.nats_url, url);
+            merge_opt(&mut a.nats_subject, subject);
+            merge_opt(&mut a.nats_stream, stream);
+            merge_bool(&mut a.nats_create_stream, *create_stream);
+        }
+        #[cfg(feature = "elasticsearch")]
+        (
+            ReplicateDownstreamCommand::Elasticsearch(a),
+            DownstreamSinkKind::Elasticsearch {
+                url,
+                index,
+                id_field,
+                ..
+            },
+        ) => {
+            merge_opt(&mut a.es_url, &Some(url.clone()));
+            merge_opt(&mut a.index, &Some(index.clone()));
+            merge_opt(&mut a.id_field, id_field);
+        }
+        #[cfg(feature = "parquet")]
+        (
+            ReplicateDownstreamCommand::Parquet(a),
+            DownstreamSinkKind::Parquet {
+                output_dir,
+                max_rows,
+                flush_interval,
+                compression,
+            },
+        ) => {
+            merge_opt(&mut a.output_dir, output_dir);
+            merge_opt(&mut a.max_rows, max_rows);
+            merge_opt(&mut a.flush_interval, flush_interval);
+            merge_opt(&mut a.compression, compression);
+        }
+        (
+            ReplicateDownstreamCommand::Postgres(a),
+            DownstreamSinkKind::Postgres {
+                target_url,
+                schema_map,
+                batch_size,
+                on_conflict,
+            },
+        ) => {
+            merge_opt(&mut a.target_url, &Some(target_url.clone()));
+            if a.schema_map.is_empty() {
+                if let Some(mappings) = schema_map {
+                    a.schema_map = mappings.clone();
+                }
+            }
+            merge_opt(&mut a.batch_size, batch_size);
+            if let Some(oc) = on_conflict {
+                // Parse (and reject typos) even when the CLI wins, so a
+                // bad config value never sits silently unvalidated.
+                let parsed = OnConflict::from_config_str(oc).with_context(|| {
+                    format!("Invalid on_conflict '{oc}' in config (expected do-nothing|error)")
+                })?;
+                if a.on_conflict.is_none() {
+                    a.on_conflict = Some(parsed);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 pub async fn run(
     base_url: String,
@@ -570,9 +762,7 @@ pub async fn run(
         merge_vec(&mut args.publications, &cfg.publications);
         merge_vec(&mut args.tables, &cfg.tables);
         if args.ops.is_empty() && !cfg.ops.is_empty() {
-            args.ops = cfg.ops.iter().filter_map(|o| {
-                o.parse().map_err(|_| tracing::warn!("Ignoring invalid op filter '{o}' in config (expected insert|update|delete|truncate)")).ok()
-            }).collect();
+            args.ops = parse_config_ops(&cfg.ops)?;
         }
         merge_bool(&mut args.temporary, cfg.temporary);
         merge_bool(&mut args.emit_txn_boundaries, cfg.emit_txn_boundaries);
@@ -604,98 +794,7 @@ pub async fn run(
 
         // Merge downstream sink defaults from config into CLI subcommand args.
         if let Some(sink_cfg) = &cfg.sink {
-            match (&mut args.downstream, sink_cfg) {
-                (
-                    ReplicateDownstreamCommand::Stdout(a),
-                    DownstreamSinkKind::Stdout { pretty: Some(p) },
-                ) => {
-                    a.pretty = *p;
-                }
-                (
-                    ReplicateDownstreamCommand::Stdout(_),
-                    DownstreamSinkKind::Stdout { pretty: None },
-                ) => {}
-                (
-                    ReplicateDownstreamCommand::Shell(a),
-                    DownstreamSinkKind::Shell { command, .. },
-                ) => {
-                    merge_opt(&mut a.command, &Some(command.clone()));
-                }
-                #[cfg(feature = "webhook")]
-                (
-                    ReplicateDownstreamCommand::Webhook(a),
-                    DownstreamSinkKind::Webhook { url, .. },
-                ) => {
-                    merge_opt(&mut a.url, &Some(url.clone()));
-                }
-                #[cfg(feature = "rabbitmq")]
-                (
-                    ReplicateDownstreamCommand::Rabbitmq(a),
-                    DownstreamSinkKind::Rabbitmq {
-                        amqp_url,
-                        exchange,
-                        routing_key,
-                        ..
-                    },
-                ) => {
-                    if let Some(u) = amqp_url {
-                        a.amqp_url = u.clone();
-                    }
-                    if let Some(e) = exchange {
-                        a.exchange = e.clone();
-                    }
-                    if let Some(r) = routing_key {
-                        a.routing_key = r.clone();
-                    }
-                }
-                #[cfg(feature = "kafka")]
-                (
-                    ReplicateDownstreamCommand::Kafka(a),
-                    DownstreamSinkKind::Kafka { brokers, topic, .. },
-                ) => {
-                    if let Some(b) = brokers {
-                        a.brokers = b.clone();
-                    }
-                    if let Some(t) = topic {
-                        a.topic = t.clone();
-                    }
-                }
-                #[cfg(feature = "elasticsearch")]
-                (
-                    ReplicateDownstreamCommand::Elasticsearch(a),
-                    DownstreamSinkKind::Elasticsearch { url, index, .. },
-                ) => {
-                    a.es_url = url.clone();
-                    a.index = index.clone();
-                }
-                (
-                    ReplicateDownstreamCommand::Postgres(a),
-                    DownstreamSinkKind::Postgres {
-                        target_url,
-                        schema_map,
-                        batch_size,
-                        on_conflict,
-                    },
-                ) => {
-                    merge_opt(&mut a.target_url, &Some(target_url.clone()));
-                    if a.schema_map.is_empty() {
-                        if let Some(mappings) = schema_map {
-                            a.schema_map = mappings.clone();
-                        }
-                    }
-                    if let Some(bs) = batch_size {
-                        a.batch_size = *bs;
-                    }
-                    if let Some(oc) = on_conflict {
-                        a.on_conflict = OnConflict::from_config_str(oc).with_context(|| {
-                            format!(
-                                "Invalid on_conflict '{oc}' in config (expected do-nothing|error)"
-                            )
-                        })?;
-                    }
-                }
-                _ => {}
-            }
+            merge_config_sink(&mut args.downstream, sink_cfg)?;
         }
 
         config_additional_sinks = cfg.additional_sinks.clone();
@@ -711,6 +810,16 @@ pub async fn run(
         }
     }
 
+    validate_table_filters(&args.tables)?;
+    validate_downstream_names(&args.downstream)?;
+    crate::utils::validate_destination_name("--slot", args.slot.as_deref())?;
+    for publication in &args.publications {
+        crate::utils::validate_destination_name("--publication", Some(publication))?;
+    }
+    #[cfg(feature = "elasticsearch")]
+    if let ReplicateDownstreamCommand::Elasticsearch(a) = &args.downstream {
+        crate::utils::validate_id_field(a.id_field.as_deref())?;
+    }
     if args.buffer_events == Some(0) {
         bail!("--buffer-events must be at least 1 (got 0)");
     }
@@ -728,8 +837,19 @@ pub async fn run(
         &args.rename,
         &args.mask_cols,
     )?;
+    transforms.validate_where_columns(&row_filter)?;
     if !transforms.is_empty() {
         info!("Column transforms active");
+    }
+
+    // Parse/validate fan-out sinks before connecting to PostgreSQL:
+    // a bad --sink (unknown param, mode=contract, ...) is an operator
+    // error that should fail at startup, not after slot setup.
+    for s in &args.additional_sinks {
+        validate_replicate_sink_kind(&parse_sink_string(s)?)?;
+    }
+    for kind in &config_additional_sinks {
+        validate_replicate_sink_kind(kind)?;
     }
 
     let slot_name = args.slot.clone().unwrap_or_else(|| "pgx_slot".to_string());
@@ -794,6 +914,11 @@ pub async fn run(
         ));
     }
     let slot_health_interval_secs = args.slot_health_interval_secs.unwrap_or(60);
+    slot_monitor::validate_slot_monitor(
+        slot_health_interval_secs,
+        args.max_retained_wal_bytes,
+        args.slot_auto_drop,
+    )?;
     let monitor_cfg = slot_monitor::SlotMonitorConfig {
         slot_name: slot_name.clone(),
         interval: std::time::Duration::from_secs(slot_health_interval_secs),
@@ -803,6 +928,18 @@ pub async fn run(
     let max_reconnect_attempts = args.max_reconnect_attempts.unwrap_or(0);
     let reconnect_base_ms = args.reconnect_base_ms.unwrap_or(1000);
     let reconnect_max_ms = args.reconnect_max_ms.unwrap_or(60000);
+    ReconnectConfig {
+        max_attempts: max_reconnect_attempts,
+        base_ms: reconnect_base_ms,
+        max_ms: reconnect_max_ms,
+    }
+    .validate()?;
+    // Resolve DLQ/retry before connecting anywhere: snapshot rows get
+    // the same retry/dead-letter treatment as streamed events, and an
+    // invalid retry policy must fail before any side effect.
+    let dlq = args.dlq.resolve(dlq_cfg)?;
+    let dlq_store = dlq.store;
+    let retry_policy = dlq.retry;
     let sink = build_fan_out_sink(&args, &config_additional_sinks).await?;
 
     // Ops endpoint (opt-in): bound before snapshot/streaming so liveness
@@ -831,7 +968,13 @@ pub async fn run(
     };
 
     // ── 1. Parse connection URL ───────────────────────────────────────────────
-    let (host, port, user, password, database) = parse_postgres_url(&base_url)?;
+    let db::ReplicationParts {
+        host,
+        port,
+        user,
+        password,
+        database,
+    } = db::replication_parts(&base_url)?;
 
     // ── 2. One-time control-plane setup ──────────────────────────────────────
     info!("Connecting to PostgreSQL…");
@@ -896,14 +1039,9 @@ pub async fn run(
         tokio::sync::Mutex::new(pg_applier.map(|a| Box::new(a) as Box<dyn Applier>)),
     );
 
-    // Resolve DLQ/retry up front: snapshot rows get the same
-    // retry/dead-letter treatment as streamed events.
-    let dlq = args.dlq.resolve(dlq_cfg);
-    let dlq_store = dlq.store;
     if let (Some(m), Some(store)) = (&metrics, &dlq_store) {
         m.set_dlq_store(store.clone());
     }
-    let retry_policy = dlq.retry;
 
     // Slot lifecycle (once, before the retry loop).
     if args.reset_slot {
@@ -1190,4 +1328,125 @@ pub async fn run(
 
     info!("Replication stream closed");
     Ok(())
+}
+
+#[cfg(test)]
+mod merge_config_sink_tests {
+    use super::*;
+
+    // Config sink values fill gaps only: an explicit CLI destination
+    // must never be silently rerouted by config (CLI wins, as
+    // documented). Covers a broker arm and the ES arm, whose config
+    // url/index are non-optional strings.
+    #[test]
+    fn config_sink_fills_gaps_but_never_overrides_cli() {
+        #[cfg(feature = "rabbitmq")]
+        {
+            let mut cmd = ReplicateDownstreamCommand::Rabbitmq(RabbitmqArgs {
+                amqp_url: None,
+                exchange: Some("prod".to_string()),
+                routing_key: None,
+            });
+            let cfg = DownstreamSinkKind::Rabbitmq {
+                amqp_url: Some("amqp://cfg".to_string()),
+                exchange: Some("dev".to_string()),
+                routing_key: Some("cfg.key".to_string()),
+                mode: None,
+            };
+            merge_config_sink(&mut cmd, &cfg).unwrap();
+            let ReplicateDownstreamCommand::Rabbitmq(a) = &cmd else {
+                panic!("variant changed");
+            };
+            assert_eq!(a.exchange.as_deref(), Some("prod"));
+            assert_eq!(a.amqp_url.as_deref(), Some("amqp://cfg"));
+            assert_eq!(a.routing_key.as_deref(), Some("cfg.key"));
+        }
+        #[cfg(feature = "elasticsearch")]
+        {
+            let mut cmd = ReplicateDownstreamCommand::Elasticsearch(ElasticsearchArgs {
+                es_url: Some("http://cli:9200".to_string()),
+                index: None,
+                id_field: None,
+            });
+            let cfg = DownstreamSinkKind::Elasticsearch {
+                url: "http://cfg:9200".to_string(),
+                index: "cfg-index".to_string(),
+                id_field: None,
+                schema_dir: None,
+            };
+            merge_config_sink(&mut cmd, &cfg).unwrap();
+            let ReplicateDownstreamCommand::Elasticsearch(a) = &cmd else {
+                panic!("variant changed");
+            };
+            assert_eq!(a.es_url.as_deref(), Some("http://cli:9200"));
+            assert_eq!(a.index.as_deref(), Some("cfg-index"));
+        }
+        // Postgres arm: explicit --on-conflict error / --batch-size
+        // must not be weakened by config; gaps still fill.
+        let mut cmd = ReplicateDownstreamCommand::Postgres(PostgresArgs {
+            target_url: None,
+            schema_map: Vec::new(),
+            batch_size: Some(7),
+            on_conflict: Some(OnConflict::Error),
+        });
+        let cfg = DownstreamSinkKind::Postgres {
+            target_url: "postgres://cfg".to_string(),
+            schema_map: None,
+            batch_size: Some(1000),
+            on_conflict: Some("do-nothing".to_string()),
+        };
+        merge_config_sink(&mut cmd, &cfg).unwrap();
+        let ReplicateDownstreamCommand::Postgres(a) = &cmd else {
+            panic!("variant changed");
+        };
+        assert_eq!(a.batch_size, Some(7));
+        assert_eq!(a.on_conflict, Some(OnConflict::Error));
+        assert_eq!(a.target_url.as_deref(), Some("postgres://cfg"));
+        // A typo'd config on_conflict fails even when CLI wins.
+        let cfg = DownstreamSinkKind::Postgres {
+            target_url: "postgres://cfg".to_string(),
+            schema_map: None,
+            batch_size: None,
+            on_conflict: Some("ignore".to_string()),
+        };
+        assert!(merge_config_sink(&mut cmd, &cfg).is_err());
+        // Parquet arm: explicit --output-dir/--max-rows must not be
+        // rerouted/resized by config; gaps still fill.
+        #[cfg(feature = "parquet")]
+        {
+            let mut cmd = ReplicateDownstreamCommand::Parquet(parquet::ParquetArgs {
+                output_dir: Some("./prod_archive".to_string()),
+                max_rows: Some(7),
+                flush_interval: None,
+                compression: None,
+            });
+            let cfg = DownstreamSinkKind::Parquet {
+                output_dir: Some("./dev_archive".to_string()),
+                max_rows: Some(100_000),
+                flush_interval: Some(60),
+                compression: Some("zstd".to_string()),
+            };
+            merge_config_sink(&mut cmd, &cfg).unwrap();
+            let ReplicateDownstreamCommand::Parquet(a) = &cmd else {
+                panic!("variant changed");
+            };
+            assert_eq!(a.output_dir.as_deref(), Some("./prod_archive"));
+            assert_eq!(a.max_rows, Some(7));
+            assert_eq!(a.flush_interval, Some(60));
+            assert_eq!(a.compression.as_deref(), Some("zstd"));
+        }
+        // --pretty with config pretty=false stays pretty.
+        let mut cmd = ReplicateDownstreamCommand::Stdout(StdoutArgs { pretty: true });
+        merge_config_sink(
+            &mut cmd,
+            &DownstreamSinkKind::Stdout {
+                pretty: Some(false),
+            },
+        )
+        .unwrap();
+        let ReplicateDownstreamCommand::Stdout(a) = &cmd else {
+            panic!("variant changed");
+        };
+        assert!(a.pretty);
+    }
 }

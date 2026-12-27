@@ -48,6 +48,28 @@ pub struct InfoArgs {
     pub settings: bool,
 }
 
+/// Size by OID, never by reconstructed name: `pg_indexes` has no
+/// `indexrelid` column (only schemaname/tablename/indexname/
+/// tablespace/indexdef), so the previous `pg_relation_size(indexrelid)`
+/// query failed on every server, and `pg_total_relation_size(
+/// schemaname||'.'||tablename)` misresolves names that need quoting
+/// (mixed case, spaces, dots). Joining pg_class gives the OID directly.
+const TABLES_SQL: &str = "SELECT n.nspname, c.relname, \
+     pg_size_pretty(pg_total_relation_size(c.oid)) \
+     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+     WHERE c.relkind IN ('r', 'p') \
+       AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
+     ORDER BY n.nspname, c.relname";
+
+const INDEXES_SQL: &str = "SELECT n.nspname, t.relname, i.relname, \
+     pg_size_pretty(pg_relation_size(i.oid)) \
+     FROM pg_index ix \
+     JOIN pg_class i ON i.oid = ix.indexrelid \
+     JOIN pg_class t ON t.oid = ix.indrelid \
+     JOIN pg_namespace n ON n.oid = t.relnamespace \
+     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
+     ORDER BY n.nspname, t.relname, i.relname";
+
 impl InfoArgs {
     /// The version line is opt-in like every other section, except
     /// that a bare `pgx info` (no section flags) still shows it
@@ -93,14 +115,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
 
     if args.tables {
         crate::println_or_exit!("\n{}", "── Tables ──".cyan().bold());
-        let rows = client
-            .query(
-                "SELECT schemaname, tablename, pg_size_pretty(pg_total_relation_size(schemaname||'.'||tablename)) \
-                 FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema') \
-                 ORDER BY schemaname, tablename",
-                &[],
-            )
-            .await?;
+        let rows = client.query(TABLES_SQL, &[]).await?;
         for r in &rows {
             let schema: String = r.get(0);
             let table: String = r.get(1);
@@ -252,15 +267,7 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
 
     if args.indexes {
         crate::println_or_exit!("\n{}", "── Indexes ──".cyan().bold());
-        let rows = client
-            .query(
-                "SELECT schemaname, tablename, indexname, pg_size_pretty(pg_relation_size(indexrelid)) \
-                 FROM pg_indexes \
-                 WHERE schemaname NOT IN ('pg_catalog','information_schema') \
-                 ORDER BY schemaname, tablename, indexname",
-                &[],
-            )
-            .await?;
+        let rows = client.query(INDEXES_SQL, &[]).await?;
         if rows.is_empty() {
             crate::println_or_exit!("  {}", "(no indexes)".dimmed());
         } else {
@@ -320,6 +327,17 @@ pub async fn run(url: String, args: InfoArgs, use_tls: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_size_queries_use_oids_not_reconstructed_names() {
+        // pg_indexes has no indexrelid column; that query errored on
+        // every server. Sizes must come from pg_class OIDs so names
+        // needing quoting cannot misresolve either.
+        assert!(!INDEXES_SQL.contains("pg_indexes"));
+        assert!(INDEXES_SQL.contains("pg_relation_size(i.oid)"));
+        assert!(TABLES_SQL.contains("pg_total_relation_size(c.oid)"));
+        assert!(!TABLES_SQL.contains("||"));
+    }
 
     #[test]
     fn info_version_is_opt_in_but_bare_info_still_shows_it() {

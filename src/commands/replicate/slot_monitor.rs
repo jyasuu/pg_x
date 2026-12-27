@@ -15,6 +15,29 @@ use crate::utils::{db, tls};
 
 use super::metrics::Metrics;
 
+/// Reject monitor settings that can never do what they say: a zero
+/// retained-WAL ceiling is exceeded by any retained byte, so with
+/// auto-drop it would drop an inactive slot at the first poll; and a
+/// zero poll interval disables the monitor, so a ceiling/auto-drop
+/// configured alongside it would silently never be enforced.
+pub(crate) fn validate_slot_monitor(
+    interval_secs: u64,
+    max_retained_wal_bytes: Option<u64>,
+    auto_drop: bool,
+) -> anyhow::Result<()> {
+    if max_retained_wal_bytes == Some(0) {
+        anyhow::bail!(
+            "--max-retained-wal-bytes must be at least 1 (got 0): a zero ceiling              is exceeded by any retained WAL"
+        );
+    }
+    if interval_secs == 0 && (max_retained_wal_bytes.is_some() || auto_drop) {
+        anyhow::bail!(
+            "--slot-health-interval-secs 0 disables the slot health monitor, so              --max-retained-wal-bytes/--slot-auto-drop would never be enforced;              set a positive interval or drop the ceiling"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SlotMonitorConfig {
     pub slot_name: String,
@@ -210,4 +233,27 @@ async fn connect(base_url: &str, use_tls: bool) -> anyhow::Result<tokio_postgres
         }
     });
     Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_slot_monitor;
+
+    #[test]
+    fn zero_ceiling_and_disabled_monitor_with_ceiling_fail_at_startup() {
+        let err = validate_slot_monitor(60, Some(0), false).unwrap_err();
+        assert!(
+            err.to_string().contains("--max-retained-wal-bytes"),
+            "{err}"
+        );
+        let err = validate_slot_monitor(0, Some(1024), true).unwrap_err();
+        assert!(
+            err.to_string().contains("--slot-health-interval-secs"),
+            "{err}"
+        );
+        // Plain disabled monitor and a normal ceiling stay valid.
+        validate_slot_monitor(0, None, false).unwrap();
+        validate_slot_monitor(60, Some(1024), true).unwrap();
+        validate_slot_monitor(60, None, false).unwrap();
+    }
 }

@@ -17,6 +17,41 @@ use super::r#trait::ConsumeSink;
 /// message never acked or nacked.
 const KV_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Resolve a `memcached://` URL to a socket address, loudly.
+///
+/// The previous hand-parse silently substituted 127.0.0.1 when the
+/// host was missing (connecting to possibly the wrong server) and
+/// silently dropped userinfo, path, and query — an operator who
+/// wrote credentials or options into the URL believed they applied.
+#[cfg(unix)]
+fn memcached_addr(parsed: &url::Url) -> Result<String> {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!(
+            "memcached:// URLs do not support credentials; \
+             remove the userinfo (the connection is unauthenticated)"
+        );
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("memcached:// URLs do not support query or fragment parts");
+    }
+    if !matches!(parsed.path(), "" | "/") {
+        anyhow::bail!(
+            "memcached:// URLs do not support a path (got '{}')",
+            parsed.path()
+        );
+    }
+    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "memcached:// URL has no host; refusing to guess 127.0.0.1 \
+                 (write memcached://127.0.0.1 explicitly if that is intended)"
+        )
+    })?;
+    let port = parsed.port().unwrap_or(11211);
+    // host_str keeps IPv6 brackets, so this is already a valid
+    // socket-address spelling for both families.
+    Ok(format!("{host}:{port}"))
+}
+
 enum KvConnection {
     Redis(redis::aio::MultiplexedConnection),
     #[cfg(unix)]
@@ -68,7 +103,10 @@ impl KvConsumeSink {
             .with_context(|| format!("Invalid KV URL: {}", crate::utils::db::redact_url(url)))?;
 
         match parsed.scheme() {
-            s if s.starts_with("redis") => {
+            // Exact match: a prefix check also accepted `redisfoo://`,
+            // which then failed (or worse, parsed) inside the redis
+            // crate with an unrelated error.
+            "redis" | "rediss" => {
                 let client = redis::Client::open(url).with_context(|| {
                     format!(
                         "Failed to open Redis client: {}",
@@ -83,9 +121,7 @@ impl KvConsumeSink {
             }
             #[cfg(unix)]
             "memcached" => {
-                let host = parsed.host_str().unwrap_or("127.0.0.1");
-                let port = parsed.port().unwrap_or(11211);
-                let addr = format!("{}:{}", host, port);
+                let addr = memcached_addr(&parsed)?;
                 let c = tokio::time::timeout(timeout, async_memcached::Client::new(&addr))
                     .await
                     .map_err(|_| anyhow::anyhow!("Timed out connecting to Memcached at {}", addr))?
@@ -321,5 +357,20 @@ mod tests {
             "must fail within the bound, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memcached_addr_rejects_silently_dropped_url_parts() {
+        let ok = |u: &str| memcached_addr(&url::Url::parse(u).unwrap());
+        assert_eq!(ok("memcached://cache:11211").unwrap(), "cache:11211");
+        assert_eq!(ok("memcached://cache").unwrap(), "cache:11211");
+        assert_eq!(ok("memcached://[::1]").unwrap(), "[::1]:11211");
+        // Missing host used to silently become 127.0.0.1.
+        assert!(ok("memcached:///path").is_err());
+        // Credentials / options used to be silently ignored.
+        assert!(ok("memcached://user:pass@cache").is_err());
+        assert!(ok("memcached://cache?timeout=1").is_err());
+        assert!(ok("memcached://cache/db").is_err());
     }
 }

@@ -29,6 +29,574 @@ Only the latest `main` is supported; see [SECURITY.md](SECURITY.md).
 
 ## [Unreleased]
 
+- Docs: `config.toml.example` now shows the `[dlq]` section and the
+  `mask_cols` / `backfill_state` / `metrics_addr` replicate keys, and
+  a test parses the shipped example and fails if any key in it is
+  unknown to the config structs — a renamed key can no longer leave
+  the example teaching a setting that silently does nothing.
+- Docs: new `docs/environment.md` lists every environment variable
+  pgx reads in one place (flag `env =` bindings, TLS/libpq fallbacks,
+  shell-sink event variables, test/bench gates), including the two
+  naming traps an audit surfaced: `dlq replay` Elasticsearch reads
+  `ELASTICSEARCH_URL` where other commands read `ES_URL`, and
+  `listen` reconnect tuning is `PGX_RECONNECT_*` while `replicate`
+  is `PGX_REPLICATE_RECONNECT_*`. A test walks the clap tree and
+  fails if a flag gains an env binding the page does not list.
+- Benchmarks: `scripts/bench.sh` gained NATS and Kafka stages —
+  JetStream persistence-ack publishes against a real server via
+  `PGX_BENCH_NATS_URL` (unique `Nats-Msg-Id` per publish; reusing
+  one id would hit JetStream's dedupe window and ack without
+  storing), sequential and 8-concurrent on a shared handle, and
+  idempotent-producer (`acks=all`) Kafka sends via
+  `PGX_BENCH_KAFKA_BROKERS` (needs `--features kafka`). Against
+  nats-server 2.15.4 on loopback the sequential ack ceiling is
+  ~34–41 µs/event (~24–29k/sec, p50 31–36 µs); the Kafka stage is
+  not yet measured (local broker fails to start in the development
+  environment) and `docs/benchmarks.md` says so instead of quoting
+  a number.
+- Benchmarks: `scripts/bench.sh` gained a RabbitMQ stage —
+  publisher-confirm publishes (mandatory, persistent, durable queue)
+  against a real broker via `PGX_BENCH_AMQP_URL` (skipped with a
+  printed note when unset), sequential and 8-handle. Against
+  LavinMQ 2.12.1 on loopback the sequential confirm ceiling is
+  ~52–53 µs/event (~19k/sec, p50 46–48 µs); `docs/benchmarks.md`
+  records the numbers and the broker-identity scope limit.
+
+- Benchmarks: `scripts/bench.sh` gained Elasticsearch stages —
+  ack-confirmed pushes against a stub `_bulk` endpoint, sequential
+  (one POST per event, the replicate deliver-then-ack ceiling) and
+  8-concurrent (batch coalescing). On loopback the confirmed path
+  costs the same order as a webhook POST (~19–21 µs/event,
+  ~49–51k/sec sequential); `docs/benchmarks.md` records the numbers
+  and the stub's scope limits (no real indexing).
+
+- `pgx mcp --host`/`--port` without `--transport sse` now fail at
+  startup naming the flags, instead of starting a stdio server
+  while the operator waited for a listener that never opens. The
+  flags are now optional-valued so an explicit bind address is
+  distinguishable from the sse defaults (127.0.0.1:3100, unchanged);
+  an empty `--host` is likewise rejected instead of failing obscurely
+  at bind time.
+
+- The global connection flags are no longer silently ignored
+  where they cannot take effect. `--tls` now reaches `doctor`
+  (which hardcoded a plain diagnostic connection, silently
+  downgrading on builds without the tls feature instead of
+  failing like every other command) and `psql` (which passed the
+  URL through untouched, so libpq's default `sslmode=prefer`
+  could fall back to plain text; `--tls` now rewrites the
+  connection string to `sslmode=require`, upgrades
+  `allow`/`prefer`, rejects a contradictory `sslmode=disable`,
+  and forwards `PGX_TLS_CA`/`PGX_TLS_CERT`/`PGX_TLS_KEY` to the
+  libpq `PGSSLROOTCERT`/`PGSSLCERT`/`PGSSLKEY` equivalents).
+  Explicit `-U`/`-c`/`--tls` with `dlq` or `profiles` — which
+  never open the database connection — now fail at startup
+  instead of looking scoped to a profile/database; an ambient
+  `DATABASE_URL` remains exempt.
+- `info --indexes` now works: its query referenced `indexrelid`,
+  a column `pg_indexes` does not have, so it errored on every
+  server. Index and table sizes are now taken from `pg_class`
+  OIDs, which also stops `info --tables` misresolving table names
+  that need quoting (mixed case, spaces, dots).
+- `query --watch` combined with `--json`/`--csv` now fails at
+  startup instead of redrawing its human screen (clear-screen
+  escape + header) into the machine format on stdout. A failing
+  watch query also now waits the watch interval before
+  reconnecting instead of tight-looping against the server.
+- `export` Excel-only flags (`--sheet`, `--freeze-header`,
+  `--autofit`, `--stripe`) now fail at startup with a non-Excel
+  format instead of being silently ignored (on builds without the
+  excel feature they are always rejected). The three toggles were
+  also impossible to turn off — SetTrue flags defaulting to true —
+  so `--freeze-header=false` (likewise `--autofit`/`--stripe`, and
+  `--progress=false`) now works; bare flags and the defaults are
+  unchanged.
+- `export` format-specific destination flags for an unselected
+  format now fail at startup instead of being silently ignored:
+  `--exchange`/`--routing-key` without `-m rabbitmq`,
+  `--es-batch-size` without `-m elasticsearch`, and
+  `--warehouse-path`/`--namespace`/`--iceberg-mode`/`--compression`
+  without `-m iceberg` (joining the existing `--index`/`--id-field`/
+  `--event-type`/`--iceberg-table` checks; these flags are now
+  `Option` with defaults in help and at the use points).
+  Previously `export -m csv --exchange prod` wrote a CSV file while
+  the operator believed rows were published to that exchange.
+  Empty `--routing-key`/`--compression` values are also rejected
+  before connecting, like the other destination names.
+
+- `consume` source-option flags for a different source now fail at
+  startup instead of being silently ignored: `--topic`/`--group-id`
+  without `--source kafka`, `--queue`/`--exchange`/`--routing-key`/
+  `--prefetch-count` without the rabbitmq source, and
+  `--nats-stream`/`--nats-subject`/`--nats-consumer`/
+  `--nats-create-stream` without `--source nats`. Previously
+  `consume --topic prod` consumed the default RabbitMQ queue.
+  Env-backed URL flags (`AMQP_URL`, `KAFKA_BROKERS`, `NATS_URL`)
+  stay exempt. Add the matching `--source` or drop the flag.
+- `consume` sink-option flags no resolved sink consumes now fail at
+  startup instead of being silently ignored: `--index`/`--id-field`
+  without an elasticsearch (or postgres-vector, for `--id-field`)
+  sink, `--key-field`/`--key-prefix`/`--ttl` without a kv sink,
+  `--vector-table`/`consume.vector_table` without a postgres-vector
+  sink, and `--mutation` without a graphql-mutate sink. Config sinks
+  carry their own index/key options, so `--index` with only a config
+  elasticsearch sink is rejected too; env-backed URL flags
+  (`ES_URL`, …) stay exempt. Add the matching `--sink` or drop the
+  flag.
+- A NATS stream name without stream creation now fails at startup
+  instead of being silently ignored: `listen`/`replicate`
+  `--nats-stream` without `--nats-create-stream`, a fan-out/config
+  nats sink `stream` without `create_stream`, and `dlq replay nats
+  --stream` without `--create-stream`. Publishing goes to the
+  subject; the stream name was only used when provisioning, so a
+  named stream was never created or checked. Add the create flag
+  (provisioning is idempotent) or drop the stream name. A config
+  `stream` paired with CLI `--nats-create-stream` stays valid.
+- `replicate parquet` config values no longer override explicit
+  `--output-dir`/`--max-rows`/`--flush-interval`/`--compression`
+  flags. `--output-dir ./prod_archive` with a config
+  `output_dir = "./dev_archive"` previously archived to the config
+  directory. Config now only fills unset fields; defaults are
+  unchanged (./parquet_output / 100000 / 300 / snappy). The iceberg
+  flags likewise resolve their defaults in the sink instead of
+  clap, so explicit values stay distinguishable.
+- `replicate postgres` config values no longer override explicit
+  `--batch-size`/`--on-conflict` flags. `--on-conflict error` with a
+  config `on_conflict = "do-nothing"` previously ran with
+  `ON CONFLICT DO NOTHING`, silently weakening the strictness the
+  operator asked for. Config now only fills unset fields (a typo'd
+  config value still fails at startup); defaults are unchanged
+  (1000 / do-nothing).
+
+- `consume --source` is no longer overridden by the config file's
+  `consume.source`. `consume --source kafka` with a rabbitmq config
+  source previously consumed from RabbitMQ; the config's per-source
+  fields for the other broker are no longer merged either. With no
+  `--source`, the config still selects the source, and the default
+  remains rabbitmq.
+- `replicate` config-file sink values no longer override explicit
+  CLI flags (or env vars). `replicate rabbitmq --exchange prod`
+  with a config `exchange = "dev"` previously published to `dev`;
+  the same applied to `--amqp-url`/`--routing-key`, Kafka
+  `--brokers`/`--topic`, NATS `--nats-url`/`--nats-subject`/
+  `--nats-stream`, Elasticsearch `--es-url`/`--index`, and stdout
+  `--pretty` (config `pretty = false` turned it off). Config now
+  only fills fields the CLI left unset, matching the documented
+  CLI-wins rule. Defaults are unchanged.
+
+- `listen` config-file sink values no longer override explicit CLI
+  flags. `--exchange prod` with a config `exchange = "dev"`
+  previously published to `dev`; the same applied to
+  `--amqp-url`/`--routing-key`, Kafka `--brokers`/`--topic`, NATS
+  `--nats-url`/`--nats-subject`/`--nats-stream`, every sink's
+  `--mode`, and `--channel-full-behavior`. Config now only fills
+  fields the CLI left unset, matching the documented CLI-wins rule.
+  Defaults are unchanged.
+
+- Export flags for a format that was not selected now fail at
+  startup instead of being silently ignored: `--index`/`--id-field`
+  without `-m elasticsearch`, `--event-type` without
+  `-m rabbitmq`, `--iceberg-table` without `-m iceberg`, and
+  `-o/--output` with a sink format (which never writes a file).
+  `export -m csv --index orders` previously wrote a CSV file while
+  looking like an Elasticsearch export. Env-sourced `ES_URL`/
+  `AMQP_URL` are exempt, as they may be set globally.
+
+- `--dedup-ttl` (or `consume.dedup_ttl`) without `--idempotent`
+  (or `consume.idempotent = true`) now fails at startup instead of
+  being silently ignored: no dedupe cache is built in that mode, so
+  redeliveries were not deduplicated at all while the setting looked
+  like protection.
+
+- Orphaned or conflicting MCP authentication flags now fail at
+  startup instead of being silently ignored: `--token` /
+  `--oauth-issuer` / `--oauth-audience` with `--transport stdio`
+  (stdio checks no authentication, so the server only looked
+  protected), `--oauth-audience` without `--oauth-issuer`, and
+  `--token` together with `--oauth-issuer` (the token was dropped
+  in favour of OAuth).
+
+- Zero batch thresholds now fail at startup instead of flushing on
+  every event: `--max-rows 0` / `--flush-interval 0` on the
+  parquet/iceberg replicate sinks (CLI, `--sink`, or config) meant
+  one file / iceberg commit per row, and export
+  `--es-batch-size 0` meant one `_bulk` request per document, all
+  while looking like a configured batch. Use `1` for deliberate
+  per-event flushing.
+
+- Empty replicate parquet/iceberg destinations now fail at startup:
+  `--output-dir ''` (also via `--sink parquet:output_dir=` or config)
+  is `PathBuf("")`, whose joins resolve into the current directory,
+  so the archive silently landed somewhere the operator never
+  named; empty `--warehouse-path`/`--namespace` are rejected the
+  same way, before connecting.
+- `pgx doctor` now counts an unresolvable explicitly configured
+  connection as a failed check (exit 1): `-U ''`, `-c <missing>`,
+  or a config `default` pointing at a missing/empty profile
+  previously printed an advisory line and could still exit 0 when
+  every other check passed. With nothing configured at all the
+  database line stays advisory.
+- Empty DLQ replay destinations now fail before connecting (and
+  before the empty-DLQ "Nothing to replay" exit 0): replay
+  `--exchange ''` silently rerouted records via AMQP's default
+  exchange, and empty `--topic`/`--subject`/`--stream`/`--index`/
+  `--output-dir`/`--warehouse-path`/`--namespace` and empty
+  sink URLs (`--url`, `--amqp-url`, `--brokers`, `--nats-url`,
+  `--es-url`, `--target-url`) were unvalidated, as were empty
+  `--id` and `--path`. Invalid `--schema-map` also fails up front.
+
+- `profiles edit` with nothing to change now fails instead of
+  printing "Updated profile" and exiting 0: no flags, flags
+  restating the current values, and `--default=false` on a profile
+  that is not the default all changed nothing while reporting
+  success, so a script whose variable expanded empty believed the
+  edit landed.
+
+- Empty connection flags now fail loudly instead of misresolving:
+  `-U ''` (or an empty `DATABASE_URL`) blocked the profile/default
+  fallback and died with a confusing connect error, `-c ''` named no
+  profile, a profile with an empty `url` in config did the same, and
+  giving both `-U` and `-c` silently ignored the named profile
+  including its sink defaults. Each now fails at startup naming the
+  flag; pass only one of `-U`/`-c`.
+
+- Duplicate `graphql run --var` keys now fail instead of silently
+  keeping the last value, variable names containing whitespace (which
+  can never match a `$name` reference and were silently ignored) are
+  rejected, and an empty query name fails before loading the schema.
+
+- Empty MCP auth values and empty `psql -c` now fail at startup:
+  `--token ''` counted as authentication for the non-loopback guard
+  while no Bearer header can present an empty token, and empty
+  `--oauth-issuer`/`--oauth-audience` were the same fake setting;
+  `psql -c ''` exited 0 having run nothing. All now fail naming the
+  flag (comment-only `-c` counts as empty).
+
+- Empty SQL and empty export destination names now fail before
+  connecting: `query -q ''` printed "(no rows)" and `export -q ''`
+  wrote an empty file, both exit 0 (PostgreSQL answers an empty query
+  string with no error), and export's `--exchange ''` (AMQP default
+  exchange reroute), `--index ''`, `--id-field ''`,
+  `--iceberg-table ''`, `--namespace ''`, `--sheet ''` were
+  unvalidated. Comment-only SQL counts as empty.
+
+- Empty listen channel/destination names now fail at startup
+  (`--channel ''`, `--exchange ''`, `--topic ''`,
+  `--nats-subject ''`, `--nats-stream ''`, `--index ''`, or empty
+  config values): an empty channel made LISTEN fail on every session
+  and the reconnect loop retried forever, forwarding nothing; an
+  empty exchange is AMQP's default exchange and silently rerouted
+  publishes. An empty `--routing-key ''` stays legal.
+
+- Empty replicate destination names now fail at startup
+  (`--exchange ''`, `--topic ''`, `--nats-subject ''`,
+  `--nats-stream ''`, `--index ''`, `--slot ''`, `--publication ''`,
+  and empty `exchange=`/`topic=`/`subject=`/`stream=`/`index=` in
+  `--sink`/config): AMQP's empty exchange is the default exchange, so
+  publishes silently rerouted to the queue named by the routing key.
+  Omit the flag for the default where one exists; an empty
+  `--routing-key ''` stays legal (valid AMQP binding key).
+
+- Empty consume source names now fail at startup (`--queue ''`,
+  `--exchange ''`, `--topic ''`, `--group-id ''`, `--nats-stream ''`,
+  `--nats-subject ''`, `--nats-consumer ''`, or empty config values):
+  an empty queue name declares a broker-named random queue and consumes
+  that — healthy-looking, receives nothing. Omit the flag for the
+  default. An empty `--routing-key ''` stays legal (valid AMQP
+  binding key).
+
+- An empty `--key-field ''` (or empty config `key_field`) now fails at
+  startup: it matched no document field, so KV keys silently fell back
+  to message ids / fresh UUIDs instead of the configured stable key.
+  Empty embed values (`--embed-url`/`--embed-model`/`--embed-field`/
+  `--embed-template`/`--embed-output-field`, or config equivalents)
+  likewise fail instead of embedding the same empty text for every
+  document or writing the vector under an empty field name.
+
+- An empty `--id-field ''` (or empty config `id_field`) now fails at
+  startup across replicate/listen/consume: it matched no document
+  field, so sinks silently fell back to message/event ids while its
+  mere presence suppressed the fan-out no-stable-key warning and
+  rerouted the consume delete path. Omit the flag for the default id.
+
+- An empty or whitespace-only shell command now fails instead of
+  silently dropping every event (`sh -c ''` exits 0, so the slot
+  acked and DLQ records were removed as replayed while nothing ran).
+  Covers replicate/listen `--command`, config/fan-out shell sinks, and
+  `pgx dlq replay shell --command`.
+
+- `pgx replicate --table ''` (or an empty entry in config `tables`) now
+  fails at startup: an empty entry matches no table, so it silently
+  dropped every event while the slot advanced past them. Omit
+  `--table` to forward all published tables.
+
+- `pgx dlq list/replay --limit 0` now fails instead of silently
+  selecting nothing (replay printed "Nothing to replay" and exited 0
+  over a non-empty DLQ). Omit `--limit` to select all records.
+- `pgx mcp --transport sse --host ::1` now binds (IPv6 literals are
+  bracketed when forming the socket address), and the startup line
+  reports the address actually bound, so `--port 0` prints the real
+  ephemeral port instead of an unconnectable `:0`.
+
+- `--max-retained-wal-bytes 0` now fails at startup (a zero ceiling is
+  exceeded by any retained WAL, so with `--slot-auto-drop` it would
+  drop an inactive slot at the first poll), as does combining
+  `--slot-health-interval-secs 0` with a ceiling/auto-drop (the
+  disabled monitor would silently never enforce them). Config values
+  are validated the same way after merging.
+
+- `--max-depth 0` (consume flag/config and `graphql run`) and an
+  unsatisfiable `--embed-dim` (0, or above the 16,384 response cap)
+  now fail at startup naming the flag: depth 0 rejected every nested
+  field per message with a misleading circular-reference error, and
+  the embed dimension could never match a provider response (0 would
+  even let an empty vector through).
+
+- Absurd `--batch-size` / `--es-batch-size` values no longer abort the
+  process: both flowed straight into `Vec::with_capacity`, so a typo
+  attempted a multi-gigabyte preallocation before any event arrived.
+  They are now capped preallocation hints (8,192 events / 1,024 items);
+  the buffers still grow to the configured threshold as events arrive,
+  and flush/transaction semantics are unchanged.
+
+- `--dedup-ttl 0` (or `consume.dedup_ttl = 0`) now fails at startup:
+  a zero TTL expired every dedup entry instantly, so idempotent mode
+  silently deduplicated nothing, and the sweeper task panicked on a
+  zero `tokio::time::interval`.
+
+- Backoff parameters are validated at startup on every path that
+  retries: a zero `--reconnect-base-ms` / `--dlq-retry-base-ms` /
+  replay `--retry-base-ms`, or a max cap below the base, now fails
+  fast naming the flags instead of turning an infinite reconnect
+  loop into a busy loop (or silently replacing the base delay with
+  the cap). Config-file values are validated the same way after
+  merging.
+
+- `profiles add`/`edit` now validate at write time: an empty or
+  whitespace-padded profile name and a connection URL that does not
+  parse are rejected instead of being stored silently and failing at
+  connect time. Relatedly, `redact_url` now masks the password even
+  when the URL itself is unparseable (bad port etc.) — previously the
+  "failed to parse" error printed it raw.
+
+- A config `default` naming a profile that does not exist now fails
+  with an error naming that profile instead of the generic "no
+  database URL supplied"; `doctor` shows the actual reason too.
+
+- Consume webhook config `headers` are no longer silently ignored:
+  they are parsed and validated at startup (malformed or duplicate
+  entries fail, without echoing the entry) and sent with every
+  delivery instead of making unauthenticated requests.
+
+- Malformed `--env`/`--header` entries, config shell `envs`/webhook
+  `headers` entries, and bare `--sink` segments no longer echo the
+  entry in the startup error: a bare entry without `=` may be the
+  secret itself, and the error reaches stderr/logs verbatim.
+
+- Listen webhook headers and shell envs are no longer silently
+  dropped: config `headers`/`envs` merge into the listen sink (an
+  entry without `=` fails at startup), and simple mode — the listen
+  default — now actually sends operator headers instead of making
+  unauthenticated requests.
+
+- Replicate config sink options are no longer silently dropped: a
+  config shell sink's `envs`, a webhook sink's `headers` (typically
+  Authorization), the whole config NATS and Parquet sinks, and an
+  Elasticsearch `id_field` (now also `--id-field` on the CLI) are
+  merged into the primary sink. Sink options replicate cannot honour
+  — `mode=contract` (a listen/consume forwarding mode) or an ES
+  `schema_dir`, via `--sink`, config `sink`, or `additional_sinks` —
+  fail at startup instead of being ignored; `--sink` strings are
+  parsed and validated before connecting to PostgreSQL.
+
+- Shell sink `--env` (and config `envs`) is now validated at startup on
+  every path (replicate, listen, DLQ replay): duplicate names,
+  names the shell cannot reference (`FOO-BAR`, `1FOO`), reserved
+  `PGX_*` contract names pgx injects per event (previously silently
+  overwritten, or leaking into events that do not set them), and
+  config entries without `=` (previously silently dropped) all fail
+  loudly instead of silently misapplying.
+
+- Case-variant duplicate webhook headers (e.g. `--header
+  Authorization=...` together with `--header authorization=...`, from
+  CLI or config) now fail at startup: header names are
+  case-insensitive, so both entries previously collided when the
+  request was built and which value was sent depended on map
+  iteration order.
+
+- A `--where` rule referencing a `--rename` target name now fails at
+  startup: filters evaluate against original column names before
+  transforms run, so such a rule previously never matched and silently
+  suppressed the whole table (or, with `IS NULL`, forwarded
+  everything). Filter on the original name instead; filtering on a
+  masked or dropped column remains legal.
+
+- Conflicting column transforms now fail at startup instead of silently
+  misapplying: masking one column twice (hash of hash), renaming one
+  source twice, or renaming two sources to one target (one column
+  overwriting the other) — including a global rule combined with a
+  table-specific rule for the same column. Cross-kind conflicts are
+  also rejected: dropping a column that is also masked or renamed,
+  renaming into a dropped name (the renamed value survived under a
+  dropped name), renaming into a masked name from a different source
+  (an unmasked value landed under a masked name), and identity
+  renames (`a=a`). The same column on different tables, masking a
+  column and then renaming that same column, and swap renames
+  (`a=b,b=a`) remain legal.
+
+- Table prefixes on `--where`/`--drop-cols`/`--rename`/`--mask-cols`
+  (and their config equivalents) must now be exactly `schema.table`:
+  an extra `.` segment, an empty schema/table, or whitespace previously
+  produced a rule that could never match, silently disabling the
+  filter/drop/rename/mask; it now fails at startup.
+
+- The Postgres applier no longer guesses at ambiguous TRUNCATE table
+  names: an unknown-relation placeholder (`<rel:N>`), a dotted
+  identifier flattened into `schema.table` form, an empty part, or an
+  empty table list now skips the whole statement with a logged reason
+  instead of truncating a guessed (wrong) table or a silent subset.
+
+- `--schema-map` entries are now validated strictly before connecting to
+  the target: empty schema/table parts, extra `.`/`=` segments,
+  surrounding whitespace, and duplicate source mappings fail at startup.
+  Previously such mappings parsed and then silently never matched (or
+  last-won), so rows landed in the unmapped target table with no clue.
+
+- The consume KV sink now rejects `memcached://` URLs with no host
+  (previously it silently connected to 127.0.0.1) and URLs carrying
+  credentials, a path, or query/fragment parts (previously silently
+  ignored, so an operator could believe auth or options applied).
+  The Redis scheme check is now exact (`redis`/`rediss`) instead of
+  a prefix match that also accepted e.g. `redisfoo://`.
+
+- The MCP `dlq_status` tool now reports a config load error when
+  `~/.pgx/config.toml` is corrupt and no explicit path is given,
+  instead of silently reporting the depth of the default DLQ file —
+  an empty default file read as "no dead letters" while the real
+  queue (at the configured path) grew unseen.
+
+- `pgx replicate` now derives its replication-connection host and
+  credentials from the same parsed connection string as its
+  management connection, instead of hand-parsing the URL. Previously
+  the two planes could silently disagree: a Unix-socket host sent
+  management to the socket and the replication stream to
+  127.0.0.1:5432, percent-encoded credentials authenticated on one
+  plane and failed on the other, a missing user/database became empty
+  strings, and the key=value form other commands accept was rejected.
+  Unix-socket, multi-host, and `hostaddr` connection strings now fail
+  loudly for `replicate` (use a single TCP host); a missing dbname
+  defaults to the username, matching PostgreSQL.
+
+- `pgx doctor` now runs even when `~/.pgx/config.toml` is corrupt:
+  previously the config was loaded (and failed) before dispatch, so
+  the diagnostic tool died with a raw parse error instead of reporting
+  the config as INVALID. The MCP `list_profiles` tool likewise now
+  reports a config load error instead of "(no profiles configured)",
+  and doctor no longer misreports a corrupt config as "no URL
+  provided". A missing config file still means defaults everywhere.
+
+- An invalid `RUST_LOG` value now prints a startup warning before
+  falling back to `info`, instead of being silently ignored — a typo
+  previously left the process at the wrong verbosity with no clue.
+  Unset or empty still means `info` with no warning.
+
+- Operator-supplied webhook headers are now validated at startup
+  (replicate CLI/config, listen, DLQ replay): an unsendable header
+  name or value (e.g. `--header "Auth Token=…"`) or a config header
+  entry without `=` fails fast instead of being silently dropped —
+  previously the header, typically Authorization, simply never went
+  out. `--header`/`--env`/`--var` with an empty key (`=value`) is
+  likewise rejected at parse time.
+
+- Unknown, malformed, or duplicate `--sink type:key=value` parameters
+  now fail fast (e.g. `kafka:topci=events`, `parquet:max_row=10`,
+  `stdout:pretty` without `=value`) instead of being silently ignored
+  and running with defaults. Note multi-value `headers=`/`envs=` with
+  commas never parsed past the first fragment; that now errors loudly
+  instead of dropping the rest.
+
+- An invalid listen sink `mode` in the config file (shell, webhook,
+  rabbitmq, kafka, nats) now fails fast instead of silently keeping
+  the CLI default forward mode. Likewise, unparsable numeric or
+  boolean `--sink type:key=value` parameters (`parquet:max_rows=abc`,
+  `stdout:pretty=ture`, `nats:create_stream=yes`) now error instead
+  of silently using defaults.
+
+- An invalid parquet/iceberg `--compression` value (replicate,
+  DLQ replay, export, or config sink) now fails fast instead of
+  silently falling back to snappy. `gzip`/`zst` typos used to
+  produce snappy files with no warning.
+
+- An invalid `consume.query_mode` or `consume.on_error` value in
+  the config file now fails fast instead of silently falling back
+  to the default. `on_error = "strictt"` used to become `lenient`
+  — the opposite of the operator's intent — with no warning.
+
+- An invalid `ops` entry in the config file now fails fast instead
+  of being silently dropped with a warning. Dropping it widened
+  the filter the operator wrote — and if every entry was a typo
+  (e.g. `ops = ["deletes"]`), the empty result forwarded all
+  operations, the opposite of the intent. Config `ops` is now
+  parsed as strictly as the CLI `--op` flag.
+
+- `pgx graphql validate` no longer reports success when there was
+  nothing to validate: a missing schema directory, a schema
+  directory with no type definitions, or zero queries and zero
+  resolvers now fail with an explicit error instead of printing
+  "All validations passed". `graphql run` likewise names a missing
+  or empty schema directory instead of a misleading
+  "No query named ... found".
+
+- `pgx export` of a zero-row query now writes the (empty) output
+  file — `[]` for JSON, an empty file for CSV (column names are
+  only known from a first row), an empty sheet for Excel — instead
+  of exiting 0 with no file, which left scripts reading a stale
+  previous export as if it were current. Multi-sheet Excel exports
+  likewise keep empty sheets instead of silently dropping them.
+  An empty SQL input file is now an error instead of a silent
+  no-op success.
+
+- `pgx export` without `-m` works again on builds without the
+  `excel` feature (the default and minimal builds): the format
+  default was hard-coded to `excel`, a value those builds do not
+  offer, so clap rejected every bare export with exit 2. The
+  default is now `excel` only when the feature is compiled in,
+  otherwise `csv`.
+
+- `pgx query --json` stdout is now pure JSON: the human "N rows in Xs"
+  summary moved to stderr (as `--csv` already did), and an empty
+  result renders `[]` instead of the prose `(no rows)`, which broke
+  downstream parsers. `--csv` on an empty result likewise prints just
+  the header instead of prose. `--json` and `--csv` together are now
+  rejected instead of silently picking CSV.
+
+- `pgx export -m csv|json -f <multi-sheet.sql>` now fails (exit 1)
+  instead of writing only the first query's result and silently
+  dropping the rest (the success line even claimed N sheets). CSV/JSON
+  have no sheet concept; use Excel for multi-sheet files or split the
+  .sql file. Elasticsearch/RabbitMQ/Iceberg export already rejected
+  multi-query files this way.
+
+- `pgx dlq replay --id <id>` now fails (exit 1) when no DLQ record
+  has that id, instead of printing "Nothing to replay" and exiting 0.
+  A typo'd or already-replayed id in a script previously read as a
+  successful replay; `dlq purge --id` already behaved this way.
+  Replaying an empty DLQ without `--id` is still a clean no-op.
+
+- `pgx psql -f <file>` (and `-c`) now runs psql with
+  `ON_ERROR_STOP=1`: psql's default for `-f` is to print a statement
+  error, keep executing the rest of the script, and exit 0, so a
+  failed migration script reported success to the calling script or
+  supervisor. Non-interactive runs now stop at the first error and
+  `pgx` exits 1. The interactive session is unchanged.
+
+- `pgx profiles list`/`show` now surface a profile's `consume`
+  section, which was previously invisible: `list` tags profiles that
+  have one, `show` prints the source kind and its non-credential
+  fields (queue/topic/stream, prefetch, …), sink kinds, and query /
+  idempotency / embed settings. URLs and headers that carry
+  credentials are never printed, same rule as listen/replicate sinks.
+
 - `pgx info --version` is now opt-in like every other section flag:
   it was declared `default_value_t = true` on a boolean flag, so the
   version line printed even when only e.g. `--tables` was asked for

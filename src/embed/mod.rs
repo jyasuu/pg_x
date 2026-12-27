@@ -103,7 +103,6 @@ pub fn parse_openai_response(body: &Value) -> Result<Vec<f32>> {
 /// of numbers, which would then be cloned into the enriched document as a
 /// `Value` tree several times larger. Past the cap the embed stage fails
 /// and the consume error policy applies, same as an oversize render.
-#[cfg(feature = "embed")]
 pub const MAX_EMBEDDING_DIM: usize = 16_384;
 
 #[cfg(feature = "embed")]

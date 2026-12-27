@@ -69,11 +69,11 @@ pub struct ListenArgs {
     pub reconnect_max_ms: Option<u64>,
 
     /// Behavior when the internal notification channel is full.
-    /// Options: block (waits for space), drop_oldest (drops the incoming
+    /// Options: block (waits for space), drop_oldest (default; drops the incoming
     /// notification when full — historical name; counted, logged, and
     /// dead-lettered when the DLQ is enabled), grow (large bounded buffer).
-    #[arg(long, default_value = "drop_oldest")]
-    pub channel_full_behavior: ChannelFullBehavior,
+    #[arg(long)]
+    pub channel_full_behavior: Option<ChannelFullBehavior>,
 
     #[command(flatten)]
     pub dlq: DlqArgs,
@@ -111,46 +111,50 @@ pub enum DownstreamCommand {
 #[cfg(feature = "rabbitmq")]
 #[derive(Args)]
 pub struct RabbitmqArgs {
-    #[arg(
-        long,
-        env = "AMQP_URL",
-        default_value = "amqp://guest:guest@localhost:5672/%2F"
-    )]
-    pub amqp_url: String,
-    #[arg(long, default_value = "pgx")]
-    pub exchange: String,
-    #[arg(long, default_value = "pgx.notify")]
-    pub routing_key: String,
-    #[arg(long, value_enum, default_value_t = ForwardMode::Simple)]
-    pub mode: ForwardMode,
+    /// AMQP URL (default: amqp://guest:guest@localhost:5672/%2F).
+    #[arg(long, env = "AMQP_URL")]
+    pub amqp_url: Option<String>,
+    /// Exchange name (default: pgx).
+    #[arg(long)]
+    pub exchange: Option<String>,
+    /// Routing key (default: pgx.notify).
+    #[arg(long)]
+    pub routing_key: Option<String>,
+    #[arg(long, value_enum)]
+    pub mode: Option<ForwardMode>,
 }
 
 #[cfg(feature = "kafka")]
 #[derive(Args)]
 pub struct KafkaArgs {
-    #[arg(long, env = "KAFKA_BROKERS", default_value = "localhost:9092")]
-    pub brokers: String,
-    #[arg(long, default_value = "pgx-notify")]
-    pub topic: String,
-    #[arg(long, value_enum, default_value_t = ForwardMode::Simple)]
-    pub mode: ForwardMode,
+    /// Kafka brokers (default: localhost:9092).
+    #[arg(long, env = "KAFKA_BROKERS")]
+    pub brokers: Option<String>,
+    /// Topic name (default: pgx-notify).
+    #[arg(long)]
+    pub topic: Option<String>,
+    #[arg(long, value_enum)]
+    pub mode: Option<ForwardMode>,
 }
 
 #[cfg(feature = "nats")]
 #[derive(Args)]
 pub struct NatsArgs {
-    #[arg(long, env = "NATS_URL", default_value = "nats://localhost:4222")]
-    pub nats_url: String,
-    #[arg(long, default_value = "pgx.notify")]
-    pub nats_subject: String,
-    /// JetStream stream that captures the subject (used with --nats-create-stream).
-    #[arg(long, default_value = "pgx-events")]
-    pub nats_stream: String,
+    /// NATS URL (default: nats://localhost:4222).
+    #[arg(long, env = "NATS_URL")]
+    pub nats_url: Option<String>,
+    /// Publish subject (default: pgx.notify).
+    #[arg(long)]
+    pub nats_subject: Option<String>,
+    /// JetStream stream that captures the subject (default: pgx-events;
+    /// used with --nats-create-stream).
+    #[arg(long)]
+    pub nats_stream: Option<String>,
     /// Create the stream if it does not exist.
     #[arg(long)]
     pub nats_create_stream: bool,
-    #[arg(long, value_enum, default_value_t = ForwardMode::Simple)]
-    pub mode: ForwardMode,
+    #[arg(long, value_enum)]
+    pub mode: Option<ForwardMode>,
 }
 
 #[cfg(feature = "webhook")]
@@ -162,8 +166,8 @@ pub struct WebhookArgs {
     pub url: Option<String>,
     #[arg(long = "header", value_parser = parse_key_val)]
     pub headers: Vec<(String, String)>,
-    #[arg(long, value_enum, default_value_t = ForwardMode::Simple)]
-    pub mode: ForwardMode,
+    #[arg(long, value_enum)]
+    pub mode: Option<ForwardMode>,
 }
 
 #[derive(Args)]
@@ -173,8 +177,8 @@ pub struct ShellArgs {
     pub command: Option<String>,
     #[arg(long = "env", value_parser = parse_key_val)]
     pub envs: Vec<(String, String)>,
-    #[arg(long, value_enum, default_value_t = ForwardMode::Simple)]
-    pub mode: ForwardMode,
+    #[arg(long, value_enum)]
+    pub mode: Option<ForwardMode>,
 }
 
 #[cfg(feature = "elasticsearch")]
@@ -194,7 +198,7 @@ pub struct ElasticsearchArgs {
     pub schema_dir: Option<String>,
 }
 
-#[derive(Clone, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum)]
 pub enum ForwardMode {
     Simple,
     Contract,
@@ -213,9 +217,196 @@ impl std::str::FromStr for ForwardMode {
     }
 }
 
+/// Apply a config-file sink `mode` string. An unknown value is an
+/// operator error and must fail loudly: silently keeping the CLI
+/// default would forward in a different mode than configured.
+/// Merge config `NAME=value` entries (shell envs, webhook headers)
+/// into CLI args when the CLI gave none. These used to be silently
+/// dropped on the listen path, so the sink ran without the variables
+/// / Authorization header it was configured with. An entry without
+/// `=` is an operator error and fails loudly (the entry itself is
+/// not echoed: it may be a bare secret).
+fn merge_config_kv(
+    target: &mut Vec<(String, String)>,
+    entries: &Option<Vec<String>>,
+    what: &str,
+) -> Result<()> {
+    if target.is_empty() {
+        if let Some(list) = entries {
+            for entry in list {
+                let (k, v) = entry.split_once('=').ok_or_else(|| {
+                    anyhow::anyhow!("invalid {what} in config: expected NAME=value")
+                })?;
+                target.push((k.to_string(), v.to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_config_mode(slot: &mut Option<ForwardMode>, mode: &Option<String>) -> Result<()> {
+    if let Some(m) = mode {
+        // Parse even when the CLI already set a mode: a typo'd config
+        // value is an operator error worth failing on, but a valid
+        // config value never overrides an explicit CLI --mode.
+        let parsed = m
+            .parse::<ForwardMode>()
+            .map_err(|e| anyhow::anyhow!("invalid listen sink mode in config: {e}"))?;
+        if slot.is_none() {
+            *slot = Some(parsed);
+        }
+    }
+    Ok(())
+}
+
+impl ForwardMode {
+    fn or_default(mode: Option<ForwardMode>) -> ForwardMode {
+        mode.unwrap_or(ForwardMode::Simple)
+    }
+}
+
+/// Reject empty channel / destination names after the config merge,
+/// before connecting. An empty `--channel ''` makes LISTEN fail on
+/// every session, which the session loop treats as reconnectable —
+/// the process retries forever, healthy-looking, forwarding nothing.
+/// An empty `--exchange ''` is AMQP's default exchange (publishes
+/// silently reroute to the routing-key queue); empty topic/subject/
+/// stream/index fail only after connecting. An empty `--routing-key`
+/// stays legal (valid AMQP binding key).
+fn validate_listen_names(args: &ListenArgs) -> Result<()> {
+    for ch in &args.channels {
+        crate::utils::validate_destination_name("--channel", Some(ch))?;
+    }
+    match &args.downstream {
+        #[cfg(feature = "rabbitmq")]
+        DownstreamCommand::Rabbitmq(a) => {
+            crate::utils::validate_destination_name("--exchange", a.exchange.as_deref())?;
+        }
+        #[cfg(feature = "kafka")]
+        DownstreamCommand::Kafka(a) => {
+            crate::utils::validate_destination_name("--topic", a.topic.as_deref())?;
+        }
+        #[cfg(feature = "nats")]
+        DownstreamCommand::Nats(a) => {
+            crate::utils::validate_destination_name("--nats-subject", a.nats_subject.as_deref())?;
+            crate::utils::validate_destination_name("--nats-stream", a.nats_stream.as_deref())?;
+            if a.nats_stream.is_some() && !a.nats_create_stream {
+                anyhow::bail!(
+                    "--nats-stream has no effect without --nats-create-stream: \
+                     publishing goes to the subject, and the stream name is only \
+                     used when provisioning it. Add --nats-create-stream or drop \
+                     --nats-stream"
+                );
+            }
+        }
+        #[cfg(feature = "elasticsearch")]
+        DownstreamCommand::Elasticsearch(a) => {
+            crate::utils::validate_destination_name("--index", a.index.as_deref())?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Escape a channel name so it can be safely used in LISTEN "..."
 fn escape_channel(ch: &str) -> String {
     ch.replace('"', "\"\"")
+}
+
+/// Merge a config-file sink into the CLI subcommand args. Explicit CLI
+/// values win; config fills only fields the CLI left unset. (This used
+/// to assign config values unconditionally for rabbitmq/kafka/nats and
+/// mode, so `--exchange prod` with a config exchange silently
+/// published to the config exchange.) A config sink of a different
+/// kind than the CLI subcommand is ignored: the subcommand is an
+/// explicit choice.
+fn merge_sink_config(
+    downstream: &mut DownstreamCommand,
+    sink_cfg: &DownstreamSinkKind,
+) -> Result<()> {
+    match (downstream, sink_cfg) {
+        (
+            DownstreamCommand::Shell(a),
+            DownstreamSinkKind::Shell {
+                command,
+                envs,
+                mode,
+            },
+        ) => {
+            merge_opt(&mut a.command, &Some(command.clone()));
+            merge_config_kv(&mut a.envs, envs, "shell env")?;
+            apply_config_mode(&mut a.mode, mode)?;
+        }
+        #[cfg(feature = "webhook")]
+        (DownstreamCommand::Webhook(a), DownstreamSinkKind::Webhook { url, headers, mode }) => {
+            merge_opt(&mut a.url, &Some(url.clone()));
+            merge_config_kv(&mut a.headers, headers, "webhook header")?;
+            apply_config_mode(&mut a.mode, mode)?;
+        }
+        #[cfg(feature = "rabbitmq")]
+        (
+            DownstreamCommand::Rabbitmq(a),
+            DownstreamSinkKind::Rabbitmq {
+                amqp_url,
+                exchange,
+                routing_key,
+                mode,
+            },
+        ) => {
+            merge_opt(&mut a.amqp_url, amqp_url);
+            merge_opt(&mut a.exchange, exchange);
+            merge_opt(&mut a.routing_key, routing_key);
+            apply_config_mode(&mut a.mode, mode)?;
+        }
+        #[cfg(feature = "kafka")]
+        (
+            DownstreamCommand::Kafka(a),
+            DownstreamSinkKind::Kafka {
+                brokers,
+                topic,
+                mode,
+            },
+        ) => {
+            merge_opt(&mut a.brokers, brokers);
+            merge_opt(&mut a.topic, topic);
+            apply_config_mode(&mut a.mode, mode)?;
+        }
+        #[cfg(feature = "nats")]
+        (
+            DownstreamCommand::Nats(a),
+            DownstreamSinkKind::Nats {
+                url,
+                subject,
+                stream,
+                create_stream,
+                mode,
+            },
+        ) => {
+            merge_opt(&mut a.nats_url, url);
+            merge_opt(&mut a.nats_subject, subject);
+            merge_opt(&mut a.nats_stream, stream);
+            merge_bool(&mut a.nats_create_stream, *create_stream);
+            apply_config_mode(&mut a.mode, mode)?;
+        }
+        #[cfg(feature = "elasticsearch")]
+        (
+            DownstreamCommand::Elasticsearch(a),
+            DownstreamSinkKind::Elasticsearch {
+                url,
+                index,
+                id_field,
+                schema_dir,
+            },
+        ) => {
+            merge_opt(&mut a.es_url, &Some(url.clone()));
+            merge_opt(&mut a.index, &Some(index.clone()));
+            merge_opt(&mut a.id_field, id_field);
+            merge_opt(&mut a.schema_dir, schema_dir);
+        }
+        // Mismatch — CLI subcommand doesn't match config sink type; CLI wins.
+        _ => {}
+    }
+    Ok(())
 }
 
 pub async fn run(
@@ -236,142 +427,36 @@ pub async fn run(
         merge_opt(&mut args.reconnect_base_ms, &cfg.reconnect_base_ms);
         merge_opt(&mut args.reconnect_max_ms, &cfg.reconnect_max_ms);
 
-        // Merge channel_full_behavior from config (CLI default is "drop_oldest",
-        // but config file may override it).
-        if let Some(behavior) = &cfg.channel_full_behavior {
-            // CLI arg has a default, so it's always Some. Only override if the
-            // config value differs from the implicit default.
-            if args.channel_full_behavior == ChannelFullBehavior::default() {
-                args.channel_full_behavior = behavior.clone();
-            }
-        }
+        merge_opt(&mut args.channel_full_behavior, &cfg.channel_full_behavior);
 
-        // Merge downstream sink defaults from config into CLI subcommand args.
+        // Merge downstream sink defaults from config into CLI subcommand
+        // args. CLI values win; config only fills gaps.
         if let Some(sink_cfg) = &cfg.sink {
-            match (&mut args.downstream, sink_cfg) {
-                (DownstreamCommand::Shell(a), DownstreamSinkKind::Shell { command, mode, .. }) => {
-                    merge_opt(&mut a.command, &Some(command.clone()));
-                    if let Some(m) = mode {
-                        if let Ok(fm) = m.parse::<ForwardMode>() {
-                            a.mode = fm;
-                        }
-                    }
-                }
-                #[cfg(feature = "webhook")]
-                (DownstreamCommand::Webhook(a), DownstreamSinkKind::Webhook { url, mode, .. }) => {
-                    merge_opt(&mut a.url, &Some(url.clone()));
-                    if let Some(m) = mode {
-                        if let Ok(fm) = m.parse::<ForwardMode>() {
-                            a.mode = fm;
-                        }
-                    }
-                }
-                #[cfg(feature = "rabbitmq")]
-                (
-                    DownstreamCommand::Rabbitmq(a),
-                    DownstreamSinkKind::Rabbitmq {
-                        amqp_url,
-                        exchange,
-                        routing_key,
-                        mode,
-                    },
-                ) => {
-                    if let Some(u) = amqp_url {
-                        a.amqp_url = u.clone();
-                    }
-                    if let Some(e) = exchange {
-                        a.exchange = e.clone();
-                    }
-                    if let Some(r) = routing_key {
-                        a.routing_key = r.clone();
-                    }
-                    if let Some(m) = mode {
-                        if let Ok(fm) = m.parse::<ForwardMode>() {
-                            a.mode = fm;
-                        }
-                    }
-                }
-                #[cfg(feature = "kafka")]
-                (
-                    DownstreamCommand::Kafka(a),
-                    DownstreamSinkKind::Kafka {
-                        brokers,
-                        topic,
-                        mode,
-                    },
-                ) => {
-                    if let Some(b) = brokers {
-                        a.brokers = b.clone();
-                    }
-                    if let Some(t) = topic {
-                        a.topic = t.clone();
-                    }
-                    if let Some(m) = mode {
-                        if let Ok(fm) = m.parse::<ForwardMode>() {
-                            a.mode = fm;
-                        }
-                    }
-                }
-                #[cfg(feature = "nats")]
-                (
-                    DownstreamCommand::Nats(a),
-                    DownstreamSinkKind::Nats {
-                        url,
-                        subject,
-                        stream,
-                        create_stream,
-                        mode,
-                    },
-                ) => {
-                    if let Some(u) = url {
-                        a.nats_url = u.clone();
-                    }
-                    if let Some(s) = subject {
-                        a.nats_subject = s.clone();
-                    }
-                    if let Some(s) = stream {
-                        a.nats_stream = s.clone();
-                    }
-                    merge_bool(&mut a.nats_create_stream, *create_stream);
-                    if let Some(m) = mode {
-                        if let Ok(fm) = m.parse::<ForwardMode>() {
-                            a.mode = fm;
-                        }
-                    }
-                }
-                #[cfg(feature = "elasticsearch")]
-                (
-                    DownstreamCommand::Elasticsearch(a),
-                    DownstreamSinkKind::Elasticsearch {
-                        url,
-                        index,
-                        id_field,
-                        schema_dir,
-                    },
-                ) => {
-                    merge_opt(&mut a.es_url, &Some(url.clone()));
-                    merge_opt(&mut a.index, &Some(index.clone()));
-                    merge_opt(&mut a.id_field, id_field);
-                    merge_opt(&mut a.schema_dir, schema_dir);
-                }
-                // Mismatch — CLI subcommand doesn't match config sink type; CLI wins.
-                _ => {}
-            }
+            merge_sink_config(&mut args.downstream, sink_cfg)?;
         }
     }
+
+    validate_listen_names(&args)?;
 
     // Resolve optional reconnect parameters to final defaults.
     let max_reconnect_attempts = args.max_reconnect_attempts.unwrap_or(0);
     let reconnect_base_ms = args.reconnect_base_ms.unwrap_or(1000);
     let reconnect_max_ms = args.reconnect_max_ms.unwrap_or(60000);
-
-    let sink: Arc<dyn Downstream> =
-        build_downstream(&args.downstream, &url, use_tls, resolvers).await?;
+    ReconnectConfig {
+        max_attempts: max_reconnect_attempts,
+        base_ms: reconnect_base_ms,
+        max_ms: reconnect_max_ms,
+    }
+    .validate()?;
 
     // DLQ (enabled by default): sink failures retry with backoff, then the
     // event is persisted for `pgx dlq replay` instead of being lost —
-    // `listen` has no broker/WAL to redeliver from.
-    let dlq = args.dlq.resolve(dlq_cfg);
+    // `listen` has no broker/WAL to redeliver from. Resolved before the
+    // sink is built so an invalid retry policy fails before connecting.
+    let dlq = args.dlq.resolve(dlq_cfg)?;
+
+    let sink: Arc<dyn Downstream> =
+        build_downstream(&args.downstream, &url, use_tls, resolvers).await?;
     let dlq_store = dlq.store;
     let retry_policy = dlq.retry;
     let sink_target = downstream_target(&args.downstream);
@@ -423,7 +508,7 @@ pub async fn run(
                 // The original code did `let tx = tx.clone()` inside spawn while keeping
                 // the original tx alive in this scope. That left a live sender dangling
                 // so rx.recv() would hang forever after the Drainer exited.
-                let behavior = args.channel_full_behavior.clone();
+                let behavior = args.channel_full_behavior.clone().unwrap_or_default();
                 let channel_capacity = match behavior {
                     ChannelFullBehavior::Grow => 100_000,
                     _ => 1024,
@@ -635,14 +720,18 @@ async fn build_downstream(
             use crate::downstream::rabbitmq::rabbitmq::{
                 ContractRabbitMqDownstream, SimpleRabbitMqDownstream,
             };
-            match a.mode {
+            let amqp_url = a
+                .amqp_url
+                .as_deref()
+                .unwrap_or("amqp://guest:guest@localhost:5672/%2F");
+            let exchange = a.exchange.as_deref().unwrap_or("pgx");
+            let routing_key = a.routing_key.as_deref().unwrap_or("pgx.notify");
+            match ForwardMode::or_default(a.mode) {
                 ForwardMode::Simple => Ok(Arc::new(
-                    SimpleRabbitMqDownstream::connect(&a.amqp_url, &a.exchange, &a.routing_key)
-                        .await?,
+                    SimpleRabbitMqDownstream::connect(amqp_url, exchange, routing_key).await?,
                 )),
                 ForwardMode::Contract => Ok(Arc::new(
-                    ContractRabbitMqDownstream::connect(&a.amqp_url, &a.exchange, &a.routing_key)
-                        .await?,
+                    ContractRabbitMqDownstream::connect(amqp_url, exchange, routing_key).await?,
                 )),
             }
         }
@@ -650,34 +739,39 @@ async fn build_downstream(
         #[cfg(feature = "kafka")]
         DownstreamCommand::Kafka(a) => {
             use crate::downstream::kafka::kafka::{ContractKafkaDownstream, SimpleKafkaDownstream};
-            match a.mode {
-                ForwardMode::Simple => Ok(Arc::new(SimpleKafkaDownstream::connect(
-                    &a.brokers, &a.topic,
-                )?)),
-                ForwardMode::Contract => Ok(Arc::new(ContractKafkaDownstream::connect(
-                    &a.brokers, &a.topic,
-                )?)),
+            let brokers = a.brokers.as_deref().unwrap_or("localhost:9092");
+            let topic = a.topic.as_deref().unwrap_or("pgx-notify");
+            match ForwardMode::or_default(a.mode) {
+                ForwardMode::Simple => {
+                    Ok(Arc::new(SimpleKafkaDownstream::connect(brokers, topic)?))
+                }
+                ForwardMode::Contract => {
+                    Ok(Arc::new(ContractKafkaDownstream::connect(brokers, topic)?))
+                }
             }
         }
 
         #[cfg(feature = "nats")]
         DownstreamCommand::Nats(a) => {
             use crate::downstream::nats::nats::{ContractNatsDownstream, SimpleNatsDownstream};
-            match a.mode {
+            let nats_url = a.nats_url.as_deref().unwrap_or("nats://localhost:4222");
+            let nats_subject = a.nats_subject.as_deref().unwrap_or("pgx.notify");
+            let nats_stream = a.nats_stream.as_deref().unwrap_or("pgx-events");
+            match ForwardMode::or_default(a.mode) {
                 ForwardMode::Simple => Ok(Arc::new(
                     SimpleNatsDownstream::connect(
-                        &a.nats_url,
-                        &a.nats_subject,
-                        &a.nats_stream,
+                        nats_url,
+                        nats_subject,
+                        nats_stream,
                         a.nats_create_stream,
                     )
                     .await?,
                 )),
                 ForwardMode::Contract => Ok(Arc::new(
                     ContractNatsDownstream::connect(
-                        &a.nats_url,
-                        &a.nats_subject,
-                        &a.nats_stream,
+                        nats_url,
+                        nats_subject,
+                        nats_stream,
                         a.nats_create_stream,
                     )
                     .await?,
@@ -695,8 +789,9 @@ async fn build_downstream(
                 anyhow::bail!("Webhook URL is required — provide --url, set WEBHOOK_URL env, or add sink.url in config");
             }
             let headers: HashMap<String, String> = a.headers.iter().cloned().collect();
-            match a.mode {
-                ForwardMode::Simple => Ok(Arc::new(SimpleWebhookDownstream::new(url))),
+            crate::downstream::delivery::webhook::validate_headers(&headers)?;
+            match ForwardMode::or_default(a.mode) {
+                ForwardMode::Simple => Ok(Arc::new(SimpleWebhookDownstream::new(url, headers))),
                 ForwardMode::Contract => Ok(Arc::new(ContractWebhookDownstream::new(url, headers))),
             }
         }
@@ -704,13 +799,21 @@ async fn build_downstream(
         DownstreamCommand::Shell(a) => {
             use crate::downstream::shell::shell::ShellDownstream;
             let command = a.command.as_deref().unwrap_or_default();
-            if command.is_empty() {
-                anyhow::bail!(
-                    "Shell command is required — provide --command or add sink.command in config"
-                );
-            }
-            let base_env: HashMap<String, String> = a.envs.iter().cloned().collect();
-            let contract_mode = matches!(a.mode, ForwardMode::Contract);
+            crate::downstream::delivery::shell::validate_shell_command(command)
+                .map_err(|_| anyhow::anyhow!(
+                    "Shell command is required — provide a non-empty --command or add sink.command in config"
+                ))?;
+            let base_env = crate::downstream::delivery::shell::validate_shell_envs(
+                &a.envs,
+                &[
+                    "PGX_CHANNEL",
+                    "PGX_PID",
+                    "PGX_PAYLOAD",
+                    "PGX_EVENT_TYPE",
+                    "PGX_SCHEMA_VERSION",
+                ],
+            )?;
+            let contract_mode = matches!(a.mode, Some(ForwardMode::Contract));
             Ok(Arc::new(ShellDownstream::new(
                 command,
                 base_env,
@@ -725,6 +828,7 @@ async fn build_downstream(
             use std::path::PathBuf;
             use std::sync::Arc;
 
+            crate::utils::validate_id_field(a.id_field.as_deref())?;
             let pool = Arc::new(QueryConn::connect(url, use_tls).await?);
             let es_url = a.es_url.as_deref().unwrap_or("http://localhost:9200");
             let index = a.index.as_deref().unwrap_or("pgx");
@@ -759,11 +863,19 @@ async fn build_downstream(
 fn downstream_target(cmd: &DownstreamCommand) -> Option<String> {
     match cmd {
         #[cfg(feature = "rabbitmq")]
-        DownstreamCommand::Rabbitmq(a) => Some(format!("{}/{}", a.exchange, a.routing_key)),
+        DownstreamCommand::Rabbitmq(a) => Some(format!(
+            "{}/{}",
+            a.exchange.as_deref().unwrap_or("pgx"),
+            a.routing_key.as_deref().unwrap_or("pgx.notify")
+        )),
         #[cfg(feature = "kafka")]
-        DownstreamCommand::Kafka(a) => Some(a.topic.clone()),
+        DownstreamCommand::Kafka(a) => Some(a.topic.clone().unwrap_or_else(|| "pgx-notify".into())),
         #[cfg(feature = "nats")]
-        DownstreamCommand::Nats(a) => Some(a.nats_subject.clone()),
+        DownstreamCommand::Nats(a) => Some(
+            a.nats_subject
+                .clone()
+                .unwrap_or_else(|| "pgx.notify".into()),
+        ),
         #[cfg(feature = "webhook")]
         DownstreamCommand::Webhook(a) => a.url.clone(),
         DownstreamCommand::Shell(_) => None,
@@ -777,14 +889,14 @@ fn downstream_target(cmd: &DownstreamCommand) -> Option<String> {
 fn downstream_mode(cmd: &DownstreamCommand) -> Option<String> {
     let mode = match cmd {
         #[cfg(feature = "rabbitmq")]
-        DownstreamCommand::Rabbitmq(a) => Some(&a.mode),
+        DownstreamCommand::Rabbitmq(a) => Some(ForwardMode::or_default(a.mode)),
         #[cfg(feature = "kafka")]
-        DownstreamCommand::Kafka(a) => Some(&a.mode),
+        DownstreamCommand::Kafka(a) => Some(ForwardMode::or_default(a.mode)),
         #[cfg(feature = "nats")]
-        DownstreamCommand::Nats(a) => Some(&a.mode),
+        DownstreamCommand::Nats(a) => Some(ForwardMode::or_default(a.mode)),
         #[cfg(feature = "webhook")]
-        DownstreamCommand::Webhook(a) => Some(&a.mode),
-        DownstreamCommand::Shell(a) => Some(&a.mode),
+        DownstreamCommand::Webhook(a) => Some(ForwardMode::or_default(a.mode)),
+        DownstreamCommand::Shell(a) => Some(ForwardMode::or_default(a.mode)),
         #[cfg(feature = "elasticsearch")]
         DownstreamCommand::Elasticsearch(_) => None,
     };
@@ -949,5 +1061,202 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("connection closed"), "{err}");
+    }
+
+    #[test]
+    fn config_kv_merge_fills_empty_cli_and_rejects_malformed() {
+        // Config shell envs / webhook headers used to be dropped.
+        let mut target: Vec<(String, String)> = Vec::new();
+        merge_config_kv(
+            &mut target,
+            &Some(vec!["Authorization=Bearer x".into(), "A=b=c".into()]),
+            "webhook header",
+        )
+        .unwrap();
+        assert_eq!(
+            target,
+            vec![
+                ("Authorization".to_string(), "Bearer x".to_string()),
+                ("A".to_string(), "b=c".to_string())
+            ]
+        );
+        // CLI wins: non-empty target is left alone.
+        merge_config_kv(&mut target, &Some(vec!["C=d".into()]), "shell env").unwrap();
+        assert_eq!(target.len(), 2);
+        // No `=`: loud error, entry (possibly a bare secret) not echoed.
+        let mut empty: Vec<(String, String)> = Vec::new();
+        let err = merge_config_kv(&mut empty, &Some(vec!["bare-secret".into()]), "shell env")
+            .unwrap_err();
+        assert!(err.to_string().contains("NAME=value"), "{err}");
+        assert!(!err.to_string().contains("bare-secret"), "{err}");
+    }
+
+    #[test]
+    fn config_mode_typo_fails_instead_of_silent_default() {
+        let mut mode = None;
+        let err = apply_config_mode(&mut mode, &Some("contractt".to_string())).unwrap_err();
+        assert!(err.to_string().contains("contractt"), "{err}");
+        apply_config_mode(&mut mode, &Some("contract".to_string())).unwrap();
+        assert!(matches!(mode, Some(ForwardMode::Contract)));
+        apply_config_mode(&mut mode, &None).unwrap();
+        assert!(matches!(mode, Some(ForwardMode::Contract)));
+        // An explicit CLI --mode is never overridden by config, but a
+        // typo'd config value still fails loudly.
+        let mut cli = Some(ForwardMode::Simple);
+        apply_config_mode(&mut cli, &Some("contract".to_string())).unwrap();
+        assert!(matches!(cli, Some(ForwardMode::Simple)));
+        assert!(apply_config_mode(&mut cli, &Some("contractt".to_string())).is_err());
+    }
+
+    // With no sink features compiled, Shell is the only variant and
+    // the let-else below is irrefutable.
+    #[allow(irrefutable_let_patterns)]
+    #[test]
+    fn config_sink_fills_gaps_but_never_overrides_cli() {
+        // Shell is always compiled: explicit CLI command/mode survive a
+        // config sink; unset fields are filled from config.
+        let mut cmd = DownstreamCommand::Shell(ShellArgs {
+            command: Some("cli-cmd".into()),
+            envs: Vec::new(),
+            mode: Some(ForwardMode::Simple),
+        });
+        merge_sink_config(
+            &mut cmd,
+            &DownstreamSinkKind::Shell {
+                command: "config-cmd".into(),
+                envs: Some(vec!["A=b".into()]),
+                mode: Some("contract".into()),
+            },
+        )
+        .unwrap();
+        let DownstreamCommand::Shell(a) = &cmd else {
+            panic!("expected shell downstream");
+        };
+        assert_eq!(a.command.as_deref(), Some("cli-cmd"));
+        assert!(matches!(a.mode, Some(ForwardMode::Simple)));
+        assert_eq!(a.envs, vec![("A".to_string(), "b".to_string())]);
+        #[cfg(feature = "rabbitmq")]
+        {
+            // The original bug: --exchange prod with a config exchange
+            // silently published to the config exchange.
+            let mut cmd = DownstreamCommand::Rabbitmq(RabbitmqArgs {
+                amqp_url: None,
+                exchange: Some("prod".into()),
+                routing_key: None,
+                mode: None,
+            });
+            merge_sink_config(
+                &mut cmd,
+                &DownstreamSinkKind::Rabbitmq {
+                    amqp_url: Some("amqp://config".into()),
+                    exchange: Some("dev".into()),
+                    routing_key: Some("rk".into()),
+                    mode: Some("contract".into()),
+                },
+            )
+            .unwrap();
+            let DownstreamCommand::Rabbitmq(a) = &cmd else {
+                panic!("expected rabbitmq downstream");
+            };
+            assert_eq!(a.exchange.as_deref(), Some("prod"));
+            assert_eq!(a.amqp_url.as_deref(), Some("amqp://config"));
+            assert_eq!(a.routing_key.as_deref(), Some("rk"));
+            assert!(matches!(a.mode, Some(ForwardMode::Contract)));
+        }
+    }
+    #[test]
+    fn empty_channel_and_destination_names_fail_at_startup() {
+        fn args(channels: Vec<String>, downstream: DownstreamCommand) -> ListenArgs {
+            ListenArgs {
+                channels,
+                max_reconnect_attempts: None,
+                reconnect_base_ms: None,
+                reconnect_max_ms: None,
+                channel_full_behavior: None,
+                dlq: DlqArgs::default(),
+                downstream,
+            }
+        }
+        let shell = || {
+            DownstreamCommand::Shell(ShellArgs {
+                command: Some("cat".into()),
+                envs: Vec::new(),
+                mode: Some(ForwardMode::Simple),
+            })
+        };
+        // Empty channel: LISTEN "" fails every session and the loop
+        // reconnects forever, forwarding nothing.
+        let err = validate_listen_names(&args(vec!["".into()], shell()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--channel"), "{err}");
+        assert!(validate_listen_names(&args(vec!["orders".into()], shell())).is_ok());
+        #[cfg(feature = "rabbitmq")]
+        {
+            let a = args(
+                vec!["orders".into()],
+                DownstreamCommand::Rabbitmq(RabbitmqArgs {
+                    amqp_url: Some("amqp://localhost".into()),
+                    exchange: Some("".into()),
+                    routing_key: Some("".into()), // legal AMQP binding key
+                    mode: Some(ForwardMode::Simple),
+                }),
+            );
+            let err = validate_listen_names(&a).unwrap_err().to_string();
+            assert!(err.contains("--exchange"), "{err}");
+        }
+        #[cfg(feature = "kafka")]
+        {
+            let a = args(
+                vec!["orders".into()],
+                DownstreamCommand::Kafka(KafkaArgs {
+                    brokers: Some("localhost:9092".into()),
+                    topic: Some("".into()),
+                    mode: Some(ForwardMode::Simple),
+                }),
+            );
+            assert!(validate_listen_names(&a).is_err());
+        }
+        #[cfg(feature = "nats")]
+        {
+            let a = args(
+                vec!["orders".into()],
+                DownstreamCommand::Nats(NatsArgs {
+                    nats_url: Some("nats://localhost:4222".into()),
+                    nats_subject: Some("pgx.notify".into()),
+                    nats_stream: Some("pgx-events".into()),
+                    nats_create_stream: false,
+                    mode: Some(ForwardMode::Simple),
+                }),
+            );
+            // Stream name without --nats-create-stream provisions
+            // nothing; publishing goes to the subject alone.
+            let err = validate_listen_names(&a).unwrap_err().to_string();
+            assert!(err.contains("--nats-create-stream"), "{err}");
+            let a = args(
+                vec!["orders".into()],
+                DownstreamCommand::Nats(NatsArgs {
+                    nats_url: Some("nats://localhost:4222".into()),
+                    nats_subject: Some("pgx.notify".into()),
+                    nats_stream: Some("pgx-events".into()),
+                    nats_create_stream: true,
+                    mode: Some(ForwardMode::Simple),
+                }),
+            );
+            assert!(validate_listen_names(&a).is_ok());
+        }
+        #[cfg(feature = "elasticsearch")]
+        {
+            let a = args(
+                vec!["orders".into()],
+                DownstreamCommand::Elasticsearch(ElasticsearchArgs {
+                    es_url: None,
+                    index: Some("".into()),
+                    id_field: None,
+                    schema_dir: None,
+                }),
+            );
+            assert!(validate_listen_names(&a).is_err());
+        }
     }
 }

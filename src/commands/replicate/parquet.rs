@@ -15,14 +15,19 @@ use crate::replication::lsn::Lsn;
 
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct ParquetArgs {
-    #[arg(long, default_value = "./parquet_output")]
-    pub output_dir: String,
-    #[arg(long, default_value = "100000")]
-    pub max_rows: usize,
-    #[arg(long, default_value = "300")]
-    pub flush_interval: u64,
-    #[arg(long, default_value = "snappy")]
-    pub compression: String,
+    /// Output directory (default: ./parquet_output).
+    #[arg(long)]
+    pub output_dir: Option<String>,
+    /// Flush after this many buffered rows (default: 100000).
+    #[arg(long)]
+    pub max_rows: Option<usize>,
+    /// Flush at least this often, in seconds (default: 300).
+    #[arg(long)]
+    pub flush_interval: Option<u64>,
+    /// Compression: snappy, zstd, none, or uncompressed
+    /// (default: snappy).
+    #[arg(long)]
+    pub compression: Option<String>,
 }
 
 struct AccumulatedEvent {
@@ -55,8 +60,21 @@ struct ParquetSinkInner {
 }
 
 impl ParquetSink {
-    pub(crate) fn new(args: &ParquetArgs) -> Self {
-        ParquetSink {
+    pub(crate) fn new(args: &ParquetArgs) -> Result<Self> {
+        // Defaults resolve here, not in clap, so config merging can
+        // tell an explicit CLI flag from an unset one (config used
+        // to overwrite `--output-dir prod` with its own value).
+        let output_dir = args.output_dir.as_deref().unwrap_or("./parquet_output");
+        let max_rows = args.max_rows.unwrap_or(100_000);
+        let flush_interval = args.flush_interval.unwrap_or(300);
+        let compression = args.compression.as_deref().unwrap_or("snappy");
+        crate::utils::validate_parquet_compression(compression)?;
+        // Backstop for every construction path (CLI, --sink, config,
+        // DLQ replay): PathBuf("") joins into the current directory.
+        crate::utils::validate_destination_name("--output-dir", Some(output_dir))?;
+        crate::utils::validate_batch_threshold("--max-rows", max_rows as u64)?;
+        crate::utils::validate_batch_threshold("--flush-interval", flush_interval)?;
+        Ok(ParquetSink {
             inner: Mutex::new(ParquetSinkInner {
                 buffers: HashMap::new(),
                 buffered_bytes: 0,
@@ -64,12 +82,12 @@ impl ParquetSink {
                 max_buffered_lsn: Lsn::ZERO,
                 durable_lsn: Lsn::ZERO,
             }),
-            max_rows: args.max_rows,
+            max_rows,
             max_buffer_bytes: MAX_BUFFERED_BYTES,
-            flush_interval: Duration::from_secs(args.flush_interval),
-            compression: args.compression.clone(),
-            output_dir: PathBuf::from(&args.output_dir),
-        }
+            flush_interval: Duration::from_secs(flush_interval),
+            compression: compression.to_string(),
+            output_dir: PathBuf::from(output_dir),
+        })
     }
 
     /// Override the byte budget. DLQ batch replay sets it unbounded and
@@ -366,7 +384,10 @@ fn flush_table(
         let parquet_compression = match compression {
             "zstd" => ParquetCompression::ZSTD(ZstdLevel::try_new(3).unwrap_or_default()),
             "none" | "uncompressed" => ParquetCompression::UNCOMPRESSED,
-            _ => ParquetCompression::SNAPPY,
+            "snappy" => ParquetCompression::SNAPPY,
+            other => anyhow::bail!(
+                "invalid compression {other:?}: expected snappy, zstd, none, or uncompressed"
+            ),
         };
         let props = WriterProperties::builder()
             .set_compression(parquet_compression)
@@ -456,11 +477,12 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let sink = ParquetSink::new(&ParquetArgs {
-            output_dir: dir.path().to_string_lossy().into_owned(),
-            max_rows: 100,
-            flush_interval: 3600,
-            compression: "none".to_string(),
-        });
+            output_dir: Some(dir.path().to_string_lossy().into_owned()),
+            max_rows: Some(100),
+            flush_interval: Some(3600),
+            compression: Some("none".to_string()),
+        })
+        .unwrap();
         let env = HashMap::from([(PGX_LSN.to_string(), "0/1A2B3C".to_string())]);
         let json = insert_json("0/1A2B3C#0");
         sink.send_wal(&json, &env).await.unwrap();
@@ -505,11 +527,12 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let sink = ParquetSink::new(&ParquetArgs {
-            output_dir: dir.path().to_string_lossy().into_owned(),
-            max_rows: 100,
-            flush_interval: 3600,
-            compression: "none".to_string(),
-        });
+            output_dir: Some(dir.path().to_string_lossy().into_owned()),
+            max_rows: Some(100),
+            flush_interval: Some(3600),
+            compression: Some("none".to_string()),
+        })
+        .unwrap();
         let env = HashMap::from([(PGX_LSN.to_string(), "0/2A".to_string())]);
         sink.send_wal(&insert_json("0/2A#0"), &env).await.unwrap();
         sink.flush().await.unwrap();
@@ -525,11 +548,12 @@ mod tests {
     async fn buffered_events_cap_durable_lsn_until_flush() {
         let dir = tempfile::tempdir().unwrap();
         let sink = ParquetSink::new(&ParquetArgs {
-            output_dir: dir.path().to_string_lossy().into_owned(),
-            max_rows: 100,
-            flush_interval: 3600,
-            compression: "none".to_string(),
-        });
+            output_dir: Some(dir.path().to_string_lossy().into_owned()),
+            max_rows: Some(100),
+            flush_interval: Some(3600),
+            compression: Some("none".to_string()),
+        })
+        .unwrap();
         assert_eq!(sink.durable_lsn(), None, "empty buffers cap nothing");
         let env = HashMap::from([(PGX_LSN.to_string(), "0/2A".to_string())]);
         sink.send_wal(&insert_json("0/2A#0"), &env).await.unwrap();
@@ -550,11 +574,12 @@ mod tests {
         let blocker = dir.path().join("not-a-dir");
         std::fs::write(&blocker, b"x").unwrap();
         let mut sink = ParquetSink::new(&ParquetArgs {
-            output_dir: blocker.to_string_lossy().into_owned(),
-            max_rows: 1,
-            flush_interval: 3600,
-            compression: "none".to_string(),
-        });
+            output_dir: Some(blocker.to_string_lossy().into_owned()),
+            max_rows: Some(1),
+            flush_interval: Some(3600),
+            compression: Some("none".to_string()),
+        })
+        .unwrap();
         let env = HashMap::from([(PGX_LSN.to_string(), "0/2A".to_string())]);
         assert!(
             sink.send_wal(&insert_json("0/2A#0"), &env).await.is_err(),
@@ -578,11 +603,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let json = insert_json("0/2A#0");
         let sink = ParquetSink::new(&ParquetArgs {
-            output_dir: dir.path().to_string_lossy().into_owned(),
-            max_rows: 100_000,
-            flush_interval: 3600,
-            compression: "none".to_string(),
+            output_dir: Some(dir.path().to_string_lossy().into_owned()),
+            max_rows: Some(100_000),
+            flush_interval: Some(3600),
+            compression: Some("none".to_string()),
         })
+        .unwrap()
         .with_max_buffer_bytes(json.len());
         let env = HashMap::from([(PGX_LSN.to_string(), "0/2A".to_string())]);
         sink.send_wal(&json, &env).await.unwrap();
@@ -592,5 +618,17 @@ mod tests {
             "byte budget reached: flushed without waiting for rows/time"
         );
         assert!(!find_parquet(dir.path()).as_os_str().is_empty());
+    }
+
+    #[test]
+    fn invalid_compression_is_rejected_at_construction() {
+        // A typo used to silently fall back to snappy at flush time.
+        let args = ParquetArgs {
+            output_dir: Some("./unused".to_string()),
+            max_rows: Some(1),
+            flush_interval: Some(1),
+            compression: Some("gzip".to_string()),
+        };
+        assert!(ParquetSink::new(&args).is_err());
     }
 }

@@ -12,16 +12,22 @@ use crate::replication::lsn::Lsn;
 
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct IcebergArgs {
-    #[arg(long, default_value = "./iceberg_warehouse")]
-    pub warehouse_path: String,
-    #[arg(long, default_value = "default")]
-    pub namespace: String,
-    #[arg(long, default_value = "100000")]
-    pub max_rows: usize,
-    #[arg(long, default_value = "300")]
-    pub flush_interval: u64,
-    #[arg(long, default_value = "snappy")]
-    pub compression: String,
+    /// Warehouse directory (default: ./iceberg_warehouse).
+    #[arg(long)]
+    pub warehouse_path: Option<String>,
+    /// Iceberg namespace (default: default).
+    #[arg(long)]
+    pub namespace: Option<String>,
+    /// Commit after this many buffered rows (default: 100000).
+    #[arg(long)]
+    pub max_rows: Option<usize>,
+    /// Commit at least this often, in seconds (default: 300).
+    #[arg(long)]
+    pub flush_interval: Option<u64>,
+    /// Compression: snappy, zstd, none, or uncompressed
+    /// (default: snappy).
+    #[arg(long)]
+    pub compression: Option<String>,
 }
 
 struct AccumulatedEvent {
@@ -57,9 +63,26 @@ struct IcebergSinkInner {
 
 impl IcebergSink {
     pub(crate) async fn new(args: &IcebergArgs) -> Result<Self> {
+        // Defaults resolve here, not in clap, so an explicit CLI
+        // flag is distinguishable from an unset one.
+        let warehouse_path = args
+            .warehouse_path
+            .as_deref()
+            .unwrap_or("./iceberg_warehouse");
+        let namespace = args.namespace.as_deref().unwrap_or("default");
+        let max_rows = args.max_rows.unwrap_or(100_000);
+        let flush_interval = args.flush_interval.unwrap_or(300);
+        let compression = args.compression.as_deref().unwrap_or("snappy");
+        crate::utils::validate_parquet_compression(compression)?;
+        // Backstop for every construction path (CLI, DLQ replay): an
+        // empty warehouse path resolves into the current directory.
+        crate::utils::validate_destination_name("--warehouse-path", Some(warehouse_path))?;
+        crate::utils::validate_destination_name("--namespace", Some(namespace))?;
+        crate::utils::validate_batch_threshold("--max-rows", max_rows as u64)?;
+        crate::utils::validate_batch_threshold("--flush-interval", flush_interval)?;
         // Shared builder: guarantees files land on disk (see
         // utils::iceberg_catalog for the in-memory-storage trap).
-        let catalog = crate::utils::iceberg_catalog::local_catalog(&args.warehouse_path).await?;
+        let catalog = crate::utils::iceberg_catalog::local_catalog(warehouse_path).await?;
 
         Ok(IcebergSink {
             catalog,
@@ -70,12 +93,12 @@ impl IcebergSink {
                 max_buffered_lsn: Lsn::ZERO,
                 durable_lsn: Lsn::ZERO,
             }),
-            max_rows: args.max_rows,
+            max_rows,
             max_buffer_bytes: MAX_BUFFERED_BYTES,
-            flush_interval: Duration::from_secs(args.flush_interval),
-            compression: args.compression.clone(),
-            namespace: args.namespace.clone(),
-            warehouse_path: args.warehouse_path.clone(),
+            flush_interval: Duration::from_secs(flush_interval),
+            compression: compression.to_string(),
+            namespace: namespace.to_string(),
+            warehouse_path: warehouse_path.to_string(),
         })
     }
 
@@ -423,6 +446,7 @@ async fn flush_table_to_iceberg(
         DataFileFormat::Parquet,
     );
 
+    crate::utils::validate_parquet_compression(compression)?;
     let writer_props = if compression == "zstd" {
         WriterProperties::builder()
             .set_compression(parquet::basic::Compression::ZSTD(
@@ -562,11 +586,11 @@ mod tests {
         let dir = tempfile::tempdir().context("Failed to create temp dir")?;
 
         let args = IcebergArgs {
-            warehouse_path: dir.path().to_str().unwrap().to_string(),
-            namespace: "test".to_string(),
-            max_rows: 100,
-            flush_interval: 3600,
-            compression: "none".to_string(),
+            warehouse_path: Some(dir.path().to_str().unwrap().to_string()),
+            namespace: Some("test".to_string()),
+            max_rows: Some(100),
+            flush_interval: Some(3600),
+            compression: Some("none".to_string()),
         };
 
         let sink = IcebergSink::new(&args).await?;
@@ -646,11 +670,11 @@ mod tests {
         let dir = tempfile::tempdir().context("Failed to create temp dir")?;
 
         let args = IcebergArgs {
-            warehouse_path: dir.path().to_str().unwrap().to_string(),
-            namespace: "test".to_string(),
-            max_rows: 100,
-            flush_interval: 3600,
-            compression: "snappy".to_string(),
+            warehouse_path: Some(dir.path().to_str().unwrap().to_string()),
+            namespace: Some("test".to_string()),
+            max_rows: Some(100),
+            flush_interval: Some(3600),
+            compression: Some("snappy".to_string()),
         };
 
         let sink = IcebergSink::new(&args).await?;
@@ -707,11 +731,11 @@ mod tests {
         let dir = tempfile::tempdir().context("Failed to create temp dir")?;
         let json = make_insert("users", &[("name", "Alice")]);
         let args = IcebergArgs {
-            warehouse_path: dir.path().to_str().unwrap().to_string(),
-            namespace: "test".to_string(),
-            max_rows: 100_000,
-            flush_interval: 3600,
-            compression: "none".to_string(),
+            warehouse_path: Some(dir.path().to_str().unwrap().to_string()),
+            namespace: Some("test".to_string()),
+            max_rows: Some(100_000),
+            flush_interval: Some(3600),
+            compression: Some("none".to_string()),
         };
         let sink = IcebergSink::new(&args)
             .await?
@@ -734,11 +758,11 @@ mod tests {
     async fn restart_preserves_previously_flushed_rows() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let args = IcebergArgs {
-            warehouse_path: dir.path().to_str().unwrap().to_string(),
-            namespace: "test".to_string(),
-            max_rows: 100,
-            flush_interval: 3600,
-            compression: "none".to_string(),
+            warehouse_path: Some(dir.path().to_str().unwrap().to_string()),
+            namespace: Some("test".to_string()),
+            max_rows: Some(100),
+            flush_interval: Some(3600),
+            compression: Some("none".to_string()),
         };
         let env = HashMap::from([(PGX_LSN.to_string(), "0/2A".to_string())]);
         {
@@ -774,11 +798,11 @@ mod tests {
     async fn concurrent_writers_do_not_drop_each_others_rows() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let args = IcebergArgs {
-            warehouse_path: dir.path().to_str().unwrap().to_string(),
-            namespace: "test".to_string(),
-            max_rows: 100,
-            flush_interval: 3600,
-            compression: "none".to_string(),
+            warehouse_path: Some(dir.path().to_str().unwrap().to_string()),
+            namespace: Some("test".to_string()),
+            max_rows: Some(100),
+            flush_interval: Some(3600),
+            compression: Some("none".to_string()),
         };
         let env = HashMap::from([(PGX_LSN.to_string(), "0/2A".to_string())]);
         let sink_a = IcebergSink::new(&args).await?;
@@ -796,13 +820,19 @@ mod tests {
             .await?;
         sink_a.flush().await?;
         // Fresh catalog over the warehouse sees the on-disk truth.
-        let catalog = crate::utils::iceberg_catalog::local_catalog(&args.warehouse_path).await?;
+        let catalog =
+            crate::utils::iceberg_catalog::local_catalog(args.warehouse_path.as_deref().unwrap())
+                .await?;
         let ident = iceberg::TableIdent::from_strs(["test", "public.users"])?;
         catalog
             .create_namespace(ident.namespace(), HashMap::new())
             .await?;
-        crate::utils::iceberg_catalog::register_existing(&catalog, &args.warehouse_path, &ident)
-            .await?;
+        crate::utils::iceberg_catalog::register_existing(
+            &catalog,
+            args.warehouse_path.as_deref().unwrap(),
+            &ident,
+        )
+        .await?;
         let table = catalog.load_table(&ident).await?;
         let batches: Vec<_> = table
             .scan()

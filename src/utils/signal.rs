@@ -34,11 +34,20 @@ pub async fn shutdown_signal() {
     }
 }
 
-/// Parse a KEY=VALUE string into a tuple.
+/// Parse a KEY=VALUE string into a tuple. The input is never echoed
+/// in errors: `--env`/`--header` values are routinely secrets, and a
+/// bare entry without `=` may be the secret itself.
 pub fn parse_key_val(s: &str) -> Result<(String, String), String> {
-    s.split_once('=')
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .ok_or_else(|| format!("Expected KEY=VALUE, got '{s}'"))
+    let (k, v) = s
+        .split_once('=')
+        .ok_or_else(|| "Expected KEY=VALUE (entry not shown: it may be a secret)".to_string())?;
+    if k.is_empty() {
+        return Err(
+            "Expected KEY=VALUE with a non-empty KEY (entry not shown: it may be a secret)"
+                .to_string(),
+        );
+    }
+    Ok((k.to_string(), v.to_string()))
 }
 
 /// Install the SIGINT/SIGTERM handlers once and broadcast the first signal
@@ -79,7 +88,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{spawn_shutdown_watcher, until_shutdown};
+    use super::{parse_key_val, spawn_shutdown_watcher, until_shutdown};
 
     #[tokio::test]
     async fn until_shutdown_returns_output_when_future_wins() {
@@ -108,6 +117,20 @@ mod tests {
             None
         );
         interrupter.await.unwrap();
+    }
+
+    #[test]
+    fn parse_key_val_never_echoes_the_entry() {
+        // A bare --header/--env entry may be the secret itself; clap
+        // prints this error verbatim, so it must not contain it.
+        for bad in ["bare-secret", "=bare-secret"] {
+            let err = parse_key_val(bad).unwrap_err();
+            assert!(!err.contains("bare-secret"), "{err}");
+        }
+        assert_eq!(
+            parse_key_val("Authorization=Bearer x").unwrap(),
+            ("Authorization".to_string(), "Bearer x".to_string())
+        );
     }
 
     #[tokio::test]

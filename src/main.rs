@@ -300,7 +300,22 @@ fn parse_cli() -> Cli {
             }
             cli
         }
-        Err(err) => std::process::exit(parse_error_exit_code(err.print(), err.exit_code())),
+        Err(err) => {
+            let code = err.exit_code();
+            // Clap echoes the rejected value (`invalid value '…' for
+            // '--env …'`): for the KEY=VALUE args that value is
+            // routinely a secret, and a bare entry may be the secret
+            // itself. Render those errors with the value redacted;
+            // everything else keeps clap's own printing (color, stream).
+            let printed = match redacted_parse_error(&err) {
+                Some(message) => {
+                    use std::io::Write;
+                    write!(std::io::stderr().lock(), "{message}")
+                }
+                None => err.print(),
+            };
+            std::process::exit(parse_error_exit_code(printed, code))
+        }
     }
 }
 
@@ -318,6 +333,29 @@ fn parse_bool_flag(value: &str) -> Result<bool, String> {
     }
 }
 
+/// Render a clap parse error with the rejected value redacted when it
+/// belongs to a secret-bearing KEY=VALUE arg (`--env`, `--header`,
+/// `--var`); `None` for every other error, which clap prints itself.
+fn redacted_parse_error(err: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue};
+    let arg = match err.get(ContextKind::InvalidArg) {
+        Some(ContextValue::String(arg)) => arg.as_str(),
+        _ => return None,
+    };
+    if !(arg.starts_with("--env") || arg.starts_with("--header") || arg.starts_with("--var")) {
+        return None;
+    }
+    let value = match err.get(ContextKind::InvalidValue) {
+        Some(ContextValue::String(value)) => value.as_str(),
+        _ => return None,
+    };
+    Some(
+        err.render()
+            .to_string()
+            .replace(&format!("'{value}'"), "'<redacted>'"),
+    )
+}
+
 fn parse_error_exit_code(print_result: std::io::Result<()>, clap_exit_code: i32) -> i32 {
     match print_result {
         Ok(()) => clap_exit_code,
@@ -328,14 +366,66 @@ fn parse_error_exit_code(print_result: std::io::Result<()>, clap_exit_code: i32)
     }
 }
 
+/// Resolve the log filter from `RUST_LOG`. Unset or empty means the
+/// documented default (`info`); a value that fails to parse must not
+/// silently become `info` — an operator who set `RUST_LOG=debg` (or a
+/// directive this build rejects) would otherwise debug with the wrong
+/// verbosity and no clue why. Warn on stderr and fall back, rather
+/// than failing startup: `RUST_LOG` is often set globally for other
+/// tools, and losing the CDC stream over a log typo is worse than
+/// running at `info` with the warning visible.
+fn env_filter_from(value: Option<&str>) -> (tracing_subscriber::EnvFilter, Option<String>) {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return (tracing_subscriber::EnvFilter::new("info"), None);
+    };
+    match tracing_subscriber::EnvFilter::try_new(value) {
+        Ok(filter) => (filter, None),
+        Err(e) => (
+            tracing_subscriber::EnvFilter::new("info"),
+            Some(format!(
+                "warning: ignoring invalid RUST_LOG ({e}); falling back to \"info\""
+            )),
+        ),
+    }
+}
+
+fn validate_no_global_connection_flags(
+    command: &str,
+    url: Option<&str>,
+    connection: Option<&str>,
+    tls: bool,
+    database_url_env: Option<&str>,
+) -> Result<()> {
+    if tls {
+        anyhow::bail!(
+            "--tls has no effect on `pgx {command}` (it does not open the              database connection); remove it instead of assuming the              operation is TLS-protected"
+        );
+    }
+    if let Some(name) = connection {
+        anyhow::bail!(
+            "-c/--conn {name} has no effect on `pgx {command}` (it does              not open the database connection); remove it instead of              assuming the operation is scoped to that profile"
+        );
+    }
+    if let Some(url) = url {
+        if Some(url) != database_url_env {
+            anyhow::bail!(
+                "-U/--url has no effect on `pgx {command}` (it does not                  open the database connection); remove it instead of                  assuming the operation targets that database"
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn run() -> Result<()> {
     let cli = parse_cli();
 
     // ── Initialise structured logging ─────────────────────────────────────────
     // Log level is controlled by RUST_LOG (defaults to "info").
     // JSON format is activated with --log-json or PGX_LOG_JSON=1.
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let (env_filter, filter_warning) = env_filter_from(std::env::var("RUST_LOG").ok().as_deref());
+    if let Some(warning) = filter_warning {
+        crate::eprintln_quiet!("{}", dlq::redact_secrets_full(&warning));
+    }
 
     if cli.log_json {
         tracing_subscriber::fmt()
@@ -356,6 +446,38 @@ async fn run() -> Result<()> {
     // Resolve connection URL: flag > named connection > config default.
     // The (optional) connection name is used to look up sink defaults.
     // Doctor handles its own URL internally (no URL required for diagnosis).
+    // Doctor first, before loading config: diagnosing a corrupt
+    // config is its job, so a load error here must not kill it before
+    // it can report INVALID. It loads (and reports) config itself.
+    if let Commands::Doctor(d) = &cli.command {
+        return doctor::run(d, cli.url.clone(), cli.connection.clone(), cli.tls).await;
+    }
+
+    // dlq/profiles never open the database connection the global
+    // -U/-c/--tls flags describe; accepting them silently would let
+    // `pgx -c prod dlq replay ...` look scoped to prod while it
+    // operates on the local DLQ file. DATABASE_URL is ambient (set
+    // for other commands in the same shell), so a -U value that
+    // merely echoes it is exempt, matching the env-backed sink URL
+    // exemptions elsewhere.
+    match &cli.command {
+        Commands::Dlq(_) => validate_no_global_connection_flags(
+            "dlq",
+            cli.url.as_deref(),
+            cli.connection.as_deref(),
+            cli.tls,
+            std::env::var("DATABASE_URL").ok().as_deref(),
+        )?,
+        Commands::Profiles(_) => validate_no_global_connection_flags(
+            "profiles",
+            cli.url.as_deref(),
+            cli.connection.as_deref(),
+            cli.tls,
+            std::env::var("DATABASE_URL").ok().as_deref(),
+        )?,
+        _ => {}
+    }
+
     let cfg = Config::load()?;
 
     // ── Commands that don't need a URL ──────────────────────────────────────
@@ -366,9 +488,6 @@ async fn run() -> Result<()> {
         return dlq_cmd::run(d, cfg.dlq.as_ref()).await;
     }
     match &cli.command {
-        Commands::Doctor(d) => {
-            return doctor::run(d, cli.url.clone(), cli.connection.clone()).await
-        }
         Commands::Profiles(p) => return profiles::run(p),
         #[cfg(feature = "mcp")]
         Commands::Mcp(m) => {
@@ -392,7 +511,7 @@ async fn run() -> Result<()> {
         Commands::Replicate(args) => {
             replicate::run(url, *args, conn, cli.tls, cfg.dlq.as_ref()).await
         }
-        Commands::Psql(args) => psql::run(url, args),
+        Commands::Psql(args) => psql::run(url, args, cli.tls),
         Commands::Consume(args) => {
             consume::run(
                 url,
@@ -475,6 +594,55 @@ mod panic_hook_tests {
     }
 
     #[test]
+    fn global_connection_flags_fail_on_commands_that_ignore_them() {
+        // dlq/profiles never open the database connection, so an
+        // explicit -U/-c/--tls must fail instead of looking scoped.
+        for command in ["dlq", "profiles"] {
+            assert!(
+                super::validate_no_global_connection_flags(
+                    command,
+                    Some("postgres://h/db"),
+                    None,
+                    false,
+                    None
+                )
+                .is_err(),
+                "{command} -U"
+            );
+            assert!(
+                super::validate_no_global_connection_flags(
+                    command,
+                    None,
+                    Some("prod"),
+                    false,
+                    None
+                )
+                .is_err(),
+                "{command} -c"
+            );
+            assert!(
+                super::validate_no_global_connection_flags(command, None, None, true, None)
+                    .is_err(),
+                "{command} --tls"
+            );
+            // Nothing given, and ambient DATABASE_URL echoed back
+            // by clap's env binding, both stay legal.
+            assert!(
+                super::validate_no_global_connection_flags(command, None, None, false, None)
+                    .is_ok()
+            );
+            assert!(super::validate_no_global_connection_flags(
+                command,
+                Some("postgres://h/db"),
+                None,
+                false,
+                Some("postgres://h/db")
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
     fn redacting_writer_masks_secrets_split_across_writes() {
         use std::io::Write as _;
         use std::sync::{Arc, Mutex};
@@ -546,6 +714,45 @@ mod sigpipe_tests {
     }
 
     #[test]
+    fn parse_error_redacts_secret_bearing_values() {
+        // Clap echoes the rejected value; for --env/--header/--var a
+        // bare entry may be the secret itself and must not reach
+        // stderr/logs. Other invalid values keep clap's message.
+        for argv in [
+            vec![
+                "pgx",
+                "replicate",
+                "shell",
+                "--command",
+                "true",
+                "--env",
+                "bare-secret",
+            ],
+            // --header only exists with the webhook feature.
+            #[cfg(feature = "webhook")]
+            vec![
+                "pgx",
+                "replicate",
+                "webhook",
+                "--url",
+                "http://h.example",
+                "--header",
+                "bare-secret",
+            ],
+            vec!["pgx", "graphql", "run", "q", "--var", "bare-secret"],
+        ] {
+            let err = Cli::try_parse_from(argv).err().expect("parse must fail");
+            let rendered = redacted_parse_error(&err).expect("redacted rendering");
+            assert!(!rendered.contains("bare-secret"), "{rendered}");
+            assert!(rendered.contains("'<redacted>'"), "{rendered}");
+        }
+        let err = Cli::try_parse_from(["pgx", "replicate", "--buffer-events", "abc", "stdout"])
+            .err()
+            .expect("parse must fail");
+        assert!(redacted_parse_error(&err).is_none());
+    }
+
+    #[test]
     fn parse_output_write_failure_fails_the_command() {
         // Help/version keep clap's 0 and usage errors its 2 only when
         // the text actually reached the operator; a failed write
@@ -585,6 +792,24 @@ mod sigpipe_tests {
     }
 
     #[test]
+    fn invalid_rust_log_warns_instead_of_silent_info_fallback() {
+        // Unset/empty is the documented default: no warning.
+        for value in [None, Some(""), Some("  ")] {
+            let (_, warning) = env_filter_from(value);
+            assert!(warning.is_none(), "{value:?}");
+        }
+        // A valid directive is honoured without a warning.
+        let (_, warning) = env_filter_from(Some("debug"));
+        assert!(warning.is_none());
+        // A typo must be loud: previously try_from_default_env's error
+        // was swallowed and the process ran at info with no clue.
+        let (_, warning) = env_filter_from(Some("debg=trace,!!!"));
+        let warning = warning.expect("invalid RUST_LOG must warn");
+        assert!(warning.contains("RUST_LOG"), "{warning}");
+        assert!(warning.contains("info"), "{warning}");
+    }
+
+    #[test]
     fn cli_definition_has_no_flag_collisions() {
         // Global flags (--log-json/--tls, dlq --path) propagate into
         // every subcommand; a subcommand defining the same id/long/
@@ -595,6 +820,38 @@ mod sigpipe_tests {
         // collision fails CI instead of an operator's --help.
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn every_clap_env_var_is_documented() {
+        // docs/environment.md is the auditable list of every env var
+        // pgx reads; a flag gaining an `env = "..."` binding without
+        // a row there would silently widen the operator surface
+        // (shared names like AMQP_URL feed several commands). Walk
+        // the whole clap tree so new subcommands are covered too.
+        use clap::CommandFactory;
+        fn collect(cmd: &clap::Command, out: &mut std::collections::BTreeSet<String>) {
+            for arg in cmd.get_arguments() {
+                if let Some(env) = arg.get_env() {
+                    out.insert(env.to_string_lossy().into_owned());
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                collect(sub, out);
+            }
+        }
+        let mut envs = std::collections::BTreeSet::new();
+        collect(&Cli::command(), &mut envs);
+        assert!(!envs.is_empty(), "clap tree exposed no env bindings");
+        let doc = include_str!("../docs/environment.md");
+        let missing: Vec<&String> = envs
+            .iter()
+            .filter(|env| !doc.contains(&format!("`{env}`")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "env vars bound in clap but missing from docs/environment.md: {missing:?}"
+        );
     }
 
     #[test]

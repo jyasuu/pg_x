@@ -17,17 +17,61 @@ pub struct PsqlArgs {
     pub file: Option<String>,
 }
 
-pub fn run(url: String, args: PsqlArgs) -> Result<()> {
+/// Argument vector for the psql child. Non-interactive runs (`-c`/`-f`)
+/// get `ON_ERROR_STOP=1`: psql's default for `-f` is to print the
+/// error, keep executing the rest of the script, and exit 0, so
+/// `pgx psql -f migration.sql` reported success to scripts and
+/// supervisors even when statements failed (verified against
+/// PostgreSQL 16 psql: error mid-file, later statements still ran,
+/// exit 0; with ON_ERROR_STOP it stops and exits 3). The interactive
+/// session is untouched — there the operator sees each error and
+/// decides whether to continue.
+fn psql_args(url: &str, args: &PsqlArgs) -> Vec<String> {
+    let mut argv = vec![url.to_string()];
+    if args.command.is_some() || args.file.is_some() {
+        argv.push("-v".to_string());
+        argv.push("ON_ERROR_STOP=1".to_string());
+    }
+    if let Some(ref c) = args.command {
+        argv.push("-c".to_string());
+        argv.push(c.clone());
+    }
+    if let Some(ref f) = args.file {
+        argv.push("-f".to_string());
+        argv.push(f.clone());
+    }
+    argv
+}
+
+pub fn run(url: String, args: PsqlArgs, use_tls: bool) -> Result<()> {
+    validate_args(&args)?;
+    // --tls was silently dropped here: psql received the URL as-is,
+    // so libpq's default sslmode=prefer could fall back to plain
+    // text while the operator believed TLS was required. Translate
+    // the flag into the connection string psql actually honours,
+    // and forward pgx's private-CA / client-identity env to the
+    // libpq equivalents when the operator has not set those.
+    let url = if use_tls {
+        require_tls_connstring(&url)?
+    } else {
+        url
+    };
     let psql = which_psql()?;
 
     let mut cmd = Command::new(&psql);
-    cmd.arg(url);
-
-    if let Some(ref c) = args.command {
-        cmd.arg("-c").arg(c);
-    }
-    if let Some(ref f) = args.file {
-        cmd.arg("-f").arg(f);
+    cmd.args(psql_args(&url, &args));
+    if use_tls {
+        for (pgx_var, libpq_var) in [
+            ("PGX_TLS_CA", "PGSSLROOTCERT"),
+            ("PGX_TLS_CERT", "PGSSLCERT"),
+            ("PGX_TLS_KEY", "PGSSLKEY"),
+        ] {
+            if std::env::var_os(libpq_var).is_none() {
+                if let Some(value) = std::env::var_os(pgx_var) {
+                    cmd.env(libpq_var, value);
+                }
+            }
+        }
     }
 
     let status = cmd
@@ -38,6 +82,59 @@ pub fn run(url: String, args: PsqlArgs) -> Result<()> {
         anyhow::bail!("psql exited with status: {}", status);
     }
 
+    Ok(())
+}
+
+/// Rewrite a connection string so libpq requires TLS. An explicit
+/// `sslmode=disable` contradicts `--tls` and fails loudly naming
+/// both; `allow`/`prefer` (which may fall back to plain text) are
+/// upgraded to `require`; `require`/`verify-ca`/`verify-full` are
+/// already at least as strong and pass through. Handles both the
+/// URI form (`?sslmode=...`) and the keyword form (`sslmode=...`).
+fn require_tls_connstring(url: &str) -> Result<String> {
+    let lower = url.to_ascii_lowercase();
+    if let Some(pos) = lower.find("sslmode=") {
+        let value_start = pos + "sslmode=".len();
+        let value_end = lower[value_start..]
+            .find(|c: char| c == '&' || c.is_whitespace())
+            .map(|i| value_start + i)
+            .unwrap_or(url.len());
+        let value = &lower[value_start..value_end];
+        return match value {
+            "disable" => anyhow::bail!(
+                "--tls conflicts with sslmode=disable in the connection                  string; remove one instead of guessing which wins"
+            ),
+            "allow" | "prefer" => Ok(format!(
+                "{}require{}",
+                &url[..value_start],
+                &url[value_end..]
+            )),
+            "require" | "verify-ca" | "verify-full" => Ok(url.to_string()),
+            other => anyhow::bail!(
+                "unrecognized sslmode={other} in the connection string;                  cannot tell whether --tls is honoured"
+            ),
+        };
+    }
+    if url.contains("://") {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        Ok(format!("{url}{sep}sslmode=require"))
+    } else {
+        Ok(format!("{} sslmode=require", url.trim_end()))
+    }
+}
+
+/// `psql -c ''` exits 0 having run nothing, so an unset env var
+/// expanded into `-c` reported success to scripts — the same fake
+/// success `query -q ''` had. `-f ''` fails in psql, but only after
+/// the lookup; name the flag up front instead.
+fn validate_args(args: &PsqlArgs) -> Result<()> {
+    if let Some(command) = &args.command {
+        crate::utils::validate_sql_not_empty(command)
+            .map_err(|e| anyhow::anyhow!("invalid -c/--command: {e}"))?;
+    }
+    if args.file.as_deref() == Some("") {
+        anyhow::bail!("invalid -f/--file: must not be empty");
+    }
     Ok(())
 }
 
@@ -84,6 +181,71 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn non_interactive_psql_stops_on_error_interactive_untouched() {
+        let file = PsqlArgs {
+            command: None,
+            file: Some("migration.sql".to_string()),
+        };
+        assert_eq!(
+            psql_args("postgres://h/db", &file),
+            [
+                "postgres://h/db",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-f",
+                "migration.sql"
+            ]
+        );
+        let command = PsqlArgs {
+            command: Some("select 1".to_string()),
+            file: None,
+        };
+        assert_eq!(
+            psql_args("postgres://h/db", &command),
+            ["postgres://h/db", "-v", "ON_ERROR_STOP=1", "-c", "select 1"]
+        );
+        let interactive = PsqlArgs {
+            command: None,
+            file: None,
+        };
+        assert_eq!(
+            psql_args("postgres://h/db", &interactive),
+            ["postgres://h/db"]
+        );
+    }
+
+    #[test]
+    fn empty_command_and_file_fail_instead_of_reporting_success() {
+        for args in [
+            PsqlArgs {
+                command: Some(String::new()),
+                file: None,
+            },
+            PsqlArgs {
+                command: Some("  -- only a comment".into()),
+                file: None,
+            },
+            PsqlArgs {
+                command: None,
+                file: Some(String::new()),
+            },
+        ] {
+            let err = validate_args(&args).unwrap_err().to_string();
+            assert!(err.contains("must not be empty"), "{err}");
+        }
+        assert!(validate_args(&PsqlArgs {
+            command: Some("select 1".into()),
+            file: None,
+        })
+        .is_ok());
+        assert!(validate_args(&PsqlArgs {
+            command: None,
+            file: None
+        })
+        .is_ok());
+    }
+
+    #[test]
     fn psql_lookup_skips_wedged_and_failing_candidates() {
         // A wedged candidate is killed at the probe deadline and the
         // next candidate is tried, instead of hanging the lookup.
@@ -102,5 +264,39 @@ mod tests {
         assert_eq!(found.as_deref(), Some("true"));
         assert!(start.elapsed() < Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_flag_rewrites_connstring_to_require_tls() {
+        // Absent sslmode: appended in both connstring forms.
+        assert_eq!(
+            require_tls_connstring("postgres://h/db").unwrap(),
+            "postgres://h/db?sslmode=require"
+        );
+        assert_eq!(
+            require_tls_connstring("postgres://h/db?application_name=x").unwrap(),
+            "postgres://h/db?application_name=x&sslmode=require"
+        );
+        assert_eq!(
+            require_tls_connstring("host=h dbname=db").unwrap(),
+            "host=h dbname=db sslmode=require"
+        );
+        // allow/prefer may fall back to plain text: upgraded.
+        assert_eq!(
+            require_tls_connstring("postgres://h/db?sslmode=prefer").unwrap(),
+            "postgres://h/db?sslmode=require"
+        );
+        assert_eq!(
+            require_tls_connstring("host=h sslmode=allow dbname=db").unwrap(),
+            "host=h sslmode=require dbname=db"
+        );
+        // Already strong: untouched.
+        for strong in ["require", "verify-ca", "verify-full"] {
+            let url = format!("postgres://h/db?sslmode={strong}");
+            assert_eq!(require_tls_connstring(&url).unwrap(), url);
+        }
+        // Contradiction / nonsense: fail naming the conflict.
+        assert!(require_tls_connstring("postgres://h/db?sslmode=disable").is_err());
+        assert!(require_tls_connstring("postgres://h/db?sslmode=bogus").is_err());
     }
 }

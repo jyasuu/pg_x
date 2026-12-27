@@ -15,13 +15,15 @@ pub mod webhook {
     pub struct SimpleWebhookDownstream {
         webhook: Webhook,
         url: String,
+        headers: HashMap<String, String>,
     }
 
     impl SimpleWebhookDownstream {
-        pub fn new(url: impl Into<String>) -> Self {
+        pub fn new(url: impl Into<String>, headers: HashMap<String, String>) -> Self {
             Self {
                 webhook: Webhook::new(),
                 url: url.into(),
+                headers,
             }
         }
     }
@@ -35,8 +37,11 @@ pub mod webhook {
         async fn send(&self, event: &NotifyEvent) -> Result<()> {
             let msg = SimpleMessage::from(event);
             let body = serde_json::to_value(&msg)?;
+            // Operator headers (typically Authorization) apply in
+            // simple mode too; they used to be silently dropped here,
+            // so the default mode sent unauthenticated requests.
             self.webhook
-                .post(&self.url, &HashMap::new(), &body, None)
+                .post(&self.url, &self.headers, &body, None)
                 .await
         }
     }
@@ -85,6 +90,62 @@ pub mod webhook {
                     .post(&self.default_url, &self.default_headers, &body, None)
                     .await
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        #[tokio::test]
+        async fn simple_mode_sends_operator_headers() {
+            // Regression: simple mode (the listen default) dropped
+            // --header/config headers entirely, sending
+            // unauthenticated requests.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let captured = Arc::new(Mutex::new(String::new()));
+            let captured_w = captured.clone();
+            std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match sock.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                *captured_w.lock().unwrap() = String::from_utf8_lossy(&buf).to_string();
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            });
+
+            let headers: HashMap<String, String> =
+                [("Authorization".into(), "Bearer test-token".into())].into();
+            let ds = SimpleWebhookDownstream::new(format!("http://{addr}"), headers);
+            ds.send(&NotifyEvent {
+                channel: "orders".into(),
+                payload: "{}".into(),
+                pid: 1,
+            })
+            .await
+            .unwrap();
+
+            let raw = captured.lock().unwrap().clone();
+            assert!(
+                raw.to_lowercase()
+                    .contains("authorization: bearer test-token"),
+                "raw request: {raw}"
+            );
         }
     }
 }

@@ -96,6 +96,23 @@ impl WalSink for StdoutSink {
     }
 }
 
+/// `PGX_*` keys pgx injects per event (event_env + PGX_PAYLOAD); an
+/// operator `--env` with one of these names would be silently
+/// overwritten, or leak into events that do not set it.
+const SHELL_RESERVED_ENV: &[&str] = &[
+    "PGX_OP",
+    "PGX_SCHEMA",
+    "PGX_TABLE",
+    "PGX_LSN",
+    "PGX_NEW",
+    "PGX_OLD",
+    "PGX_XID",
+    "PGX_TABLES",
+    "PGX_PAYLOAD",
+    "PGX_EVENT_ID",
+    "PGX_SOURCE",
+];
+
 struct ShellWalSink {
     shell: crate::downstream::delivery::shell::Shell,
     base_env: HashMap<String, String>,
@@ -469,14 +486,16 @@ pub(crate) async fn build_wal_sink(cmd: &ReplicateDownstreamCommand) -> Result<A
 
         ReplicateDownstreamCommand::Shell(a) => {
             let command = a.command.as_deref().unwrap_or_default();
-            if command.is_empty() {
-                anyhow::bail!(
-                    "Shell command is required — provide --command or add sink.command in config"
-                );
-            }
+            crate::downstream::delivery::shell::validate_shell_command(command)
+                .map_err(|_| anyhow::anyhow!(
+                    "Shell command is required — provide a non-empty --command or add sink.command in config"
+                ))?;
             Ok(Arc::new(ShellWalSink {
                 shell: crate::downstream::delivery::shell::Shell::new(command),
-                base_env: a.envs.iter().cloned().collect(),
+                base_env: crate::downstream::delivery::shell::validate_shell_envs(
+                    &a.envs,
+                    SHELL_RESERVED_ENV,
+                )?,
             }))
         }
 
@@ -486,52 +505,77 @@ pub(crate) async fn build_wal_sink(cmd: &ReplicateDownstreamCommand) -> Result<A
             if url.is_empty() {
                 anyhow::bail!("Webhook URL is required — provide --url, set WEBHOOK_URL env, or add sink.url in config");
             }
+            let default_headers: HashMap<String, String> = a.headers.iter().cloned().collect();
+            crate::downstream::delivery::webhook::validate_headers(&default_headers)?;
             Ok(Arc::new(WebhookWalSink {
                 client: crate::downstream::delivery::webhook::webhook_client(),
                 url: url.to_string(),
-                default_headers: a.headers.iter().cloned().collect(),
+                default_headers,
             }))
         }
 
         #[cfg(feature = "rabbitmq")]
         ReplicateDownstreamCommand::Rabbitmq(a) => Ok(Arc::new(
-            connect_rabbitmq_sink(&a.amqp_url, &a.exchange, &a.routing_key).await?,
+            connect_rabbitmq_sink(
+                a.amqp_url
+                    .as_deref()
+                    .unwrap_or("amqp://guest:guest@localhost:5672/%2F"),
+                a.exchange.as_deref().unwrap_or("pgx"),
+                a.routing_key.as_deref().unwrap_or("pgx.wal"),
+            )
+            .await?,
         )),
 
         #[cfg(feature = "kafka")]
         ReplicateDownstreamCommand::Kafka(a) => {
-            let producer = crate::downstream::delivery::kafka::producer_config(&a.brokers)?
-                .create()
-                .context("Failed to create Kafka producer")?;
+            let producer = crate::downstream::delivery::kafka::producer_config(
+                a.brokers.as_deref().unwrap_or("localhost:9092"),
+            )?
+            .create()
+            .context("Failed to create Kafka producer")?;
             Ok(Arc::new(KafkaWalSink {
                 producer,
-                topic: a.topic.clone(),
+                topic: a.topic.clone().unwrap_or_else(|| "pgx-wal".to_string()),
             }))
         }
 
         #[cfg(feature = "nats")]
         ReplicateDownstreamCommand::Nats(a) => {
-            let nats = crate::downstream::delivery::nats::Nats::connect(&a.nats_url).await?;
+            let nats = crate::downstream::delivery::nats::Nats::connect(
+                a.nats_url.as_deref().unwrap_or("nats://localhost:4222"),
+            )
+            .await?;
             if a.nats_create_stream {
-                nats.ensure_stream(&a.nats_stream, &a.nats_subject).await?;
+                nats.ensure_stream(
+                    a.nats_stream.as_deref().unwrap_or("pgx-events"),
+                    a.nats_subject.as_deref().unwrap_or("pgx.wal"),
+                )
+                .await?;
             }
             Ok(Arc::new(NatsWalSink {
                 nats,
-                subject: a.nats_subject.clone(),
+                subject: a
+                    .nats_subject
+                    .clone()
+                    .unwrap_or_else(|| "pgx.wal".to_string()),
             }))
         }
 
         #[cfg(feature = "elasticsearch")]
         ReplicateDownstreamCommand::Elasticsearch(a) => Ok(Arc::new(ElasticsearchWalSink {
-            es: crate::downstream::delivery::elasticsearch::Elasticsearch::new(&a.es_url)?,
-            index: a.index.clone(),
-            id_field: None,
+            es: crate::downstream::delivery::elasticsearch::Elasticsearch::new(
+                a.es_url.as_deref().unwrap_or("http://localhost:9200"),
+            )?,
+            index: a.index.clone().unwrap_or_else(|| "pgx-wal".to_string()),
+            id_field: a.id_field.clone(),
         })),
 
         ReplicateDownstreamCommand::Postgres(_) => Ok(Arc::new(NoopSink)),
 
         #[cfg(feature = "parquet")]
-        ReplicateDownstreamCommand::Parquet(a) => Ok(Arc::new(super::parquet::ParquetSink::new(a))),
+        ReplicateDownstreamCommand::Parquet(a) => {
+            Ok(Arc::new(super::parquet::ParquetSink::new(a)?))
+        }
 
         #[cfg(feature = "iceberg")]
         ReplicateDownstreamCommand::Iceberg(a) => {
@@ -540,23 +584,189 @@ pub(crate) async fn build_wal_sink(cmd: &ReplicateDownstreamCommand) -> Result<A
     }
 }
 
+/// Reject sink options replicate cannot honour instead of silently
+/// ignoring them. `mode` (simple|contract) is a listen/consume
+/// forwarding concept: replicate always forwards the WAL event as-is,
+/// so `mode=contract` (or a typo) in `--sink`/config would otherwise
+/// run in a different mode than configured. Likewise an ES
+/// `schema_dir` only means something to listen/consume. `mode=simple`
+/// describes what replicate actually does, so it stays accepted.
+/// Reject empty destination names on the primary downstream CLI
+/// (after config merge, before connecting anywhere). `--exchange ''`
+/// is the dangerous one: AMQP treats it as the default exchange, so
+/// publishes silently reroute to the queue named by the routing key
+/// instead of the configured exchange. `--routing-key ''` stays
+/// legal (a valid AMQP binding key), matching consume.
+pub(crate) fn validate_downstream_names(cmd: &ReplicateDownstreamCommand) -> Result<()> {
+    match cmd {
+        #[cfg(feature = "rabbitmq")]
+        ReplicateDownstreamCommand::Rabbitmq(a) => {
+            crate::utils::validate_destination_name("--exchange", a.exchange.as_deref())?;
+        }
+        #[cfg(feature = "kafka")]
+        ReplicateDownstreamCommand::Kafka(a) => {
+            crate::utils::validate_destination_name("--topic", a.topic.as_deref())?;
+        }
+        #[cfg(feature = "nats")]
+        ReplicateDownstreamCommand::Nats(a) => {
+            crate::utils::validate_destination_name("--nats-subject", a.nats_subject.as_deref())?;
+            crate::utils::validate_destination_name("--nats-stream", a.nats_stream.as_deref())?;
+            if a.nats_stream.is_some() && !a.nats_create_stream {
+                anyhow::bail!(
+                    "--nats-stream has no effect without --nats-create-stream: \
+                     publishing goes to the subject, and the stream name is only \
+                     used when provisioning it. Add --nats-create-stream or drop \
+                     --nats-stream"
+                );
+            }
+        }
+        #[cfg(feature = "elasticsearch")]
+        ReplicateDownstreamCommand::Elasticsearch(a) => {
+            crate::utils::validate_destination_name("--index", a.index.as_deref())?;
+        }
+        #[cfg(feature = "parquet")]
+        ReplicateDownstreamCommand::Parquet(a) => {
+            // An empty output dir is PathBuf("") — joins resolve into
+            // the current directory, silently archiving somewhere the
+            // operator never named.
+            crate::utils::validate_destination_name("--output-dir", a.output_dir.as_deref())?;
+            if let Some(n) = a.max_rows {
+                crate::utils::validate_batch_threshold("--max-rows", n as u64)?;
+            }
+            if let Some(n) = a.flush_interval {
+                crate::utils::validate_batch_threshold("--flush-interval", n)?;
+            }
+        }
+        #[cfg(feature = "iceberg")]
+        ReplicateDownstreamCommand::Iceberg(a) => {
+            crate::utils::validate_destination_name(
+                "--warehouse-path",
+                a.warehouse_path.as_deref(),
+            )?;
+            crate::utils::validate_destination_name("--namespace", a.namespace.as_deref())?;
+            if let Some(n) = a.max_rows {
+                crate::utils::validate_batch_threshold("--max-rows", n as u64)?;
+            }
+            if let Some(n) = a.flush_interval {
+                crate::utils::validate_batch_threshold("--flush-interval", n)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_replicate_sink_kind(kind: &DownstreamSinkKind) -> Result<()> {
+    validate_sink_kind(kind, true)
+}
+
+/// `check_orphan_stream` is off only for the pre-merge config check in
+/// `merge_config_sink`: a config `stream` paired with CLI
+/// `--nats-create-stream` is valid once merged, and the merged result
+/// is re-validated by `validate_downstream_names`.
+pub(crate) fn validate_sink_kind(
+    kind: &DownstreamSinkKind,
+    check_orphan_stream: bool,
+) -> Result<()> {
+    // Empty destination names in --sink/config: same trap as the
+    // primary CLI (empty exchange = AMQP default exchange reroute).
+    match kind {
+        DownstreamSinkKind::Rabbitmq { exchange, .. } => {
+            crate::utils::validate_destination_name("exchange", exchange.as_deref())?;
+        }
+        DownstreamSinkKind::Kafka { topic, .. } => {
+            crate::utils::validate_destination_name("topic", topic.as_deref())?;
+        }
+        DownstreamSinkKind::Nats {
+            subject,
+            stream,
+            create_stream,
+            ..
+        } => {
+            crate::utils::validate_destination_name("subject", subject.as_deref())?;
+            crate::utils::validate_destination_name("stream", stream.as_deref())?;
+            if check_orphan_stream && stream.is_some() && *create_stream != Some(true) {
+                anyhow::bail!(
+                    "nats sink stream has no effect without create_stream: \
+                     publishing goes to the subject, and the stream name is only \
+                     used when provisioning it. Set create_stream or drop stream"
+                );
+            }
+        }
+        DownstreamSinkKind::Elasticsearch { index, .. } => {
+            crate::utils::validate_destination_name("index", Some(index))?;
+        }
+        DownstreamSinkKind::Parquet {
+            output_dir,
+            max_rows,
+            flush_interval,
+            ..
+        } => {
+            crate::utils::validate_destination_name("output_dir", output_dir.as_deref())?;
+            if let Some(n) = max_rows {
+                crate::utils::validate_batch_threshold("max_rows", *n as u64)?;
+            }
+            if let Some(n) = flush_interval {
+                crate::utils::validate_batch_threshold("flush_interval", *n)?;
+            }
+        }
+        _ => {}
+    }
+    let mode = match kind {
+        DownstreamSinkKind::Shell { mode, .. }
+        | DownstreamSinkKind::Webhook { mode, .. }
+        | DownstreamSinkKind::Rabbitmq { mode, .. }
+        | DownstreamSinkKind::Kafka { mode, .. }
+        | DownstreamSinkKind::Nats { mode, .. } => mode.as_deref(),
+        DownstreamSinkKind::Elasticsearch {
+            schema_dir,
+            id_field,
+            ..
+        } => {
+            crate::utils::validate_id_field(id_field.as_deref())?;
+            if schema_dir.is_some() {
+                anyhow::bail!(
+                    "elasticsearch sink schema_dir is not supported by replicate \
+                     (it applies to listen/consume); remove it from the replicate sink config"
+                );
+            }
+            None
+        }
+        _ => None,
+    };
+    match mode {
+        None | Some("simple") => Ok(()),
+        Some(other) => anyhow::bail!(
+            "sink mode '{other}' is not supported by replicate (forwarding modes \
+             apply to listen/consume; replicate always forwards the WAL event as-is); \
+             remove mode from the replicate sink config"
+        ),
+    }
+}
+
 pub(crate) async fn build_sink_from_kind(kind: &DownstreamSinkKind) -> Result<Arc<dyn WalSink>> {
+    validate_replicate_sink_kind(kind)?;
     match kind {
         DownstreamSinkKind::Stdout { pretty } => Ok(Arc::new(StdoutSink {
             pretty: pretty.unwrap_or(false),
         })),
         DownstreamSinkKind::Shell { command, envs, .. } => {
-            if command.is_empty() {
-                anyhow::bail!("Shell sink requires command");
-            }
-            let mut base_env = HashMap::new();
+            crate::downstream::delivery::shell::validate_shell_command(command)?;
+            // An entry without '=' used to be silently dropped, same
+            // trap as config webhook headers.
+            let mut pairs = Vec::new();
             if let Some(env_list) = envs {
                 for e in env_list {
-                    if let Some((k, v)) = e.split_once('=') {
-                        base_env.insert(k.to_string(), v.to_string());
-                    }
+                    let (k, v) = e.split_once('=').ok_or_else(|| {
+                        anyhow::anyhow!("invalid shell env in config: expected NAME=value (entry not shown: it may be a secret)")
+                    })?;
+                    pairs.push((k.to_string(), v.to_string()));
                 }
             }
+            let base_env = crate::downstream::delivery::shell::validate_shell_envs(
+                &pairs,
+                SHELL_RESERVED_ENV,
+            )?;
             Ok(Arc::new(ShellWalSink {
                 shell: crate::downstream::delivery::shell::Shell::new(command.clone()),
                 base_env,
@@ -568,18 +778,25 @@ pub(crate) async fn build_sink_from_kind(kind: &DownstreamSinkKind) -> Result<Ar
             let mut h = Vec::new();
             if let Some(hdrs) = headers {
                 for entry in hdrs {
-                    if let Some((k, v)) = entry.split_once('=') {
-                        h.push((k.to_string(), v.to_string()));
-                    }
+                    // An entry without '=' used to be silently dropped —
+                    // typically the Authorization header, sent nowhere.
+                    let (k, v) = entry.split_once('=').ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "invalid webhook header in config: expected Name=value (entry not shown: it may be a secret)"
+                        )
+                    })?;
+                    h.push((k.to_string(), v.to_string()));
                 }
             }
             #[cfg(feature = "webhook")]
             {
                 let url = _url;
+                let default_headers: HashMap<String, String> = h.into_iter().collect();
+                crate::downstream::delivery::webhook::validate_headers(&default_headers)?;
                 Ok(Arc::new(WebhookWalSink {
                     client: crate::downstream::delivery::webhook::webhook_client(),
                     url: url.clone(),
-                    default_headers: h.into_iter().collect(),
+                    default_headers,
                 }))
             }
             #[cfg(not(feature = "webhook"))]
@@ -683,15 +900,13 @@ pub(crate) async fn build_sink_from_kind(kind: &DownstreamSinkKind) -> Result<Ar
         } => {
             #[cfg(feature = "parquet")]
             {
-                let args = super::parquet::ParquetArgs {
-                    output_dir: output_dir
-                        .clone()
-                        .unwrap_or_else(|| "./parquet_output".to_string()),
-                    max_rows: max_rows.unwrap_or(100000),
-                    flush_interval: flush_interval.unwrap_or(300),
-                    compression: compression.clone().unwrap_or_else(|| "snappy".to_string()),
+                let args = super::ParquetArgs {
+                    output_dir: output_dir.clone(),
+                    max_rows: *max_rows,
+                    flush_interval: *flush_interval,
+                    compression: compression.clone(),
                 };
-                Ok(Arc::new(super::parquet::ParquetSink::new(&args)))
+                Ok(Arc::new(super::parquet::ParquetSink::new(&args)?))
             }
             #[cfg(not(feature = "parquet"))]
             {
@@ -729,7 +944,34 @@ pub(crate) async fn build_fan_out_sink(
     }
 }
 
-fn parse_sink_string(s: &str) -> Result<DownstreamSinkKind> {
+/// Parse a numeric `--sink type:key=value` parameter. A present but
+/// unparsable value is an operator error: silently falling back to
+/// the default batching would hide the typo.
+fn parse_sink_param<T: std::str::FromStr>(
+    params: &HashMap<String, String>,
+    key: &str,
+) -> Result<Option<T>> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("invalid sink parameter {key}='{v}': expected a number")),
+    }
+}
+
+/// Parse a boolean `--sink type:key=value` parameter; only
+/// true/false are accepted so a typo cannot silently flip behavior.
+fn parse_sink_bool(params: &HashMap<String, String>, key: &str) -> Result<Option<bool>> {
+    match params.get(key).map(String::as_str) {
+        None => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(v) => anyhow::bail!("invalid sink parameter {key}='{v}': expected true|false"),
+    }
+}
+
+pub(crate) fn parse_sink_string(s: &str) -> Result<DownstreamSinkKind> {
     let (sink_type, rest) = match s.split_once(':') {
         Some((t, r)) => (t.to_lowercase(), r),
         None => (s.to_lowercase(), ""),
@@ -738,15 +980,41 @@ fn parse_sink_string(s: &str) -> Result<DownstreamSinkKind> {
     let mut params: HashMap<String, String> = HashMap::new();
     if !rest.is_empty() {
         for pair in rest.split(',') {
-            if let Some((k, v)) = pair.split_once('=') {
-                params.insert(k.to_string(), v.to_string());
+            let (k, v) = pair.split_once('=').ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid sink parameter for sink '{sink_type}': expected key=value (entry not shown: it may be a secret)"
+                )
+            })?;
+            if params.insert(k.to_string(), v.to_string()).is_some() {
+                anyhow::bail!("duplicate sink parameter '{k}' for sink '{sink_type}'");
             }
+        }
+    }
+    // Unknown keys are operator typos (e.g. topci=, max_row=): ignoring
+    // them would silently run with defaults the operator did not ask for.
+    let allowed: &[&str] = match sink_type.as_str() {
+        "stdout" => &["pretty"],
+        "shell" => &["command", "envs", "mode"],
+        "webhook" => &["url", "headers", "mode"],
+        "kafka" => &["brokers", "topic", "mode"],
+        "rabbitmq" => &["amqp_url", "exchange", "routing_key", "mode"],
+        "nats" => &["url", "subject", "stream", "create_stream"],
+        "elasticsearch" => &["url", "index", "id_field"],
+        "parquet" => &["output_dir", "max_rows", "flush_interval", "compression"],
+        _ => &[],
+    };
+    for key in params.keys() {
+        if !allowed.contains(&key.as_str()) {
+            anyhow::bail!(
+                "unknown sink parameter '{key}' for sink '{sink_type}' (allowed: {})",
+                allowed.join(", ")
+            );
         }
     }
 
     match sink_type.as_str() {
         "stdout" => Ok(DownstreamSinkKind::Stdout {
-            pretty: params.get("pretty").map(|v| v == "true"),
+            pretty: parse_sink_bool(&params, "pretty")?,
         }),
         "shell" => {
             let command = params
@@ -789,7 +1057,7 @@ fn parse_sink_string(s: &str) -> Result<DownstreamSinkKind> {
             url: params.get("url").cloned(),
             subject: params.get("subject").cloned(),
             stream: params.get("stream").cloned(),
-            create_stream: params.get("create_stream").map(|v| v != "false"),
+            create_stream: parse_sink_bool(&params, "create_stream")?,
             mode: None,
         }),
         "elasticsearch" => Ok(DownstreamSinkKind::Elasticsearch {
@@ -806,8 +1074,8 @@ fn parse_sink_string(s: &str) -> Result<DownstreamSinkKind> {
         }),
         "parquet" => Ok(DownstreamSinkKind::Parquet {
             output_dir: params.get("output_dir").cloned(),
-            max_rows: params.get("max_rows").and_then(|v| v.parse().ok()),
-            flush_interval: params.get("flush_interval").and_then(|v| v.parse().ok()),
+            max_rows: parse_sink_param(&params, "max_rows")?,
+            flush_interval: parse_sink_param(&params, "flush_interval")?,
             compression: params.get("compression").cloned(),
         }),
         other => {
@@ -830,6 +1098,136 @@ mod tests {
             ("PGX_LSN".to_string(), "0/1A2B3C".to_string()),
             ("PGX_EVENT_ID".to_string(), "0/1A2B3C#0".to_string()),
         ])
+    }
+
+    #[test]
+    fn empty_destination_names_fail_at_startup() {
+        // --sink/config kinds: empty exchange is AMQP's default
+        // exchange (silent reroute to the routing-key queue); the
+        // others target nothing. All must fail before connecting.
+        for sink in [
+            "rabbitmq:exchange=",
+            "kafka:topic=",
+            "nats:subject=",
+            "nats:stream=",
+            "elasticsearch:index=",
+            // Empty output_dir is PathBuf(""): files would land in the
+            // current directory instead of the named archive dir.
+            "parquet:output_dir=",
+        ] {
+            let kind = parse_sink_string(sink).unwrap();
+            let err = validate_replicate_sink_kind(&kind).unwrap_err().to_string();
+            assert!(err.contains("must not be empty"), "{sink}: {err}");
+        }
+        // Named destinations and an empty routing key (legal AMQP
+        // binding key) stay accepted.
+        for sink in [
+            "rabbitmq:exchange=pgx,routing_key=",
+            "kafka:topic=pgx-wal",
+            "nats:subject=pgx.wal,stream=pgx-events,create_stream=true",
+            "elasticsearch:index=pgx-wal",
+            "parquet:output_dir=./wal_archive",
+        ] {
+            let kind = parse_sink_string(sink).unwrap();
+            assert!(validate_replicate_sink_kind(&kind).is_ok(), "{sink}");
+        }
+        // A stream name without create_stream provisions nothing and
+        // publishing goes to the subject: the named stream would
+        // silently never be created or checked.
+        for sink in [
+            "nats:subject=pgx.wal,stream=pgx-events",
+            "nats:subject=pgx.wal,stream=pgx-events,create_stream=false",
+        ] {
+            let kind = parse_sink_string(sink).unwrap();
+            let err = validate_replicate_sink_kind(&kind).unwrap_err().to_string();
+            assert!(err.contains("create_stream"), "{sink}: {err}");
+        }
+        #[cfg(feature = "nats")]
+        {
+            let cmd = ReplicateDownstreamCommand::Nats(super::super::NatsArgs {
+                nats_url: None,
+                nats_subject: Some("pgx.wal".to_string()),
+                nats_stream: Some("pgx-events".to_string()),
+                nats_create_stream: false,
+            });
+            let err = validate_downstream_names(&cmd).unwrap_err().to_string();
+            assert!(err.contains("--nats-create-stream"), "{err}");
+            let cmd = ReplicateDownstreamCommand::Nats(super::super::NatsArgs {
+                nats_url: None,
+                nats_subject: Some("pgx.wal".to_string()),
+                nats_stream: Some("pgx-events".to_string()),
+                nats_create_stream: true,
+            });
+            assert!(validate_downstream_names(&cmd).is_ok());
+        }
+        // Primary CLI parquet/iceberg destinations, same trap.
+        #[cfg(feature = "parquet")]
+        {
+            let cmd = ReplicateDownstreamCommand::Parquet(super::super::ParquetArgs {
+                output_dir: Some(String::new()),
+                max_rows: Some(100),
+                flush_interval: Some(300),
+                compression: Some("snappy".to_string()),
+            });
+            let err = validate_downstream_names(&cmd).unwrap_err().to_string();
+            assert!(err.contains("--output-dir"), "{err}");
+        }
+        #[cfg(feature = "iceberg")]
+        for (warehouse_path, namespace, flag) in [
+            ("", "default", "--warehouse-path"),
+            ("./wh", "", "--namespace"),
+        ] {
+            let cmd = ReplicateDownstreamCommand::Iceberg(super::super::IcebergArgs {
+                warehouse_path: Some(warehouse_path.to_string()),
+                namespace: Some(namespace.to_string()),
+                max_rows: Some(100),
+                flush_interval: Some(300),
+                compression: Some("snappy".to_string()),
+            });
+            let err = validate_downstream_names(&cmd).unwrap_err().to_string();
+            assert!(err.contains(flag), "{err}");
+        }
+    }
+
+    #[test]
+    fn zero_batch_thresholds_fail_at_startup() {
+        // Zero max_rows/flush_interval is not a batch: every
+        // comparison is already true, so the sink flushes per event
+        // (one file/commit per row) while looking configured.
+        for sink in ["parquet:max_rows=0", "parquet:flush_interval=0"] {
+            let kind = parse_sink_string(sink).unwrap();
+            let err = validate_replicate_sink_kind(&kind).unwrap_err().to_string();
+            assert!(err.contains("must be at least 1"), "{sink}: {err}");
+        }
+        let kind = parse_sink_string("parquet:max_rows=1,flush_interval=1").unwrap();
+        assert!(validate_replicate_sink_kind(&kind).is_ok());
+        #[cfg(feature = "parquet")]
+        for (max_rows, flush_interval, flag) in
+            [(0, 300, "--max-rows"), (100, 0, "--flush-interval")]
+        {
+            let cmd = ReplicateDownstreamCommand::Parquet(super::super::ParquetArgs {
+                output_dir: Some("./wal_archive".to_string()),
+                max_rows: Some(max_rows),
+                flush_interval: Some(flush_interval),
+                compression: Some("snappy".to_string()),
+            });
+            let err = validate_downstream_names(&cmd).unwrap_err().to_string();
+            assert!(err.contains(flag), "{err}");
+        }
+        #[cfg(feature = "iceberg")]
+        for (max_rows, flush_interval, flag) in
+            [(0, 300, "--max-rows"), (100, 0, "--flush-interval")]
+        {
+            let cmd = ReplicateDownstreamCommand::Iceberg(super::super::IcebergArgs {
+                warehouse_path: Some("./wh".to_string()),
+                namespace: Some("default".to_string()),
+                max_rows: Some(max_rows),
+                flush_interval: Some(flush_interval),
+                compression: Some("snappy".to_string()),
+            });
+            let err = validate_downstream_names(&cmd).unwrap_err().to_string();
+            assert!(err.contains(flag), "{err}");
+        }
     }
 
     #[test]
@@ -1008,5 +1406,80 @@ mod tests {
             }
             other => panic!("expected elasticsearch kind, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sink_string_param_typos_fail_instead_of_silent_defaults() {
+        for bad in [
+            "parquet:max_rows=abc",
+            "parquet:flush_interval=-1",
+            "stdout:pretty=ture",
+            "nats:create_stream=yes",
+        ] {
+            let err = parse_sink_string(bad).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid sink parameter"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(parse_sink_string("parquet:max_rows=10,flush_interval=5").is_ok());
+        assert!(parse_sink_string("stdout:pretty=true").is_ok());
+        assert!(parse_sink_string("nats:create_stream=false").is_ok());
+    }
+
+    #[test]
+    fn sink_string_unknown_or_malformed_params_fail_loudly() {
+        for (bad, needle) in [
+            (
+                "kafka:brokers=h:9092,topci=events",
+                "unknown sink parameter 'topci'",
+            ),
+            ("parquet:max_row=10", "unknown sink parameter 'max_row'"),
+            ("stdout:pretty", "expected key=value"),
+            (
+                "stdout:pretty=true,pretty=false",
+                "duplicate sink parameter 'pretty'",
+            ),
+        ] {
+            let err = parse_sink_string(bad).unwrap_err();
+            assert!(err.to_string().contains(needle), "{bad}: {err}");
+        }
+        assert!(parse_sink_string("kafka:brokers=h:9092,topic=events").is_ok());
+        assert!(parse_sink_string("stdout").is_ok());
+        // A bare --sink segment may be a secret; the error must not echo it.
+        let err = parse_sink_string("webhook:bare-secret").unwrap_err();
+        assert!(!err.to_string().contains("bare-secret"), "{err}");
+    }
+
+    #[test]
+    fn replicate_sink_mode_and_schema_dir_fail_instead_of_silent_ignore() {
+        // mode=contract parses (it is a listen/consume concept) but
+        // replicate cannot honour it: it must fail, not forward as-is.
+        for bad in [
+            "webhook:url=https://h.example,mode=contract",
+            "shell:command=true,mode=banana",
+            "kafka:brokers=h:9092,topic=t,mode=contract",
+        ] {
+            let kind = parse_sink_string(bad).unwrap();
+            let err = validate_replicate_sink_kind(&kind).unwrap_err();
+            assert!(
+                err.to_string().contains("not supported by replicate"),
+                "{bad}: {err}"
+            );
+        }
+        // mode=simple is what replicate does; absent mode is fine.
+        let kind = parse_sink_string("webhook:url=https://h.example,mode=simple").unwrap();
+        assert!(validate_replicate_sink_kind(&kind).is_ok());
+        let kind = parse_sink_string("stdout").unwrap();
+        assert!(validate_replicate_sink_kind(&kind).is_ok());
+        // ES schema_dir from config additional_sinks likewise.
+        let kind = DownstreamSinkKind::Elasticsearch {
+            url: "http://es:9200".into(),
+            index: "events".into(),
+            id_field: None,
+            schema_dir: Some("./schemas".into()),
+        };
+        let err = validate_replicate_sink_kind(&kind).unwrap_err();
+        assert!(err.to_string().contains("schema_dir"), "{err}");
     }
 }
