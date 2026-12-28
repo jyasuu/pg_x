@@ -473,7 +473,12 @@ created with `EXPORT_SNAPSHOT`, existing rows are copied as `insert` events
 marked `"snapshot": true`, and WAL streaming then starts at the slot's
 consistent point — no gaps, no duplicates, including writes made during the
 copy. The slot must not already exist (add `--reset-slot` to redo an initial
-sync).
+sync). Copy tables are ordered so a foreign-key parent is copied before its
+children (the same ordering applies to `--backfill`), so an initial sync
+into a Postgres target does not fail FK checks on child rows whose parents
+have not landed yet; a mutual-FK cycle cannot be ordered and is copied in
+listed order with a warning (such a set needs deferrable FKs or pre-seeded
+parents on the target).
 
 ```bash
 pgx -U $DATABASE_URL replicate --snapshot --publication my_pub stdout
@@ -736,9 +741,207 @@ pgx -U $DATABASE_URL replicate --publication my_pub \
 ```
 
 - `--where "[schema.table:]expr"` (repeatable): `= != <> > < >= <=`,
-  `IS [NOT] NULL`, `AND`/`OR`, parentheses. SQL three-valued logic: a
+  `IS [NOT] NULL` (or PG's postfix `ISNULL`/`NOTNULL`),
+  `IS [NOT] TRUE/FALSE/UNKNOWN`,
+  `IS [NOT] DISTINCT FROM value` (null-safe (in)equality, never
+  unknown), a bare boolean column (`active`, `NOT active`; NULL never
+  matches either way), `[NOT] IN (value, …)`,
+  `[NOT] BETWEEN [SYMMETRIC | ASYMMETRIC] value AND value`
+  (inclusive bounds; `SYMMETRIC` swaps the bounds into order, as in
+  PostgreSQL),
+  `[NOT] LIKE/ILIKE 'pattern' [ESCAPE 'c']` (PostgreSQL pattern
+  semantics: `%` any run, `_` one character, default escape `\`,
+  `ESCAPE ''` disables; the left-hand side may be any text value,
+  e.g. `first || ' ' || last LIKE 'Ada %'` or
+  `COALESCE(nickname, name) LIKE 'A%'`, while an arithmetic
+  left-hand side is a parse error, as it is a type error in
+  PostgreSQL), `NOT`/`AND`/`OR` (SQL
+  precedence), parentheses. Either side of a comparison
+  (including `BETWEEN` bounds, `IN` elements, and `DISTINCT FROM`)
+  may be another column of the same row (`updated_at > created_at`)
+  or an exact-decimal arithmetic expression over numeric literals
+  and columns (`qty * price > 100`, `total > qty * price`,
+  `a > b + 1`; `+`/`-`/`*`/`/`/`%`/`^`, unary sign, parentheses;
+  `/` is PostgreSQL numeric division (`5 / 2 = 2.5`; use
+  `DIV(a, b)` for the truncating integer quotient), `%`
+  is `MOD`, and `^` is `POWER` (binding tighter than
+  `*`/`/`/`%` and left-associative, as in PostgreSQL). A quotient that does not terminate in decimal
+  (`1 / 3`) or a zero divisor is unknown rather than
+  PostgreSQL numeric's rounded result or error).
+  A NULL/missing/non-numeric arithmetic operand makes the
+  comparison unknown (`(a + b) IS NULL` tests for it). Either side
+  may also be a string concatenation (`first || ' ' || last =
+  'Ada Lovelace'`; `||` binds looser than arithmetic, a NULL
+  operand makes the whole concatenation NULL, arithmetic results
+  render in normalized decimal form).
+  Either side may also be a `CASE` expression, searched
+  (`CASE WHEN amount > 100 THEN 'big' ELSE 'small' END`) or simple
+  (`CASE status WHEN 'a' THEN 1 ELSE 0 END`); the first true `WHEN`
+  wins, an unknown `WHEN` is skipped, and no match without `ELSE`
+  is NULL. A bare boolean `CASE` works as a predicate.
+  Either side may also be `COALESCE(value, …)` (first non-NULL
+  argument, NULL when all are) or `NULLIF(value, value)` (NULL
+  when the two are equal, else the first), as in PostgreSQL.
+  Either side may also be a text function `LOWER(value)`,
+  `UPPER(value)`, `INITCAP(value)` (first character of each
+  alphanumeric word upper case, the rest lower case, as in
+  PostgreSQL), `REVERSE(value)` (characters in reverse
+  order), `TRIM(value[, chars])` / `BTRIM(value[, chars])` /
+  `LTRIM(value[, chars])` / `RTRIM(value[, chars])` (the
+  longest run of `chars` characters removed from both/one
+  end; spaces only when `chars` is omitted, as in
+  PostgreSQL),
+  or `LENGTH(value)` (character count, compared numerically),
+  or `ASCII(value)` (code point of the first character, 0 for
+  the empty string, compared numerically), or
+  `OCTET_LENGTH(value)` (byte count, unlike `LENGTH`'s
+  character count, compared numerically), or
+  `BIT_LENGTH(value)` (bit count, `OCTET_LENGTH` times
+  eight, compared numerically), or `MD5(value)` (MD5 hash
+  as 32 lower-case hex digits, as in PostgreSQL), or
+  `UNISTR(value)` (Unicode escapes `\XXXX`, `\+XXXXXX`,
+  `\uXXXX`, and `\UXXXXXXXX` evaluated, `\\` a literal
+  backslash, as in PostgreSQL; an escape PostgreSQL rejects
+  is unknown rather than its error), or
+  `QUOTE_LITERAL(value)` (the value as a quoted SQL string
+  literal, embedded single quotes doubled and an `E'…'`
+  literal with doubled backslashes when the value contains
+  a backslash, as in PostgreSQL), or
+  `QUOTE_NULLABLE(value)` (as `QUOTE_LITERAL`, except a
+  NULL value yields the unquoted string `NULL` instead of
+  NULL, as in PostgreSQL), or
+  `QUOTE_IDENT(value)` (the value as a SQL identifier,
+  double-quoted only when necessary — not a plain
+  lower-case identifier, or a keyword PostgreSQL would not
+  accept bare, as in PostgreSQL), or
+  `OVERLAY(value PLACING replacement FROM start [FOR
+  count])` (`replacement` substituted for `count`
+  characters at the 1-based `start`, default `count` the
+  replacement length, a `start` past the end appending
+  with no padding, as in PostgreSQL; a `start` below 1 or
+  a negative `count` is unknown rather than PostgreSQL's
+  error, and `start`/`count` follow the same
+  integer-valued rule), or
+  `FORMAT(format_string, arg, …)` (printf-style: `%s`
+  renders the argument as text with NULL as the empty
+  string, `%I` as a quoted identifier with NULL unknown
+  rather than PostgreSQL's error, `%L` as a quoted literal
+  with NULL as the unquoted string `NULL`, `%%` a literal
+  `%`; positions `%2$s`, `-` left-justify, and numeric
+  minimum width work as in PostgreSQL, while unsupported
+  specifiers/flags, mixing positional with sequential, and
+  too few or unused arguments are unknown rather than
+  PostgreSQL's error or silent acceptance), or
+  `CHR(code)`
+  (the character with that code point, as in PostgreSQL;
+  `code` follows the same integer-valued rule as a count,
+  and a code PostgreSQL rejects — zero, negative, a
+  surrogate, or past U+10FFFF — is unknown rather than
+  PostgreSQL's error),
+  or `LEFT(value, count)` / `RIGHT(value, count)` (first/last
+  `count` characters; a negative count drops that many from
+  the opposite end, as in PostgreSQL; the count is a numeric
+  literal, column, or arithmetic expression and must be
+  integer-valued — a fractional or out-of-range count is
+  unknown rather than rounded through PostgreSQL's integer
+  argument cast), or `SUBSTRING(value, start[, count])`
+  (alias `SUBSTR`; 1-based, a start below 1 eats into the
+  count as in PostgreSQL, a negative count is unknown
+  rather than PostgreSQL's error, and start/count follow
+  the same integer-valued rule), or
+  `REPLACE(value, from, to)` (every non-overlapping
+  occurrence replaced, an empty `from` leaves the value
+  unchanged, as in PostgreSQL), or
+  `TRANSLATE(value, from, to)` (each character in `from`
+  replaced by the character at the same position in `to`,
+  characters mapping past the end of `to` deleted, the
+  first mapping winning for a repeated `from` character,
+  as in PostgreSQL), or
+  `SPLIT_PART(value, delimiter, n)` (the `n`-th field,
+  1-based, negative counting from the right, out of range
+  the empty string, an empty delimiter keeping the whole
+  value as the single field, as in PostgreSQL; `n` follows
+  the same integer-valued rule and zero is unknown rather
+  than PostgreSQL's error), or
+  `POSITION(substring IN value)` / `STRPOS(value, substring)`
+  (the 1-based character position of the first occurrence,
+  0 when absent, an empty substring at position 1, as in
+  PostgreSQL; the result compares numerically, like
+  `LENGTH`), or `REPEAT(value, count)` (the value repeated
+  `count` times, zero or negative count the empty string,
+  as in PostgreSQL; `count` follows the same
+  integer-valued rule, and a result over 1 MiB is unknown
+  rather than PostgreSQL's length-limit error), or
+  `LPAD(value, length[, fill])` / `RPAD(value, length[,
+  fill])` (padded with `fill`, default a space, repeated
+  and cut to fit, to exactly `length` characters; a longer
+  value is truncated on the right, a length of zero or
+  less is the empty string, and an empty fill pads
+  nothing, as in PostgreSQL; `length` follows the same
+  integer-valued rule and the same 1 MiB cap), or
+  `STARTS_WITH(value, prefix)` (boolean: whether the value
+  begins with the prefix, an empty prefix always matching,
+  as in PostgreSQL; usable bare as a predicate or compared
+  with `true`/`false`; the operator form `value ^@ prefix`
+  is the same test, binding tighter than `||` as in
+  PostgreSQL), or `CONCAT(value, …)` /
+  `CONCAT_WS(separator, value, …)` (arguments of any type
+  rendered as text with NULL arguments ignored, unlike
+  `||`; `CONCAT_WS` joins only the non-NULL values and a
+  NULL separator makes the result NULL, as in PostgreSQL), or
+  `GREATEST(value, …)` / `LEAST(value, …)` (the largest /
+  smallest argument with NULL arguments ignored, NULL only
+  when every argument is NULL, as in PostgreSQL; arguments
+  compare by the same rules as a comparison — exact-decimal
+  when both parse as numbers, PostgreSQL boolean and
+  `NaN`/`Infinity` ordering, else text — rather than
+  PostgreSQL's single common type, and an incomparable pair
+  such as an arithmetic result against non-numeric text
+  makes the result unknown);
+  for the other functions a NULL argument makes the result NULL. Either side may also be
+  `ABS(value)`, `CEIL(value)` (alias `CEILING`), `FLOOR(value)`,
+  `ROUND(value[, scale])`, `TRUNC(value[, scale])`,
+  `MOD(value, divisor)`, `DIV(value, divisor)`,
+  `GCD(value, other)`, `LCM(value, other)`, `SIGN(value)`,
+  `POWER(value, exponent)`, `FACTORIAL(value)`,
+  `SQRT(value)`, or `CBRT(value)` over a
+  numeric literal, column, or
+  arithmetic expression (exact-decimal results, usable in further
+  arithmetic; `CEIL`/`FLOOR` round toward +inf/-inf and `ROUND`
+  is half away from zero and `TRUNC` toward zero at `scale`
+  decimal places, negative scale acting left of the point, and
+  `MOD` is the remainder with the dividend's sign,
+  `DIV` the integer quotient truncated toward zero,
+  `GCD`/`LCM` the greatest common divisor / least common
+  multiple (non-negative, fractional operands exact), and
+  `SIGN` is -1, 0, or 1, `POWER` is the exact power for an
+  integer exponent (`POWER(0, 0)` is 1, a negative exponent is
+  the exact reciprocal when it terminates in decimal), and
+  `FACTORIAL` is the exact factorial of a non-negative integer
+  (`FACTORIAL(0)` is 1), and
+  `SQRT` is the exact square root when it terminates in
+  decimal (`SQRT(6.25)` is 2.5), and
+  `CBRT` the exact cube root likewise (`CBRT(15.625)` is
+  2.5, `CBRT(-8)` is -2), as
+  in PostgreSQL numeric);
+  a NULL/missing/non-numeric operand (or a non-integer scale,
+  a zero `MOD`/`DIV` divisor, or a fractional `POWER` exponent,
+  zero to a negative `POWER`, or a `POWER` reciprocal that does
+  not terminate in decimal such as `POWER(3, -1)` — PostgreSQL
+  rounds those, the filter treats them as unknown rather than
+  compare against a rounded value, or a negative or fractional
+  `FACTORIAL` operand — PostgreSQL errors on negative and its
+  bigint argument would round a fraction, or a negative or
+  irrational `SQRT` such as `SQRT(2)`, or an irrational
+  `CBRT` such as `CBRT(2)` — PostgreSQL rounds
+  those) is unknown.
+  SQL three-valued logic: a
   comparison against NULL (or a missing/unchanged column) never matches.
-  Numeric comparison when both sides parse as numbers, else string.
+  Numeric comparison when both sides parse as numbers, else string
+  (numeric literals accept PostgreSQL underscore grouping, `1_000`,
+  and non-decimal integer forms, `0xFFFF`/`0o755`/`0b1001`);
+  `true`/`false` literals match PostgreSQL boolean columns (whose text
+  form is `t`/`f`).
 - `--drop-cols "[schema.table:]col,..."` (repeatable): remove columns.
 - `--rename "[schema.table:]old=new,..."` (repeatable): rename columns
   (swaps like `a=b,b=a` are safe).

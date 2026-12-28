@@ -47,6 +47,7 @@ exported = {
     "pgx_delivery_failures_by_class_total", "pgx_dlq_written_total",
     "pgx_dlq_depth", "pgx_dlq_corrupt_lines",
     "pgx_dlq_oldest_age_seconds", "pgx_sessions_started_total",
+    "pgx_applier_divergences_total",
     "pgx_ready", "pgx_uptime_seconds", "pgx_slot_active",
     "pgx_slot_lag_bytes", "pgx_slot_retained_wal_bytes",
 }

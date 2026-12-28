@@ -29,6 +29,132 @@ Only the latest `main` is supported; see [SECURITY.md](SECURITY.md).
 
 ## [Unreleased]
 
+- Added: `--where` values may be string concatenations
+  (`first || ' ' || last = 'Ada Lovelace'`) on either side of a
+  comparison, including `IN` elements and `IS [NOT] DISTINCT
+  FROM`. `||` binds looser than arithmetic as in PostgreSQL; a
+  NULL/missing operand makes the whole concatenation NULL.
+  Previously `||` was a parse error.
+
+- Added: `--where` left-hand sides may be literals or
+  exact-decimal arithmetic expressions too (`qty * price > 100`,
+  `100 < total`, `(a + b) IS NULL`), including `[NOT] IN`,
+  `[NOT] BETWEEN`, and `IS [NOT] DISTINCT FROM`. Previously
+  anything but a bare column there was a parse error.
+
+- Added: `--where` right-hand sides may be exact-decimal
+  arithmetic expressions over numeric literals and columns
+  (`total > qty * price`, `a > b + 1`), including `BETWEEN`
+  bounds, `IN` elements, and `IS [NOT] DISTINCT FROM`.
+  `+`/`-`/`*`, unary sign, and parentheses; division is not
+  supported. Arithmetic is exact (never `f64`); a
+  NULL/missing/non-numeric operand is unknown. Previously
+  `+`/`-`/`*` there was a parse error.
+
+- Added: `--where` comparisons may reference another column of
+  the same row on the right-hand side (`updated_at > created_at`),
+  including `BETWEEN` bounds, `IN` elements, and
+  `IS [NOT] DISTINCT FROM`. A NULL/missing/unchanged right-hand
+  cell is unknown, exactly as on the left. Previously a bare
+  identifier there was a parse error.
+
+- Added: `--where` supports `col IS [NOT] UNKNOWN`, PostgreSQL's
+  boolean test: it holds exactly when the cell is neither TRUE nor
+  FALSE (NULL/missing/non-boolean), and never yields unknown
+  itself. Previously it was a parse error. `UNKNOWN` is now a
+  reserved word in filter expressions.
+
+- Added: `--where` supports a bare boolean column predicate
+  (`active`, `NOT active`, combined with `AND`/`OR`): the cell's
+  PostgreSQL boolean text decides, and a NULL/missing/non-boolean
+  cell is unknown, so neither form matches. Previously it was a
+  parse error; write `active IS TRUE` to match NULLs explicitly
+  the other way.
+
+- Added: `--where` supports `col IS [NOT] DISTINCT FROM value`,
+  SQL's null-safe (in)equality: it never yields unknown (two NULLs
+  are not distinct, NULL vs a value is distinct, otherwise exact
+  `=`/`!=` semantics). Previously it was a parse error. `DISTINCT`
+  and `FROM` are now reserved words in filter expressions.
+
+- Added: `--where` numeric literals accept PostgreSQL 16+
+  non-decimal integer forms (`0xFFFF`, `0o755`, `0b1001`, including
+  grouping underscores such as `0o_1_755`), compared exactly at any
+  magnitude. Bad digits for the radix (`0b102`, `0x1g`) and dangling
+  or doubled underscores are parse errors. Previously these were
+  parse errors.
+
+- Added: `--where` numeric literals accept PostgreSQL 16+
+  underscore digit grouping (`1_000`, `1.618_034`, `1e1_0`);
+  misplaced underscores (`1__000`, `1_`, `1._5`, `1e_3`) are parse
+  errors, as in PostgreSQL. Previously grouped literals were parse
+  errors.
+
+- Added: `--where` supports `col [NOT] BETWEEN low AND high`
+  (inclusive bounds) with SQL three-valued semantics (a NULL cell
+  or undecided NULL bound stays unknown, so `NOT BETWEEN` over a
+  NULL cell still does not match). Previously it was a parse error.
+  `BETWEEN` is now a reserved word in filter expressions;
+  `BETWEEN SYMMETRIC` is not supported.
+
+- Added: `--where` supports `col [NOT] LIKE/ILIKE 'pattern'
+  [ESCAPE 'c']` with PostgreSQL pattern semantics (`%` any run, `_`
+  one character, default escape `\`, `ESCAPE ''` disables escaping;
+  NULL/missing cells stay unknown). Previously it was a parse error.
+  `LIKE`/`ILIKE`/`ESCAPE` are now reserved words in filter
+  expressions. ILIKE folds case with simple Unicode lowercasing,
+  which may differ from a database collation's folding for exotic
+  characters.
+
+- Added: `--where` numeric literals accept the SQL signed and
+  leading-dot forms (`+5`, `-.5`, `.5`, `5.`), compared with the
+  same exact-decimal semantics. Previously they were parse errors.
+
+- Added: `--where` supports `col [NOT] IN (value, …)` with SQL
+  three-valued semantics (a NULL element makes a non-match unknown,
+  so `NOT IN` over a list containing NULL never matches). Previously
+  it was a parse error. `IN` is now a reserved word in filter
+  expressions, like `AND`/`OR`/`NOT`/`IS`.
+
+- Added: `--where` supports unary `NOT` (`NOT (status = 'archived')`,
+  `NOT col = 1`) with SQL precedence (tighter than `AND`/`OR`) and
+  Kleene semantics (`NOT NULL` stays unknown, so a NULL/missing
+  column still does not match). Previously it was a parse error.
+
+- Fixed: `--where` comparisons against PostgreSQL float/numeric
+  special values. `Infinity`/`-Infinity`/`NaN` cells fell back to
+  text comparison, so `x > 1e308` did not match an `Infinity` cell
+  and `x = 'NaN'` never matched a `NaN` cell. They now compare with
+  PostgreSQL ordering (`-Infinity` < finite < `Infinity` < `NaN`,
+  `NaN = NaN`). Exponent-form numeric literals (`1e308`, `1.5e-3`)
+  also parse now instead of failing on the trailing `e…`.
+
+- Added: `--where` supports `col IS [NOT] TRUE/FALSE` with PostgreSQL
+  semantics (never propagates NULL: `NULL IS TRUE` is false, `NULL IS
+  NOT TRUE` is true). Previously only `IS [NOT] NULL` parsed.
+
+- Fixed: `--where` boolean literals. `active = true` was a parse error
+  and `active = 'true'` silently never matched, because PostgreSQL
+  renders boolean cells as `t`/`f` in text output. `TRUE`/`FALSE`
+  literals now parse (case-insensitive) and compare against that form,
+  with PG ordering (`false < true`).
+
+- Fixed: `--where` row-filter numeric comparisons went through `f64`,
+  so a bigint above 2^53 compared equal to its neighbour
+  (`id = 9007199254740993` also matched `...992`) and high-precision
+  decimals rounded before comparing. Numeric literals now keep their
+  source text and both sides compare as exact base-10 decimals
+  (exponent-form cell text included); non-numeric values still fall
+  back to string comparison.
+
+- Fixed: snapshot/backfill copy now orders tables so a foreign-key
+  parent is copied before its children. The publication listing is
+  alphabetical, so e.g. `orders` copied before the `users` its FK
+  references; applied table-by-table to a Postgres target, every
+  child row failed the FK check and the snapshot aborted, and a
+  rerun hit the same wall. A mutual-FK cycle cannot be ordered and
+  keeps listed order with a warning.
+
 - Changed: webhook delivery now honours a 429/503 `Retry-After`
   header (delta-seconds form, capped at 30 s) when it asks for a
   longer wait than the fixed exponential-backoff ladder. Previously

@@ -2433,6 +2433,20 @@ mod sigpipe_tests {
                 "dashboard/alerts/docs reference {name}, not emitted by metrics.rs"
             );
         }
+        // scripts/metrics_lag_pg.sh re-checks alerts against its own
+        // hardcoded exported-series set in CI; that set must cover
+        // every series the alerts reference or CI fails on a metric
+        // that is in fact exported (pgx_applier_divergences_total,
+        // 2026-12-27).
+        let lag_script = include_str!("../scripts/metrics_lag_pg.sh");
+        for token in alerts.split(|c: char| !(c.is_ascii_lowercase() || c == '_')) {
+            if token.starts_with("pgx_") && token.len() > 4 {
+                assert!(
+                    lag_script.contains(&format!("\"{token}\"")),
+                    "alerts reference {token}, missing from metrics_lag_pg.sh exported set"
+                );
+            }
+        }
     }
 
     #[test]

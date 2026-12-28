@@ -458,6 +458,86 @@ async fn publication_tables(
     Ok(merge_publication_tables(tables))
 }
 
+/// Order copy tables so a foreign-key parent is copied before its
+/// children. The publication listing is alphabetical, which copies
+/// e.g. `orders` before the `users` its FK references; applied to a
+/// Postgres target table-by-table (chunk commits between tables),
+/// every child row then fails the FK check and the snapshot aborts —
+/// and a plain rerun hits the same wall. `deps` holds
+/// (parent, child) table keys; edges to tables outside the copy set
+/// and self-references are ignored (row order inside one table is
+/// not something a table ordering can fix). Stable: tables with no
+/// ordering constraint keep their incoming order. A dependency cycle
+/// (mutual FKs) cannot be ordered; the remaining tables keep their
+/// incoming order and the cycle is warned about, since only a
+/// deferrable FK or pre-seeded parents can copy such a set into an
+/// empty target.
+type TableKey = (String, String);
+/// (parent, child) foreign-key table pairs.
+type FkDeps = Vec<(TableKey, TableKey)>;
+
+fn order_by_fk_dependencies(
+    tables: Vec<(PublicationTable, Option<String>)>,
+    deps: &[(TableKey, TableKey)],
+) -> Vec<(PublicationTable, Option<String>)> {
+    let key = |t: &PublicationTable| (t.schema.clone(), t.table.clone());
+    let in_set: std::collections::HashSet<TableKey> = tables.iter().map(|(t, _)| key(t)).collect();
+    let mut remaining = tables;
+    let mut ordered: Vec<(PublicationTable, Option<String>)> = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let emitted: std::collections::HashSet<TableKey> =
+            ordered.iter().map(|(t, _)| key(t)).collect();
+        let ready = remaining.iter().position(|(t, _)| {
+            !deps.iter().any(|(parent, child)| {
+                *child == key(t)
+                    && parent != child
+                    && in_set.contains(parent)
+                    && !emitted.contains(parent)
+            })
+        });
+        match ready {
+            Some(idx) => ordered.push(remaining.remove(idx)),
+            None => {
+                warn!(
+                    tables = ?remaining.iter().map(|(t, _)| format!("{}.{}", t.schema, t.table)).collect::<Vec<_>>(),
+                    "foreign-key cycle among copy tables; copying in listed order \
+                     (a Postgres target needs deferrable FKs or pre-seeded parents for these)"
+                );
+                ordered.append(&mut remaining);
+            }
+        }
+    }
+    ordered
+}
+
+/// Foreign-key (parent, child) table pairs from the source catalog,
+/// read inside the snapshot transaction so the ordering matches the
+/// schema being copied.
+async fn fk_dependencies(client: &impl tokio_postgres::GenericClient) -> Result<FkDeps> {
+    let rows = client
+        .query(
+            "SELECT pn.nspname, pc.relname, cn.nspname, cc.relname \
+             FROM pg_constraint con \
+             JOIN pg_class cc ON cc.oid = con.conrelid \
+             JOIN pg_namespace cn ON cn.oid = cc.relnamespace \
+             JOIN pg_class pc ON pc.oid = con.confrelid \
+             JOIN pg_namespace pn ON pn.oid = pc.relnamespace \
+             WHERE con.contype = 'f'",
+            &[],
+        )
+        .await
+        .context("Failed to read foreign-key dependencies for copy ordering")?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                (row.get::<_, String>(0), row.get::<_, String>(1)),
+                (row.get::<_, String>(2), row.get::<_, String>(3)),
+            )
+        })
+        .collect())
+}
+
 /// Column metadata for one table, in attribute order, restricted to the
 /// publication column list when present. Also returns the table OID, which
 /// is the `rel_id` pgoutput will use for the same table.
@@ -652,6 +732,15 @@ pub(crate) async fn copy_snapshot(
             }
             tables.into_iter().map(|t| (t, None)).collect()
         }
+    };
+    // Parent tables before FK children (see order_by_fk_dependencies):
+    // alphabetical/spec order alone can copy a child into a Postgres
+    // target before its parent exists there.
+    let tables = if tables.len() > 1 {
+        let deps = fk_dependencies(&txn).await?;
+        order_by_fk_dependencies(tables, &deps)
+    } else {
+        tables
     };
 
     let lsn_str = match consistent_point {
@@ -1103,6 +1192,66 @@ mod tests {
 
         let specs = parse_backfill_specs(&["public.missing".to_string()]).unwrap();
         assert!(select_backfill_tables(tables, &specs).is_err());
+    }
+
+    #[test]
+    fn fk_ordering_copies_parents_before_children() {
+        // Alphabetical publication order puts the child (orders)
+        // before its FK parent (users): applied table-by-table to a
+        // Postgres target, every child row would fail the FK check.
+        let tables = vec![
+            (table("public", "orders", None, None), None),
+            (table("public", "users", None, None), None),
+            (table("public", "audit", None, None), None),
+        ];
+        let deps = vec![(
+            ("public".to_string(), "users".to_string()),
+            ("public".to_string(), "orders".to_string()),
+        )];
+        let ordered = order_by_fk_dependencies(tables, &deps);
+        let names: Vec<&str> = ordered.iter().map(|(t, _)| t.table.as_str()).collect();
+        // users first; unconstrained audit keeps its relative place
+        // after the tables it was listed behind that could move.
+        assert_eq!(names, ["users", "orders", "audit"]);
+    }
+
+    #[test]
+    fn fk_ordering_ignores_outside_and_self_edges_and_survives_cycles() {
+        let tables = vec![
+            (table("public", "a", None, None), None),
+            (table("public", "b", None, None), None),
+        ];
+        // Parent outside the copy set and a self-reference impose no
+        // ordering; incoming order is preserved.
+        let deps = vec![
+            (
+                ("public".to_string(), "elsewhere".to_string()),
+                ("public".to_string(), "a".to_string()),
+            ),
+            (
+                ("public".to_string(), "a".to_string()),
+                ("public".to_string(), "a".to_string()),
+            ),
+        ];
+        let ordered = order_by_fk_dependencies(tables.clone(), &deps);
+        let names: Vec<&str> = ordered.iter().map(|(t, _)| t.table.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+
+        // Mutual FKs cannot be ordered: keep incoming order instead
+        // of looping or dropping a table.
+        let cycle = vec![
+            (
+                ("public".to_string(), "a".to_string()),
+                ("public".to_string(), "b".to_string()),
+            ),
+            (
+                ("public".to_string(), "b".to_string()),
+                ("public".to_string(), "a".to_string()),
+            ),
+        ];
+        let ordered = order_by_fk_dependencies(tables, &cycle);
+        let names: Vec<&str> = ordered.iter().map(|(t, _)| t.table.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
     }
 
     #[test]

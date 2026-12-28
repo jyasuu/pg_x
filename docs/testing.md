@@ -5,14 +5,14 @@ Counts as of 2026-12-27 (`cargo test --all-features -- --list`).
 
 ## Shape of the suite
 
-656 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
-integration directory. 644 pass by default, 10 are `#[ignore]`d
+722 tests listed, all in-module (`#[cfg(test)]`); there is no `tests/`
+integration directory. 712 pass by default, 10 are `#[ignore]`d
 (env-gated real-service tests and benchmarks/performance probes;
 see `docs/benchmarks.md`).
 
 | Area | Tests | What they cover |
 |---|---|---|
-| `commands` | 292 | replicate 129 (filter 28, applier 30, session 15, sinks 14, snapshot/backfill 12, transforms, metrics, bench), consume 60 + consume_session 16 (GraphQL mutate sink, sink resolution, embed config, error policy, dedupe ordering), dlq replay 17, mcp 10, listen/profiles/psql |
+| `commands` | 313 | replicate 150 (filter 51, applier 30, session 15, sinks 14, snapshot/backfill 12, transforms, metrics, bench), consume 60 + consume_session 16 (GraphQL mutate sink, sink resolution, embed config, error policy, dedupe ordering), dlq replay 17, mcp 10, listen/profiles/psql |
 | `replication` | 84 | event JSON + golden-format compatibility + documented JSON examples must match the event schema (26), client, pgoutput decoder, proto parsing, slot health, LSN math |
 | `utils` | 97 | config parsing (26), session loop, formatting, signal handling, error classification, backoff, credential redaction, bounded file/probe helpers |
 | `consumer` | 34 | kafka/rabbitmq/nats message handling, kv, message-id, dedupe |
